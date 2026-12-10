@@ -325,6 +325,7 @@ func makeAppDockIcon() -> NSImage {
 extension View {
     @ViewBuilder
     func macPrimaryButtonStyle() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self.buttonStyle(.glassProminent)
                 .tint(.glassgateAccent)
@@ -332,15 +333,23 @@ extension View {
             self.buttonStyle(.borderedProminent)
                 .tint(.glassgateAccent)
         }
+        #else
+        self.buttonStyle(.borderedProminent)
+            .tint(.glassgateAccent)
+        #endif
     }
 
     @ViewBuilder
     func macSecondaryButtonStyle() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self.buttonStyle(.glass)
         } else {
             self.buttonStyle(.bordered)
         }
+        #else
+        self.buttonStyle(.bordered)
+        #endif
     }
 
     /// Standard native macOS content-layer card (never uses Liquid Glass on content).
