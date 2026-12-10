@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+### Fixed
+- **macOS Companion startup crash (`#17`):** Fixed an `EXC_BREAKPOINT` / `_dispatch_assert_queue_fail` startup crash in notarized universal macOS builds compiled with Xcode 16 / Swift 6.1 by switching notification permission requests to Swift's native `async` `UNUserNotificationCenter.requestAuthorization(options:)` and isolating background `URLSession` delegate callbacks (`GlassgatePinnedSessionDelegate` and `MacUpdateDownloadDelegate`) in `nonisolated static` factories.
+
 ## [0.1.0] - 2026-12-10
 
 Initial open-source release of Glassgate under **GNU AGPL-3.0-only**.
