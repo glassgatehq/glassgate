@@ -219,7 +219,7 @@ jobs:
           git push -f origin refs/tags/nightly
 
       - name: Publish rolling nightly GitHub Pre-release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: nightly
           name: "Glassgate Nightly (${{ needs.check-changes.outputs.date_stamp }} · ${{ needs.check-changes.outputs.short_sha }})"
