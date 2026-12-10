@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-and-hygiene:
+    name: Docs, License & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify local Markdown documentation links
+        run: node scripts/check-docs-links.mjs
+      - name: Verify SPDX license metadata, secret hygiene, and boundary invariants
+        run: node scripts/check-repo-hygiene.mjs
+      - name: Verify cross-package release version consistency
+        run: node scripts/bump-version.mjs --check
+      - name: Validate Docker Compose syntax
+        env:
+          POSTGRES_PASSWORD: synthetic_ci_password
+          GLASSGATE_ROOT_WRAPPING_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          GLASSGATE_EXECUTOR_AUTH_TOKEN: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+        run: |
+          docker compose -f compose.yaml config --quiet
+          docker compose -f compose.yaml --profile tls config --quiet
+          docker compose -f compose.yaml -f compose.build.yaml config --quiet
+
+  typescript:
+    name: TypeScript, Security & Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.4-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: glassgate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm build
+      - env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/glassgate_test
+        run: |
+          pnpm db:migrate
+          pnpm db:seed
+          pnpm test
+          pnpm test:security
+          pnpm test:integration
+
+  firewall-python:
+    name: Python ONNX Firewall Sidecar Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m py_compile apps/firewall/server.py
+
+  macos-swift:
+    name: macOS Companion Swift Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd apps/macos && swift test

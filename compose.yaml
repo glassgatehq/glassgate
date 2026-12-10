@@ -1,0 +1,333 @@
+# Glassgate Self-Hosted Docker Compose Stack (GHCR-First, Single-File)
+#
+# Quickstart (local — http://localhost:3000):
+#   bash scripts/init-env.sh && docker compose up -d
+#
+# Production (1 domain, automatic Let's Encrypt HTTPS):
+#   Set GLASSGATE_DOMAIN=glassgate.example.com in .env, then:
+#   docker compose --profile tls up -d
+#
+# Build from local source instead of pulling GHCR images:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+#
+# Security: Never expose `postgres` (:5432), `executor` (:4002), or `firewall` (:8090) publicly.
+
+networks:
+  public_edge:
+    driver: bridge
+  executor_egress:
+    driver: bridge
+  internal_mesh:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg_data:
+  backup_staging:
+  firewall_hf_cache:
+  caddy_data:
+  caddy_config:
+
+configs:
+  caddyfile:
+    content: |
+      ${GLASSGATE_WEB_DOMAIN:-${GLASSGATE_DOMAIN:-localhost}} {
+        @api path /v1/* /mcp /mcp/* /healthz /readyz /.well-known/* /oauth/authorize /oauth/token /oauth/register /w/*/mcp /w/*/mcp/* /w/*/oauth/* /w/*/.well-known/*
+        handle @api {
+          reverse_proxy api:4000 {
+            flush_interval -1
+          }
+        }
+        handle {
+          reverse_proxy web:3000
+        }
+      }
+
+services:
+  postgres:
+    image: postgres:17.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-glassgate}
+      POSTGRES_USER: ${POSTGRES_USER:-glassgate_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - internal_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-glassgate_owner} -d ${POSTGRES_DB:-glassgate}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+
+  migrate:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-migrate:${GLASSGATE_IMAGE_TAG:-latest}
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-glassgate_owner}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-glassgate}
+      GLASSGATE_DB_EXECUTOR_PASSWORD: ${GLASSGATE_DB_EXECUTOR_PASSWORD:-${POSTGRES_PASSWORD}}
+      GLASSGATE_DB_APP_PASSWORD: ${GLASSGATE_DB_APP_PASSWORD:-${POSTGRES_PASSWORD}}
+      GLASSGATE_DB_WORKER_PASSWORD: ${GLASSGATE_DB_WORKER_PASSWORD:-${POSTGRES_PASSWORD}}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal_mesh
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  executor:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-executor:${GLASSGATE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      EXECUTOR_PORT: 4002
+      EXECUTOR_HOST: 0.0.0.0
+      # Least-privilege NOSUPERUSER NOBYPASSRLS login role inheriting glassgate_executor
+      DATABASE_URL: postgresql://glassgate_executor_login:${GLASSGATE_DB_EXECUTOR_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-glassgate}
+      GLASSGATE_ROOT_WRAPPING_KEY: ${GLASSGATE_ROOT_WRAPPING_KEY:?32-byte hex or base64 wrapping key required}
+      GLASSGATE_ROOT_WRAPPING_KEYS: ${GLASSGATE_ROOT_WRAPPING_KEYS:-}
+      GLASSGATE_ROOT_WRAPPING_KEY_FILE: ${GLASSGATE_ROOT_WRAPPING_KEY_FILE:-}
+      GLASSGATE_ROOT_WRAPPING_KEYS_FILE: ${GLASSGATE_ROOT_WRAPPING_KEYS_FILE:-}
+      GLASSGATE_EXECUTOR_AUTH_TOKEN: ${GLASSGATE_EXECUTOR_AUTH_TOKEN:?32+ char HMAC auth token required}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
+      SLACK_OAUTH_CLIENT_SECRET: ${SLACK_OAUTH_CLIENT_SECRET:-}
+      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:-}
+      FIGMA_OAUTH_CLIENT_SECRET: ${FIGMA_OAUTH_CLIENT_SECRET:-}
+      VERCEL_OAUTH_CLIENT_SECRET: ${VERCEL_OAUTH_CLIENT_SECRET:-}
+      MICROSOFT_OAUTH_CLIENT_SECRET: ${MICROSOFT_OAUTH_CLIENT_SECRET:-}
+      DROPBOX_OAUTH_CLIENT_SECRET: ${DROPBOX_OAUTH_CLIENT_SECRET:-}
+      SPOTIFY_OAUTH_CLIENT_SECRET: ${SPOTIFY_OAUTH_CLIENT_SECRET:-}
+      GLASSGATE_INSTANCE_ID: ${GLASSGATE_INSTANCE_ID:-glassgate-selfhosted}
+      GLASSGATE_TELEMETRY: ${GLASSGATE_TELEMETRY:-}
+      GLASSGATE_TELEMETRY_ENABLED: ${GLASSGATE_TELEMETRY_ENABLED:-}
+      GLASSGATE_TELEMETRY_DISABLED: ${GLASSGATE_TELEMETRY_DISABLED:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      GLASSGATE_POSTHOG_KEY: ${GLASSGATE_POSTHOG_KEY:-}
+      GLASSGATE_POSTHOG_HOST: ${GLASSGATE_POSTHOG_HOST:-}
+    expose:
+      - "4002"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Dedicated egress network keeps executor off public_edge (unreachable from web/caddy/traefik)
+    networks:
+      - executor_egress
+      - internal_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4002/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  api:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-api:${GLASSGATE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    # Note: api intentionally does NOT receive GLASSGATE_ROOT_WRAPPING_KEY* or *_OAUTH_CLIENT_SECRET (ADR-001)
+    environment:
+      NODE_ENV: production
+      API_PORT: 4000
+      API_HOST: 0.0.0.0
+      # Non-superuser DB login inheriting glassgate_app (PostgreSQL blocks secret ciphertext tables at DB ACL layer)
+      DATABASE_URL: postgresql://glassgate_api_login:${GLASSGATE_DB_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-glassgate}
+      GLASSGATE_DOMAIN: ${GLASSGATE_DOMAIN:-}
+      GLASSGATE_PUBLIC_URL: ${GLASSGATE_PUBLIC_URL:-}
+      GLASSGATE_MCP_URL: ${GLASSGATE_MCP_URL:-}
+      GLASSGATE_WEB_ORIGIN: ${GLASSGATE_WEB_ORIGIN:-}
+      GLASSGATE_EXECUTOR_URL: ${GLASSGATE_EXECUTOR_URL:-http://executor:4002}
+      GLASSGATE_EXECUTOR_AUTH_TOKEN: ${GLASSGATE_EXECUTOR_AUTH_TOKEN:?32+ char HMAC auth token required}
+      GLASSGATE_INSTANCE_ID: ${GLASSGATE_INSTANCE_ID:-glassgate-selfhosted}
+      GLASSGATE_RP_ID: ${GLASSGATE_RP_ID:-}
+      GLASSGATE_DEV_AUTH: ${GLASSGATE_DEV_AUTH:-false}
+      GLASSGATE_HOSTED_MODE: ${GLASSGATE_HOSTED_MODE:-false}
+      GLASSGATE_ADMIN_EMAILS: ${GLASSGATE_ADMIN_EMAILS:-}
+      GLASSGATE_TURNSTILE_SITE_KEY: ${GLASSGATE_TURNSTILE_SITE_KEY:-}
+      GLASSGATE_TURNSTILE_SECRET_KEY: ${GLASSGATE_TURNSTILE_SECRET_KEY:-}
+      GLASSGATE_GOOGLE_AUTH_CLIENT_ID: ${GLASSGATE_GOOGLE_AUTH_CLIENT_ID:-${GOOGLE_AUTH_CLIENT_ID:-}}
+      GLASSGATE_GOOGLE_AUTH_CLIENT_SECRET: ${GLASSGATE_GOOGLE_AUTH_CLIENT_SECRET:-${GOOGLE_AUTH_CLIENT_SECRET:-}}
+      GLASSGATE_FEATURE_DIAGNOSTICS: ${GLASSGATE_FEATURE_DIAGNOSTICS:-false}
+      GLASSGATE_FIREWALL_SIDECAR_URL: ${GLASSGATE_FIREWALL_SIDECAR_URL:-http://firewall:8090}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      CLOUDFLARE_AI_TOKEN: ${CLOUDFLARE_AI_TOKEN:-}
+      CLOUDFLARE_CLEF_MODEL: ${CLOUDFLARE_CLEF_MODEL:-@cf/cloudflare/clef-flash}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      TYPESAFE_BASE_URL: ${TYPESAFE_BASE_URL:-https://api.typesafe.ai}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+      SLACK_OAUTH_CLIENT_ID: ${SLACK_OAUTH_CLIENT_ID:-}
+      GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
+      FIGMA_OAUTH_CLIENT_ID: ${FIGMA_OAUTH_CLIENT_ID:-}
+      VERCEL_OAUTH_CLIENT_ID: ${VERCEL_OAUTH_CLIENT_ID:-}
+      MICROSOFT_OAUTH_CLIENT_ID: ${MICROSOFT_OAUTH_CLIENT_ID:-}
+      DROPBOX_OAUTH_CLIENT_ID: ${DROPBOX_OAUTH_CLIENT_ID:-}
+      SPOTIFY_OAUTH_CLIENT_ID: ${SPOTIFY_OAUTH_CLIENT_ID:-}
+      # APNs identifiers only (push diagnostics); the .p8 signing key goes to the worker alone
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-com.glassgate.companion}
+      APNS_SANDBOX: ${APNS_SANDBOX:-true}
+      GLASSGATE_TELEMETRY: ${GLASSGATE_TELEMETRY:-}
+      GLASSGATE_TELEMETRY_ENABLED: ${GLASSGATE_TELEMETRY_ENABLED:-}
+      GLASSGATE_TELEMETRY_DISABLED: ${GLASSGATE_TELEMETRY_DISABLED:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      GLASSGATE_POSTHOG_KEY: ${GLASSGATE_POSTHOG_KEY:-}
+      GLASSGATE_POSTHOG_HOST: ${GLASSGATE_POSTHOG_HOST:-}
+    expose:
+      - "4000"
+    ports:
+      - "127.0.0.1:${GLASSGATE_API_HOST_PORT:-4000}:4000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      executor:
+        condition: service_healthy
+    networks:
+      - public_edge
+      - internal_mesh
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  worker:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-worker:${GLASSGATE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      # Non-superuser DB login inheriting glassgate_worker (PostgreSQL blocks secret ciphertext tables at DB ACL layer)
+      DATABASE_URL: postgresql://glassgate_worker_login:${GLASSGATE_DB_WORKER_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-glassgate}
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-com.glassgate.companion}
+      APNS_PRIVATE_KEY_PATH: ${APNS_PRIVATE_KEY_PATH:-}
+      APNS_PRIVATE_KEY: ${APNS_PRIVATE_KEY:-}
+      APNS_SANDBOX: ${APNS_SANDBOX:-true}
+      GLASSGATE_INSTANCE_ID: ${GLASSGATE_INSTANCE_ID:-glassgate-selfhosted}
+      GLASSGATE_TELEMETRY: ${GLASSGATE_TELEMETRY:-}
+      GLASSGATE_TELEMETRY_ENABLED: ${GLASSGATE_TELEMETRY_ENABLED:-}
+      GLASSGATE_TELEMETRY_DISABLED: ${GLASSGATE_TELEMETRY_DISABLED:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      GLASSGATE_POSTHOG_KEY: ${GLASSGATE_POSTHOG_KEY:-}
+      GLASSGATE_POSTHOG_HOST: ${GLASSGATE_POSTHOG_HOST:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - public_edge
+      - internal_mesh
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  web:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-web:${GLASSGATE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+      GLASSGATE_DOMAIN: ${GLASSGATE_DOMAIN:-}
+      GLASSGATE_PUBLIC_URL: ${GLASSGATE_PUBLIC_URL:-}
+      GLASSGATE_API_URL: ${GLASSGATE_PUBLIC_URL:-}
+      GLASSGATE_MCP_URL: ${GLASSGATE_MCP_URL:-}
+      GLASSGATE_DEV_AUTH: ${GLASSGATE_DEV_AUTH:-false}
+      GLASSGATE_HOSTED_MODE: ${GLASSGATE_HOSTED_MODE:-false}
+      GLASSGATE_TURNSTILE_SITE_KEY: ${GLASSGATE_TURNSTILE_SITE_KEY:-}
+      GLASSGATE_SOURCE_URL: ${GLASSGATE_SOURCE_URL:-https://github.com/glassgatehq/glassgate}
+      GLASSGATE_TELEMETRY: ${GLASSGATE_TELEMETRY:-}
+      GLASSGATE_TELEMETRY_ENABLED: ${GLASSGATE_TELEMETRY_ENABLED:-}
+      GLASSGATE_TELEMETRY_DISABLED: ${GLASSGATE_TELEMETRY_DISABLED:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      GLASSGATE_POSTHOG_KEY: ${GLASSGATE_POSTHOG_KEY:-}
+      GLASSGATE_POSTHOG_HOST: ${GLASSGATE_POSTHOG_HOST:-}
+    expose:
+      - "3000"
+    ports:
+      - "127.0.0.1:${GLASSGATE_WEB_HOST_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - public_edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/runtime-config || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Optional automatic HTTPS edge proxy (enable with `--profile tls`)
+  caddy:
+    image: caddy:2.9.1-alpine
+    profiles: ["tls", "standalone-tls"]
+    restart: unless-stopped
+    environment:
+      GLASSGATE_DOMAIN: ${GLASSGATE_DOMAIN:-localhost}
+      GLASSGATE_WEB_DOMAIN: ${GLASSGATE_WEB_DOMAIN:-${GLASSGATE_DOMAIN:-localhost}}
+    ports:
+      - "80:80"
+      - "443:443"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    networks:
+      - public_edge
+    security_opt:
+      - no-new-privileges:true
+
+  # Zero-GPU Apache-2.0 ONNX prompt-injection sidecar (Horizon-Labs/prompt-injection-guard-small)
+  firewall:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-firewall:${GLASSGATE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      GLASSGATE_INJECTION_MODEL: ${GLASSGATE_INJECTION_MODEL:-Horizon-Labs/prompt-injection-guard-small}
+      GLASSGATE_ONNX_FILE: ${GLASSGATE_ONNX_FILE:-onnx/model_quantized.onnx}
+      ORT_THREADS: ${ORT_THREADS:-2}
+      GLASSGATE_INSTANCE_ID: ${GLASSGATE_INSTANCE_ID:-glassgate-selfhosted}
+      GLASSGATE_TELEMETRY: ${GLASSGATE_TELEMETRY:-}
+      GLASSGATE_TELEMETRY_ENABLED: ${GLASSGATE_TELEMETRY_ENABLED:-}
+      GLASSGATE_TELEMETRY_DISABLED: ${GLASSGATE_TELEMETRY_DISABLED:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      GLASSGATE_POSTHOG_KEY: ${GLASSGATE_POSTHOG_KEY:-}
+      GLASSGATE_POSTHOG_HOST: ${GLASSGATE_POSTHOG_HOST:-}
+    volumes:
+      - firewall_hf_cache:/home/firewall/.cache/huggingface
+    expose:
+      - "8090"
+    networks:
+      - internal_mesh
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

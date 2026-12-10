@@ -1,0 +1,40 @@
+Glassgate
+Copyright (C) 2026 Markus Haug
+SPDX-License-Identifier: AGPL-3.0-only
+
+Glassgate-owned core source code in this repository is licensed under the
+GNU Affero General Public License v3.0 only (AGPL-3.0-only). See LICENSE
+for the full license text and LICENSING.md for commercial use, source-offer
+access, and contribution notes.
+
+Third-Party Software & Adapted Works
+====================================
+
+This repository integrates and depends on third-party open-source packages
+and adapted algorithms whose original licenses and notices remain in full
+effect. Nothing in this repository relicenses third-party works.
+
+Adapted code / algorithms:
+- Mem0 OSS (https://github.com/mem0ai/mem0)
+  License: Apache-2.0
+  Attribution: Retrieval and entity-scoring algorithms adapted in
+  packages/memory (@glassgate/memory). Copyright Mem0.
+
+Key Node.js / TypeScript dependencies:
+- Fastify, @fastify/cookie, @fastify/cors, @fastify/rate-limit,
+  @fastify/websocket, Next.js, React, React DOM, Tailwind CSS,
+  @modelcontextprotocol/sdk, @simplewebauthn/browser,
+  @simplewebauthn/server, zod, jose, pino, pg, vitest (MIT)
+- Drizzle ORM, TypeScript, Playwright (Apache-2.0)
+- Lucide React (ISC)
+- Transitive build/runtime dependencies with copyleft or attribution terms:
+  - lightningcss (MPL-2.0) — CSS minifier/bundler used via Tailwind CSS
+  - @img/sharp-libvips-* (LGPL-3.0-or-later) — optional Next.js image helper
+  - caniuse-lite (CC-BY-4.0) — browser feature database used at build time
+
+Key Python / ONNX Firewall Sidecar dependencies (apps/firewall/):
+- FastAPI, Uvicorn, ONNX Runtime, Pydantic (MIT)
+- Hugging Face Transformers, huggingface-hub (Apache-2.0)
+- NumPy (BSD-3-Clause)
+- Default downloaded model weights: Horizon-Labs/prompt-injection-guard-small
+  (Apache-2.0; downloaded at container runtime, not bundled in this repository)

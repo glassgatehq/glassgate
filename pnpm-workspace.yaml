@@ -1,0 +1,6 @@
+packages:
+  - "apps/web"
+  - "apps/api"
+  - "apps/worker"
+  - "apps/executor"
+  - "packages/*"

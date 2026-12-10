@@ -1,0 +1,50 @@
+FROM node:22-alpine AS base
+# Node's default 250 ms per-address connect attempt fails every request on links with ~300 ms RTT
+# when IPv6 is unroutable (registry installs at build time, connector/OAuth/APNs calls at runtime).
+ENV NODE_OPTIONS=--network-family-autoselection-attempt-timeout=1000
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+WORKDIR /app
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* tsconfig.base.json turbo.json ./
+COPY packages ./packages
+COPY apps/api ./apps/api
+COPY apps/worker ./apps/worker
+COPY apps/executor ./apps/executor
+COPY apps/web/package.json ./apps/web/package.json
+
+RUN pnpm install --frozen-lockfile || pnpm install
+RUN pnpm --filter @glassgate/contracts --filter @glassgate/database --filter @glassgate/auth \
+  --filter @glassgate/policy --filter @glassgate/approvals --filter @glassgate/credentials \
+  --filter @glassgate/firewall --filter @glassgate/integrations --filter @glassgate/memory --filter @glassgate/skills \
+  --filter @glassgate/telemetry \
+  --filter @glassgate/api --filter @glassgate/worker --filter @glassgate/executor build
+
+FROM base AS migrate
+USER node
+CMD ["node", "packages/database/dist/migrate.js"]
+
+FROM base AS api
+ARG GLASSGATE_VERSION=0.1.0
+ARG GLASSGATE_COMMIT_SHA=""
+ENV GLASSGATE_VERSION=$GLASSGATE_VERSION
+ENV GLASSGATE_COMMIT_SHA=$GLASSGATE_COMMIT_SHA
+USER node
+EXPOSE 4000
+CMD ["node", "apps/api/dist/index.js"]
+
+FROM base AS worker
+ARG GLASSGATE_VERSION=0.1.0
+ARG GLASSGATE_COMMIT_SHA=""
+ENV GLASSGATE_VERSION=$GLASSGATE_VERSION
+ENV GLASSGATE_COMMIT_SHA=$GLASSGATE_COMMIT_SHA
+USER node
+CMD ["node", "apps/worker/dist/index.js"]
+
+FROM base AS executor
+ARG GLASSGATE_VERSION=0.1.0
+ARG GLASSGATE_COMMIT_SHA=""
+ENV GLASSGATE_VERSION=$GLASSGATE_VERSION
+ENV GLASSGATE_COMMIT_SHA=$GLASSGATE_COMMIT_SHA
+USER node
+EXPOSE 4002
+CMD ["node", "apps/executor/dist/index.js"]

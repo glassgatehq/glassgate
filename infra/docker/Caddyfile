@@ -1,0 +1,11 @@
+{$GLASSGATE_WEB_DOMAIN:{$GLASSGATE_DOMAIN:localhost}} {
+  @api path /v1/* /mcp /mcp/* /healthz /readyz /.well-known/* /oauth/authorize /oauth/token /oauth/register /w/*/mcp /w/*/mcp/* /w/*/oauth/* /w/*/.well-known/*
+  handle @api {
+    reverse_proxy api:4000 {
+      flush_interval -1
+    }
+  }
+  handle {
+    reverse_proxy web:3000
+  }
+}

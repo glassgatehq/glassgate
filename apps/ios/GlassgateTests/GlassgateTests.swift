@@ -1,0 +1,458 @@
+import XCTest
+import CryptoKit
+@testable import Glassgate
+
+final class GlassgateTests: XCTestCase {
+    func testDeviceP256KeyFormatsSPKIPEMAndSignsChallenge() throws {
+        let priv = P256.Signing.PrivateKey()
+        let store = DeviceCryptoStore()
+        let formatted = store.formatPublicKey(priv.publicKey)
+
+        XCTAssertTrue(formatted.publicKeyPEM.hasPrefix("-----BEGIN PUBLIC KEY-----"))
+        XCTAssertTrue(formatted.fingerprint.hasPrefix("SHA256:"))
+
+        let challenge = "glassgate:approval:v1:{\"approvalId\":\"test\"}"
+        let sig = try priv.signature(for: Data(challenge.utf8))
+        XCTAssertTrue(priv.publicKey.isValidSignature(sig, for: Data(challenge.utf8)))
+        XCTAssertFalse(priv.publicKey.isValidSignature(sig, for: Data((challenge + "x").utf8)))
+    }
+
+    @MainActor
+    func testClientProfileDefaults() {
+        UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.profiles.v2")
+        UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.selectedProfileID.v2")
+        let client = GlassgateClient()
+        XCTAssertEqual(client.activeProfile.name, "glassgate")
+        XCTAssertEqual(GlassgateClient.appVersion, "0.1.0")
+        XCTAssertFalse(client.security.lockedDown)
+        XCTAssertEqual(client.pendingApprovalsCount, 0)
+    }
+
+    @MainActor
+    func testDeviceTokenHexEncoding() {
+        let client = GlassgateClient()
+        let tokenBytes = Data([0x01, 0xAB, 0xFF, 0x00, 0x42])
+        client.handleDeviceToken(tokenBytes)
+        XCTAssertEqual(client.apnsTokenHex, "01abff0042")
+        XCTAssertEqual(GlassgateClient.detectApnsEnvironment(), "sandbox")
+    }
+
+    func testPairingPayloadParsesDeepLinkAndRawCode() {
+        let uri = "glassgate://pair?url=https%3A%2F%2Fglassgate.example.com&ws=33333333-3333-4333-8333-333333333333&token=gg_pair_abc123"
+        let parsed = PairingPayload.parse(uri)
+        XCTAssertEqual(parsed?.instanceURL, "https://glassgate.example.com")
+        XCTAssertEqual(parsed?.workspaceID, "33333333-3333-4333-8333-333333333333")
+        XCTAssertEqual(parsed?.pairingToken, "gg_pair_abc123")
+
+        let raw = PairingPayload.parse("gg_pair_manual", defaultBaseURL: "http://192.168.1.5:4100", defaultWorkspaceID: "ws-1")
+        XCTAssertEqual(raw?.instanceURL, "http://192.168.1.5:4100")
+        XCTAssertEqual(raw?.workspaceID, "ws-1")
+        XCTAssertEqual(raw?.pairingToken, "gg_pair_manual")
+
+        XCTAssertNil(PairingPayload.parse("   "))
+    }
+
+    func testApprovalReceiptAndDeviceDecodingIncludingStringifiedBigInts() throws {
+        let approvalJSON = """
+        {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "workspace_id": "33333333-3333-4333-8333-333333333333",
+          "workspace_name": "Work",
+          "action": "profile.access.request",
+          "resource_summary": "Linear (View only)",
+          "destination": "linear",
+          "key_fingerprint": null,
+          "operation_digest": "abcd1234",
+          "policy_revision": "2",
+          "security_epoch": "1",
+          "status": "pending",
+          "trusted_facts": {
+            "service": "Linear",
+            "provider": "linear",
+            "accessLevel": "read",
+            "plainImpacts": ["Can read issues in Work"]
+          },
+          "agent_reported_reason": "Need to read sprint tickets",
+          "expires_at": "2026-12-04T20:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let item = try JSONDecoder().decode(ApprovalItem.self, from: approvalJSON)
+        XCTAssertEqual(item.workspace_name, "Work")
+        XCTAssertEqual(item.policy_revision, 2)
+        XCTAssertEqual(item.security_epoch, 1)
+        XCTAssertEqual(item.trusted_facts?.service, "Linear")
+        XCTAssertEqual(item.trusted_facts?.accessLevel, "read")
+        XCTAssertEqual(item.trusted_facts?.plainImpacts, ["Can read issues in Work"])
+
+        let receiptJSON = """
+        {
+          "id": "88888888-8888-4888-8888-888888888888",
+          "workspace_id": "33333333-3333-4333-8333-333333333333",
+          "workspace_name": "Work",
+          "agent_name": "Claude Desktop",
+          "adapter": "github",
+          "action": "github.issue.create",
+          "stage": "executed",
+          "plain_summary": "Created GitHub issue #42",
+          "destination": "github.com/org/repo",
+          "policy_revision": "4",
+          "created_at": "2026-12-05T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let receipt = try JSONDecoder().decode(ReceiptItem.self, from: receiptJSON)
+        XCTAssertEqual(receipt.agent_name, "Claude Desktop")
+        XCTAssertEqual(receipt.stage, "executed")
+        XCTAssertEqual(receipt.policy_revision, 4)
+
+        let deviceJSON = """
+        {
+          "id": "55555555-5555-4555-8555-555555555555",
+          "name": "Test iPhone",
+          "platform": "ios",
+          "status": "active",
+          "assign_mode": "all_spaces",
+          "capabilities": ["biometric_approval", "apns"],
+          "purpose": "approval",
+          "algorithm": "ecdsa-p256-sha256",
+          "fingerprint": "SHA256:abc",
+          "has_push": true,
+          "apns_environment": "sandbox",
+          "last_seen_at": null,
+          "created_at": "2026-12-05T00:00:00Z",
+          "bindings": [
+            {
+              "id": "66666666-6666-4666-8666-666666666666",
+              "workspace_id": "33333333-3333-4333-8333-333333333333",
+              "workspace_name": "Work",
+              "user_device_id": "55555555-5555-4555-8555-555555555555",
+              "device_id": "77777777-7777-4777-8777-777777777777",
+              "enabled": true,
+              "device_status": "active",
+              "acknowledged_epoch": "7",
+              "has_push": true
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let userDevice = try JSONDecoder().decode(UserDeviceSummary.self, from: deviceJSON)
+        XCTAssertEqual(userDevice.name, "Test iPhone")
+        XCTAssertEqual(userDevice.assign_mode, "all_spaces")
+        XCTAssertEqual(userDevice.bindings.count, 1)
+        XCTAssertEqual(userDevice.bindings.first?.acknowledged_epoch, 7)
+    }
+
+    func testExpiryCountdownFormatting() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-05T10:00:00Z")!
+
+        let normal = GlassDateFormatter.countdown(until: "2026-12-05T10:04:15Z", now: now)
+        XCTAssertEqual(normal.text, "4m 15s left")
+        XCTAssertFalse(normal.isExpired)
+        XCTAssertFalse(normal.isUrgent)
+
+        let urgent = GlassDateFormatter.countdown(until: "2026-12-05T10:00:45Z", now: now)
+        XCTAssertEqual(urgent.text, "45s left")
+        XCTAssertFalse(urgent.isExpired)
+        XCTAssertTrue(urgent.isUrgent)
+
+        let expired = GlassDateFormatter.countdown(until: "2026-12-05T09:59:59Z", now: now)
+        XCTAssertEqual(expired.text, "Expired")
+        XCTAssertTrue(expired.isExpired)
+        XCTAssertTrue(expired.isUrgent)
+    }
+
+    func testBrandCatalogResolvesAgentsAndApps() {
+        let claude = BrandCatalog.agent(clientType: "claude", name: "Claude Desktop")
+        XCTAssertEqual(claude.name, "Claude Desktop")
+        XCTAssertTrue(claude.imageURLs.contains { $0.absoluteString.contains("claude.ai") })
+
+        let cursorByName = BrandCatalog.agent(clientType: nil, name: "Cursor IDE")
+        XCTAssertTrue(cursorByName.imageURLs.contains { $0.absoluteString.contains("cursor.com") })
+
+        let github = BrandCatalog.app(provider: "github", service: "GitHub", action: "github.issue.create", destination: "github.com/org/repo")
+        XCTAssertEqual(github.name, "GitHub")
+        XCTAssertTrue(github.imageURLs.contains { $0.absoluteString.contains("github.com") })
+
+        let testApp = BrandCatalog.app(provider: nil, action: "glassgate.test.approval", destination: "glassgate.local")
+        XCTAssertEqual(testApp.kind, .glassgate)
+    }
+
+    func testFirewallOverviewAndPushStatusDecoding() throws {
+        let fwJSON = """
+        {
+          "windowDays": 30,
+          "enabledSpacesCount": 1,
+          "totalSpacesCount": 2,
+          "activeMode": "enforce",
+          "engines": {
+            "heuristic": true,
+            "sidecarConfigured": true,
+            "sidecarReachable": true,
+            "sidecarModel": "prompt-injection-guard-small",
+            "cloudflareClef": true,
+            "typesafeJev": false
+          },
+          "summary": {
+            "totalCalls": "42",
+            "blockedCount": "3",
+            "approvalCount": 2,
+            "redactedCount": 5,
+            "avgLatencyMs": "18"
+          },
+          "coverage": {
+            "activeConnectionsCount": 4,
+            "cleanToolsCount": 24,
+            "flaggedToolsCount": 1
+          },
+          "flaggedTools": [
+            {
+              "id": "tool-1",
+              "workspace_id": "ws-1",
+              "workspace_name": "Work",
+              "name": "send_email",
+              "provider": "gmail",
+              "firewall_status": "suspicious"
+            }
+          ],
+          "recentEvents": [
+            {
+              "id": "ev-1",
+              "workspace_id": "ws-1",
+              "workspace_name": "Work",
+              "stage": "before_execute",
+              "provider": "cloudflare_clef",
+              "model": "@cf/cloudflare/clef-flash",
+              "outcome": "block",
+              "hook_id": "prompt_injection",
+              "score": 0.94,
+              "latency_ms": "21",
+              "created_at": "2026-12-05T10:00:00Z"
+            }
+          ],
+          "spaces": []
+        }
+        """.data(using: .utf8)!
+        let fw = try JSONDecoder().decode(FirewallOverview.self, from: fwJSON)
+        XCTAssertEqual(fw.activeMode, "enforce")
+        XCTAssertEqual(fw.summary.totalCalls, 42)
+        XCTAssertEqual(fw.summary.blockedCount, 3)
+        XCTAssertEqual(fw.summary.avgLatencyMs, 18)
+        XCTAssertEqual(fw.flaggedTools.first?.provider, "gmail")
+        XCTAssertEqual(fw.recentEvents.first?.latency_ms, 21)
+
+        let pushJSON = """
+        {
+          "apnsConfigured": false,
+          "apnsBundleId": "com.glassgate.companion",
+          "apnsSandboxDefault": true,
+          "thisDeviceHasPush": true,
+          "thisDeviceEnvironment": "sandbox",
+          "pushSubscriptionsCount": "1",
+          "lastApnsJob": {
+            "status": "completed",
+            "last_error": "apns_unconfigured_opaque_skipped",
+            "updated_at": "2026-12-05T10:00:00Z"
+          }
+        }
+        """.data(using: .utf8)!
+        let push = try JSONDecoder().decode(ServerPushStatus.self, from: pushJSON)
+        XCTAssertFalse(push.apnsConfigured)
+        XCTAssertTrue(push.thisDeviceHasPush)
+        XCTAssertEqual(push.pushSubscriptionsCount, 1)
+        XCTAssertEqual(push.lastApnsJob?.last_error, "apns_unconfigured_opaque_skipped")
+    }
+
+    func testPlainLanguageExplainerCoversApprovalsAndSafety() throws {
+        let ghIssueJSON = """
+        {
+          "id": "app-1",
+          "action": "github.issue.create",
+          "resource_summary": "Create issue in acme/app",
+          "destination": "github.com/acme/app",
+          "operation_digest": "deadbeef12345678",
+          "status": "pending",
+          "trusted_facts": { "repo": "acme/app", "branch": "main" },
+          "expires_at": "2026-12-06T20:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let ghItem = try JSONDecoder().decode(ApprovalItem.self, from: ghIssueJSON)
+        let ghSummary = PlainLanguageExplainer.approvalSummary(for: ghItem, appName: "GitHub", agentName: "Claude Desktop")
+        XCTAssertEqual(ghSummary.title, "Create GitHub Issue")
+        XCTAssertEqual(ghSummary.scopeHint, "One-Time")
+        XCTAssertTrue(ghSummary.plainExplanation.contains("Claude Desktop"))
+
+        let accessJSON = """
+        {
+          "id": "app-2",
+          "action": "profile.access.request",
+          "resource_summary": "Linear (View only)",
+          "destination": "linear",
+          "operation_digest": "cafebabe12345678",
+          "status": "pending",
+          "trusted_facts": { "service": "Linear", "provider": "linear", "accessLevel": "read" },
+          "expires_at": "2026-12-06T20:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let accessItem = try JSONDecoder().decode(ApprovalItem.self, from: accessJSON)
+        let accessSummary = PlainLanguageExplainer.approvalSummary(for: accessItem, appName: "Linear", agentName: "Cursor")
+        XCTAssertEqual(accessSummary.title, "Allow Linear (View Only)")
+        XCTAssertEqual(accessSummary.scopeHint, "View Only")
+        XCTAssertTrue(accessSummary.plainExplanation.contains("without making any changes"))
+
+        let eventJSON = """
+        {
+          "id": "ev-block",
+          "stage": "before_execute",
+          "provider": "heuristic",
+          "outcome": "block",
+          "latency_ms": 4,
+          "created_at": "2026-12-06T10:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let blockedEvent = try JSONDecoder().decode(FirewallEventItem.self, from: eventJSON)
+        let eventSummary = PlainLanguageExplainer.firewallEventSummary(for: blockedEvent)
+        XCTAssertEqual(eventSummary.title, "Stopped suspicious request")
+        XCTAssertTrue(eventSummary.plainExplanation.contains("blocked"))
+
+        XCTAssertTrue(PlainLanguageExplainer.safetyCeilingDescription("read_only").contains("only view"))
+        XCTAssertTrue(PlainLanguageExplainer.safetyCeilingDescription("ask_writes").contains("Face ID"))
+        XCTAssertTrue(PlainLanguageExplainer.profileDescription(preset: "read-only", name: "Reader").contains("never makes changes"))
+    }
+
+    func testPairingPayloadParsesSpkiPinsAndGrantModeDecoding() throws {
+        let uri = "glassgate://pair?url=https%3A%2F%2Fglassgate.example.com&ws=33333333-3333-4333-8333-333333333333&token=gg_pair_abc123&pins=sha256%2Fabc%3D%2Csha256%2Fdef%3D"
+        let parsed = PairingPayload.parse(uri)
+        XCTAssertEqual(parsed?.tlsSpkiPins, ["sha256/abc=", "sha256/def="])
+
+        let pinStore = GlassgatePinStore()
+        let host = "pin-test-\(UUID().uuidString.lowercased()).example.invalid"
+        let profileId = "test-prof-\(UUID().uuidString.lowercased())"
+        defer { pinStore.deleteRecord(profileID: profileId, host: host) }
+
+        // TOFU stores leaf + intermediate
+        let r1 = pinStore.evaluatePins(
+            profileID: profileId,
+            host: host,
+            leafPin: "sha256/leaf1=",
+            intermediatePin: "sha256/inter1="
+        )
+        guard case .success = r1 else { return XCTFail("Expected initial TOFU pin to succeed") }
+
+        // Renewed leaf with matching intermediate succeeds and rotates leaf pin
+        let r2 = pinStore.evaluatePins(
+            profileID: profileId,
+            host: host,
+            leafPin: "sha256/leaf2=",
+            intermediatePin: "sha256/inter1="
+        )
+        guard case .success(let rotated) = r2 else { return XCTFail("Expected intermediate-backed rotation to succeed") }
+        XCTAssertEqual(rotated.leafPin, "sha256/leaf2=")
+
+        // Mismatched leaf + intermediate fails closed
+        let r3 = pinStore.evaluatePins(
+            profileID: profileId,
+            host: host,
+            leafPin: "sha256/rogue=",
+            intermediatePin: "sha256/rogueInter="
+        )
+        guard case .failure(let mismatch) = r3 else { return XCTFail("Expected mismatched pin to fail closed") }
+        XCTAssertEqual(mismatch.receivedLeafPin, "sha256/rogue=")
+
+        // Strict leaf mode rejects even if intermediate matches
+        pinStore.setStrictLeafMode(true, profileID: profileId, host: host)
+        let r4 = pinStore.evaluatePins(
+            profileID: profileId,
+            host: host,
+            leafPin: "sha256/leaf3=",
+            intermediatePin: "sha256/inter1="
+        )
+        guard case .failure = r4 else { return XCTFail("Expected strict leaf mode to reject leaf rotation") }
+    }
+
+    func testTelemetrySanitizationAndOptOutFlags() {
+        XCTAssertTrue(GlassgateTelemetry.isEnvOptedOut(["GLASSGATE_TELEMETRY": "false"]))
+        XCTAssertTrue(GlassgateTelemetry.isEnvOptedOut(["GLASSGATE_TELEMETRY_DISABLED": "true"]))
+        XCTAssertTrue(GlassgateTelemetry.isEnvOptedOut(["GLASSGATE_TELEMETRY_ENABLED": "false"]))
+        XCTAssertTrue(GlassgateTelemetry.isEnvOptedOut(["DO_NOT_TRACK": "1"]))
+        XCTAssertFalse(GlassgateTelemetry.isEnvOptedOut([:]))
+
+        let syntheticPath = ["", "Users", "synthetic", "secrets"].joined(separator: "/")
+        let sanitized = GlassgateTelemetry.sanitizeProperties([
+            "decision": "approved",
+            "grant_mode": "lease_15m",
+            "email": "alice@example.com",
+            "workspaceName": "Private Space",
+            "outcome": "https://secret.internal/mcp",
+            "platform": syntheticPath
+        ])
+        XCTAssertEqual(sanitized["decision"] as? String, "approved")
+        XCTAssertEqual(sanitized["grant_mode"] as? String, "lease_15m")
+        XCTAssertEqual(sanitized["$process_person_profile"] as? Bool, false)
+        XCTAssertEqual(sanitized["$geoip_disable"] as? Bool, true)
+        XCTAssertNil(sanitized["email"])
+        XCTAssertNil(sanitized["workspaceName"])
+        XCTAssertNil(sanitized["outcome"])
+        XCTAssertEqual(sanitized["platform"] as? String, "ios")
+    }
+
+    func testFeatureFlagsDefaultsDiagnosticsOff() throws {
+        let empty = try JSONDecoder().decode(FeatureFlags.self, from: Data("{}".utf8))
+        XCTAssertFalse(empty.enableDiagnostics)
+
+        let off = try JSONDecoder().decode(FeatureFlags.self, from: Data("{\"enableDiagnostics\":false}".utf8))
+        XCTAssertFalse(off.enableDiagnostics)
+
+        let on = try JSONDecoder().decode(FeatureFlags.self, from: Data("{\"enableDiagnostics\":true}".utf8))
+        XCTAssertTrue(on.enableDiagnostics)
+    }
+
+    func testSecurityStatusCapabilitiesAndSpaceRolesDecode() throws {
+        let hosted = try JSONDecoder().decode(
+            SecurityStatus.self,
+            from: Data(#"{"securityEpoch":"7","lockedDown":false,"reason":null,"instanceLockdownAvailable":false,"instanceRestoreAvailable":true}"#.utf8)
+        )
+        XCTAssertEqual(hosted.securityEpoch, 7)
+        XCTAssertEqual(hosted.instanceLockdownAvailable, false)
+        XCTAssertEqual(hosted.instanceRestoreAvailable, true)
+
+        let legacy = try JSONDecoder().decode(SecurityStatus.self, from: Data(#"{"securityEpoch":1,"lockedDown":true}"#.utf8))
+        XCTAssertNil(legacy.instanceLockdownAvailable)
+        XCTAssertNil(legacy.instanceRestoreAvailable)
+
+        let spaces = try JSONDecoder().decode(
+            [WorkspaceSummary].self,
+            from: Data(#"[{"id":"a","name":"Work","slug":"work","suspended":true,"role":"owner"},{"id":"b","name":"Team","slug":"team","role":"member"},{"id":"c","name":"Old","slug":"old"}]"#.utf8)
+        )
+        XCTAssertTrue(spaces[0].isOwner)
+        XCTAssertTrue(spaces[0].suspended)
+        XCTAssertFalse(spaces[1].isOwner)
+        XCTAssertFalse(spaces[1].suspended)
+        XCTAssertTrue(spaces[2].isOwner)
+    }
+
+    @MainActor
+    func testServerUrlNormalizationAndTlsErrorDescriptions() {
+        XCTAssertEqual(GlassgateSPKI.normalizeServerURL("api.example.com/"), "https://api.example.com")
+        XCTAssertEqual(GlassgateSPKI.normalizeServerURL("http://api.example.com/"), "https://api.example.com")
+        XCTAssertEqual(GlassgateSPKI.normalizeServerURL("localhost:4100/"), "http://localhost:4100")
+        XCTAssertEqual(GlassgateSPKI.normalizeServerURL("http://127.0.0.1:4000"), "http://127.0.0.1:4000")
+        XCTAssertNil(GlassgateSPKI.normalizeServerURL("   "))
+
+        let parsedBare = PairingPayload.parse("gg_pair_tok", defaultBaseURL: "api.example.com/", defaultWorkspaceID: "ws-1")
+        XCTAssertEqual(parsedBare?.instanceURL, "https://api.example.com")
+        XCTAssertEqual(parsedBare?.pairingToken, "gg_pair_tok")
+
+        let pinStore = GlassgatePinStore()
+        let host = "clear-tofu-\(UUID().uuidString.lowercased()).example.invalid"
+        let prof = "prof-\(UUID().uuidString.lowercased())"
+        defer { pinStore.deleteRecord(profileID: prof, host: host) }
+        _ = pinStore.evaluatePins(profileID: prof, host: host, leafPin: "sha256/a=", intermediatePin: "sha256/b=")
+        XCTAssertNotNil(pinStore.loadRecord(profileID: prof, host: host))
+        pinStore.clearNonStrictTofuPin(profileID: prof, host: host)
+        XCTAssertNil(pinStore.loadRecord(profileID: prof, host: host))
+
+        let client = GlassgateClient()
+        let tlsMsg = client.describeError(URLError(.secureConnectionFailed), host: "api.example.com")
+        XCTAssertTrue(tlsMsg.contains("TLS connection failed"))
+        XCTAssertTrue(tlsMsg.contains("api.example.com"))
+    }
+}

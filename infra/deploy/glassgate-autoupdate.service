@@ -1,0 +1,11 @@
+[Unit]
+Description=Glassgate safe pull-based zero-downtime auto-updater
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/glassgate
+ExecStart=/opt/glassgate/infra/deploy/auto-update.sh
+StandardOutput=journal
+StandardError=journal

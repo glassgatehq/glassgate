@@ -1,0 +1,481 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0793DB9867CBC3E07105CEC8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 592020966AD8FC1FDACDDDC8 /* Assets.xcassets */; };
+		0941F955C8258DC487320167 /* GlassgateTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1182C9D9C4C832331605E747 /* GlassgateTheme.swift */; };
+		140FD15769C4F45FA630D57B /* FirewallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DE71B061DA2A45CD41C88B1 /* FirewallView.swift */; };
+		330AD9A6CACDC5CCCB02EB93 /* ApprovalsInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57D9D1B489B23184800351A6 /* ApprovalsInboxView.swift */; };
+		4F8BF36040C0E6EF0581EA0E /* DevicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F91E8B2454CEEEDCC8B9E29 /* DevicesView.swift */; };
+		685268BE27D6C4BD6767E8A5 /* GlassgateApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3966B08520CFBC7BF575778D /* GlassgateApp.swift */; };
+		6E70C2E5C3F0DADC998DF808 /* GlassgatePinnedSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A2824A635A6F1260AAF2643 /* GlassgatePinnedSession.swift */; };
+		8009FDD1EA393BCD02AC40B0 /* LogsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0003DAD624849C02E5B6902 /* LogsView.swift */; };
+		A0E15954C785E3B4A61296C6 /* GlassgateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7236CD88711D3487EFF97E3B /* GlassgateTests.swift */; };
+		B266A6776C8616C09C7EA427 /* DeviceCryptoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AABADB3D393E89144647D9E /* DeviceCryptoStore.swift */; };
+		B76ED7ED08637591C452CB95 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50122EF52194F3AEEAB950EA /* QRScannerView.swift */; };
+		E228C67D629A2BEB30C02408 /* GlassgateTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */; };
+		EF331F484BB526DD63C52B34 /* BrandLogos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79728D65B5156B3BFA6A282E /* BrandLogos.swift */; };
+		FF064A1B16BEC0C72396776D /* GlassgateClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A7B4E8E5DA5CE1357B1E92F /* GlassgateClient.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		011553BBB360B6BD743F2AA9 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 04CF107021B756E7A7A02D1C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4ED050CAE22100490D34EF8F;
+			remoteInfo = Glassgate;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		1182C9D9C4C832331605E747 /* GlassgateTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateTheme.swift; sourceTree = "<group>"; };
+		1AABADB3D393E89144647D9E /* DeviceCryptoStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCryptoStore.swift; sourceTree = "<group>"; };
+		1F91E8B2454CEEEDCC8B9E29 /* DevicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesView.swift; sourceTree = "<group>"; };
+		3966B08520CFBC7BF575778D /* GlassgateApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateApp.swift; sourceTree = "<group>"; };
+		3A7B4E8E5DA5CE1357B1E92F /* GlassgateClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateClient.swift; sourceTree = "<group>"; };
+		50122EF52194F3AEEAB950EA /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
+		57D9D1B489B23184800351A6 /* ApprovalsInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsInboxView.swift; sourceTree = "<group>"; };
+		592020966AD8FC1FDACDDDC8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		5A2824A635A6F1260AAF2643 /* GlassgatePinnedSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgatePinnedSession.swift; sourceTree = "<group>"; };
+		6DE71B061DA2A45CD41C88B1 /* FirewallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirewallView.swift; sourceTree = "<group>"; };
+		7196F87C70338DAE919AF881 /* Glassgate.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Glassgate.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		7236CD88711D3487EFF97E3B /* GlassgateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateTests.swift; sourceTree = "<group>"; };
+		79728D65B5156B3BFA6A282E /* BrandLogos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrandLogos.swift; sourceTree = "<group>"; };
+		AC6D6669664692D52B58F590 /* Glassgate.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Glassgate.entitlements; sourceTree = "<group>"; };
+		B0003DAD624849C02E5B6902 /* LogsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsView.swift; sourceTree = "<group>"; };
+		EDEC663F14694FF23541844D /* GlassgateTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = GlassgateTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateTelemetry.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0EFC105B1CEF720D31A988CF /* Glassgate */ = {
+			isa = PBXGroup;
+			children = (
+				57D9D1B489B23184800351A6 /* ApprovalsInboxView.swift */,
+				592020966AD8FC1FDACDDDC8 /* Assets.xcassets */,
+				79728D65B5156B3BFA6A282E /* BrandLogos.swift */,
+				1AABADB3D393E89144647D9E /* DeviceCryptoStore.swift */,
+				1F91E8B2454CEEEDCC8B9E29 /* DevicesView.swift */,
+				6DE71B061DA2A45CD41C88B1 /* FirewallView.swift */,
+				AC6D6669664692D52B58F590 /* Glassgate.entitlements */,
+				3966B08520CFBC7BF575778D /* GlassgateApp.swift */,
+				3A7B4E8E5DA5CE1357B1E92F /* GlassgateClient.swift */,
+				5A2824A635A6F1260AAF2643 /* GlassgatePinnedSession.swift */,
+				FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */,
+				1182C9D9C4C832331605E747 /* GlassgateTheme.swift */,
+				B0003DAD624849C02E5B6902 /* LogsView.swift */,
+				50122EF52194F3AEEAB950EA /* QRScannerView.swift */,
+			);
+			path = Glassgate;
+			sourceTree = "<group>";
+		};
+		30527C90F7C2662EA4F994F5 = {
+			isa = PBXGroup;
+			children = (
+				0EFC105B1CEF720D31A988CF /* Glassgate */,
+				3CA9F3438238A51D85E09C8B /* GlassgateTests */,
+				43DFDA2ABA55706D07BAA545 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		3CA9F3438238A51D85E09C8B /* GlassgateTests */ = {
+			isa = PBXGroup;
+			children = (
+				7236CD88711D3487EFF97E3B /* GlassgateTests.swift */,
+			);
+			path = GlassgateTests;
+			sourceTree = "<group>";
+		};
+		43DFDA2ABA55706D07BAA545 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				7196F87C70338DAE919AF881 /* Glassgate.app */,
+				EDEC663F14694FF23541844D /* GlassgateTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		097F0830E9203DA0C2BCA269 /* GlassgateTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E70DFC878E0A9F90CD39225F /* Build configuration list for PBXNativeTarget "GlassgateTests" */;
+			buildPhases = (
+				47D13178828C1563DEEA8B08 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A8465FFE47C4FB0A46EF1686 /* PBXTargetDependency */,
+			);
+			name = GlassgateTests;
+			packageProductDependencies = (
+			);
+			productName = GlassgateTests;
+			productReference = EDEC663F14694FF23541844D /* GlassgateTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		4ED050CAE22100490D34EF8F /* Glassgate */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 39AAB4AD7C058D48F5DFAF4F /* Build configuration list for PBXNativeTarget "Glassgate" */;
+			buildPhases = (
+				ABD6DDFDDADB4D7082105723 /* Sources */,
+				92C923554BB8273EBE40B913 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Glassgate;
+			packageProductDependencies = (
+			);
+			productName = Glassgate;
+			productReference = 7196F87C70338DAE919AF881 /* Glassgate.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		04CF107021B756E7A7A02D1C /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					4ED050CAE22100490D34EF8F = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 70C5B317E8645639A471B1A9 /* Build configuration list for PBXProject "Glassgate" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 30527C90F7C2662EA4F994F5;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 43DFDA2ABA55706D07BAA545 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4ED050CAE22100490D34EF8F /* Glassgate */,
+				097F0830E9203DA0C2BCA269 /* GlassgateTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		92C923554BB8273EBE40B913 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0793DB9867CBC3E07105CEC8 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		47D13178828C1563DEEA8B08 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A0E15954C785E3B4A61296C6 /* GlassgateTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		ABD6DDFDDADB4D7082105723 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				330AD9A6CACDC5CCCB02EB93 /* ApprovalsInboxView.swift in Sources */,
+				EF331F484BB526DD63C52B34 /* BrandLogos.swift in Sources */,
+				B266A6776C8616C09C7EA427 /* DeviceCryptoStore.swift in Sources */,
+				4F8BF36040C0E6EF0581EA0E /* DevicesView.swift in Sources */,
+				140FD15769C4F45FA630D57B /* FirewallView.swift in Sources */,
+				685268BE27D6C4BD6767E8A5 /* GlassgateApp.swift in Sources */,
+				FF064A1B16BEC0C72396776D /* GlassgateClient.swift in Sources */,
+				6E70C2E5C3F0DADC998DF808 /* GlassgatePinnedSession.swift in Sources */,
+				E228C67D629A2BEB30C02408 /* GlassgateTelemetry.swift in Sources */,
+				0941F955C8258DC487320167 /* GlassgateTheme.swift in Sources */,
+				8009FDD1EA393BCD02AC40B0 /* LogsView.swift in Sources */,
+				B76ED7ED08637591C452CB95 /* QRScannerView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A8465FFE47C4FB0A46EF1686 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4ED050CAE22100490D34EF8F /* Glassgate */;
+			targetProxy = 011553BBB360B6BD743F2AA9 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1262045749B6752C7CBA32F6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APS_ENVIRONMENT = development;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = BrandAccent;
+				CODE_SIGN_ENTITLEMENTS = Glassgate/Glassgate.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = glassgate;
+				INFOPLIST_KEY_CFBundleURLTypes = "[[\"CFBundleURLSchemes\": [\"glassgate\"]]]";
+				INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Scan glassgate pairing QR codes.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.glassgate.companion;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		3F8F3D3ABE87C32225839C0A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		4BFB60DDE30DF7C16D318591 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		68D6111D6C4AB922E590454C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APS_ENVIRONMENT = production;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = BrandAccent;
+				CODE_SIGN_ENTITLEMENTS = Glassgate/Glassgate.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = glassgate;
+				INFOPLIST_KEY_CFBundleURLTypes = "[[\"CFBundleURLSchemes\": [\"glassgate\"]]]";
+				INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Scan glassgate pairing QR codes.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.glassgate.companion;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A9B71545CAE01C57BEB39396 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.glassgate.GlassgateTests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Glassgate.app/Glassgate";
+			};
+			name = Release;
+		};
+		E151BC44659F2B656D13FA0E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.glassgate.GlassgateTests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Glassgate.app/Glassgate";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		39AAB4AD7C058D48F5DFAF4F /* Build configuration list for PBXNativeTarget "Glassgate" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1262045749B6752C7CBA32F6 /* Debug */,
+				68D6111D6C4AB922E590454C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		70C5B317E8645639A471B1A9 /* Build configuration list for PBXProject "Glassgate" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3F8F3D3ABE87C32225839C0A /* Debug */,
+				4BFB60DDE30DF7C16D318591 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E70DFC878E0A9F90CD39225F /* Build configuration list for PBXNativeTarget "GlassgateTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E151BC44659F2B656D13FA0E /* Debug */,
+				A9B71545CAE01C57BEB39396 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 04CF107021B756E7A7A02D1C /* Project object */;
+}

@@ -1,0 +1,123 @@
+name: Build & Push Container Images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      promote_latest:
+        description: "Also tag images as :latest (use only for vetted releases)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-push:
+    name: Build ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: migrate
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: migrate
+            cache_scope: node
+          - service: executor
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: executor
+            cache_scope: node
+          - service: api
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: api
+            cache_scope: node
+          - service: worker
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: worker
+            cache_scope: node
+          - service: web
+            context: .
+            dockerfile: infra/docker/Dockerfile.web
+            target: runner
+            cache_scope: web
+          - service: firewall
+            context: ./apps/firewall
+            dockerfile: apps/firewall/Dockerfile
+            target: ""
+            cache_scope: firewall
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and commit SHA
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")"
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/glassgate-${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=next,enable=${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-') }}
+            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) || inputs.promote_latest == true }}
+          labels: |
+            org.opencontainers.image.title=glassgate-${{ matrix.service }}
+            org.opencontainers.image.description=Glassgate open-source control plane for AI clients and agents (${{ matrix.service }})
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GLASSGATE_VERSION=${{ steps.version.outputs.version }}
+            GLASSGATE_COMMIT_SHA=${{ steps.version.outputs.commit_sha }}
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}

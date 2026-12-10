@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to Glassgate will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-1.0 releases may include breaking changes documented with explicit migration notes).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-10
+
+Initial open-source release of Glassgate under **GNU AGPL-3.0-only**.
+
+### Added
+- **Streamable HTTP `/mcp` Gateway & OAuth 2.1:** Router and direct MCP modes (`/mcp` and workspace-scoped `/w/<workspaceId>/mcp`) with OAuth 2.1 + PKCE + Dynamic Client Registration, multi-provider connector catalog, REST virtualizer, and federated remote MCP client.
+- **Privilege-Separated Control Plane:** Strict process isolation across `apps/api`, `apps/executor` (exclusive holder of `GLASSGATE_ROOT_WRAPPING_KEY`, AES-256-GCM envelope encryption, non-serializable host-pinned `SecretHandle`, SSRF/redirect guards), `apps/worker` (transactional outbox, opaque APNs push, retention sweeper), and `apps/web` (Next.js 16 cockpit).
+- **Spaces & PostgreSQL `FORCE ROW LEVEL SECURITY`:** Multi-workspace isolation enforced via compound workspace foreign keys, transaction-scoped `SET LOCAL app.workspace_id`, and non-superuser `NOBYPASSRLS` database roles (`glassgate_app`, `glassgate_executor`, `glassgate_worker`).
+- **Deterministic Policy Engine, Profiles & Scoped Read Leases:** Default-deny evaluation precedence, connection-ID scoped per-app/per-tool rules (`Off / View only / Ask first / Allow all`), live multi-agent profile synchronization, and Workspace Safety Ceilings.
+- **Cryptographic Human Approvals & Instant Lockdown:** Canonical RFC 8785 operation digests, P-256 biometric device proofs (iOS Face ID / macOS Touch ID) and WebAuthn passkeys, single-use SQL compare-and-set execution grants, and one-click monotonic `security_epoch` global lockdown.
+- **Semantic & Content Tool Firewall:** Layer 0 Unicode/ANSI normalization, HTML hidden-text stripping, deterministic secret/PII redaction, metadata-only session taint tracking, endpoint-verified app boundaries, optional zero-GPU local CPU ONNX sidecar (`apps/firewall`), and opt-in sealed BYOK System One scoring.
+- **Portable Memory Vaults & Inert `SKILL.md` Skills:** First-class `memory_vaults` with `FORCE RLS`, per-vault `stateless` mode, per-profile memory routing (`read`, `propose`, `write`, `none`), BM25/entity retrieval, JSON/Markdown export, and inert `SKILL.md` playbooks.
+- **Identity, Zero-Data-Retention Audit Receipts & Portable Backups:** WebAuthn passkeys, optional Google OIDC sign-in with account linking, recovery codes, metadata-first activity receipts with live SSE streaming, and secret-free configuration backup/restore.
+- **Native SwiftUI Apple Companions (`apps/ios`, `apps/macos`):** Biometric P-256 approvals, RFC 7469 SPKI TLS pinning, Keychain token storage, live SSE inbox, floating macOS approval popup, and built-in verified GitHub Releases macOS updater (`SHA256SUMS.txt` + `codesign` Team ID verification).
+- **Platform-Agnostic Self-Hosting & Release Automation:** Single-file pull-only `compose.yaml` (`ghcr.io/glassgatehq/glassgate-*`, multi-arch `linux/amd64` + `linux/arm64`), single-variable `GLASSGATE_DOMAIN` derivation, built-in `--profile tls` Caddy HTTPS, Tailscale/BYO reverse-proxy support, one-command `scripts/install.sh`, encrypted PostgreSQL backup helper (`scripts/backup-restore.sh`), and automated CI / Nightly / Release workflows.

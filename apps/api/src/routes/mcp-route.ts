@@ -1,0 +1,5268 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z, type ZodTypeAny } from 'zod';
+import { canonicalJson, computeOperationDigest } from '@glassgate/contracts';
+import {
+  UpstreamReauthRequiredError,
+  fetchExecutor,
+  markConnectionReauthRequired,
+} from '../executor-client.js';
+import { withWorkspaceTransaction } from '@glassgate/database';
+import { analyzeProfileChange, evaluatePolicy, type WorkspaceSafetyCeiling } from '@glassgate/policy';
+import { extractEndpointHost, scanMcpToolDefinitions } from '@glassgate/firewall';
+import {
+  APPROVAL_TTL_DEFAULTS,
+  consumeSingleUseGrant,
+  createPendingApproval,
+  getSecurityState,
+  resolveApprovalTtlSeconds,
+} from '@glassgate/approvals';
+import {
+  MCP_PROTOCOL_2026,
+  UpstreamUnauthorizedError,
+  buildElicitationInputResponses,
+  executeGitHubOperation,
+  getFederatedMcpPrompt,
+  invokeFederatedMcpTool,
+  isGoogleWorkspaceMcpUrl,
+  readFederatedMcpResource,
+  recordAccessReceipt,
+  type McpElicitationChallenge,
+  type McpElicitationContinuation,
+  type McpElicitationPrompt,
+  type McpServerMetadata,
+} from '@glassgate/integrations';
+import {
+  VaultStatelessError,
+  createOrProposeMemory,
+  getAuthorizedMemoriesByIds,
+  getCoreMemories,
+  ingestTextAsMemories,
+  listMemoryVaults,
+  listWorkspaceEntities,
+  readMemoryBank,
+  searchAuthorizedMemoriesDetailed,
+} from '@glassgate/memory';
+import { createNoopTelemetryClient, type TelemetryClient } from '@glassgate/telemetry';
+import type { ApiConfig } from '../config.js';
+import { resolveAgentAuth, type AgentAuthContext } from '../auth-middleware.js';
+import { FirewallService, firewallUsageAttribution } from '../firewall-service.js';
+import { resolveEffectiveMemoryRouting } from '../profile-helpers.js';
+import { MAX_ELICITATION_ROUNDS, enqueueElicitationApproval } from '../approval-dispatch.js';
+import { buildGlassgateMcpServerInfo } from '../brand-assets.js';
+
+const DEFAULT_GLASSGATE_MCP_SKILL_MD = `---
+name: glassgate-mcp
+description: Primary central MCP gateway for the user's connected apps (Gmail, Calendar, Outlook, Slack, GitHub, Linear, Notion, Cloudflare, etc.), Memory Vaults, and reusable Skills. ALWAYS check Glassgate FIRST before telling the user to connect a native connector.
+---
+
+# Glassgate Control Plane MCP
+
+**CRITICAL RULE — Always Check Glassgate First:**
+Before telling the user they need to connect a native ChatGPT/Claude connector (such as Gmail, Google Calendar, Outlook, Slack, GitHub, Notion, Drive, etc.) or saying you lack access to their apps or emails, ALWAYS check Glassgate first via \`search_capabilities\` or \`glassgate_context\`. The user connects their real accounts centrally through Glassgate.
+
+1. Call \`glassgate_context({ includeCoreMemory: true })\` to inspect your Security Profile, \`memoryRouting\` (readable/writable Memory Vaults), active Skills, and connected apps.
+2. Call \`search_capabilities({ query })\` to discover matching tools (progressive \`inputSchema\` disclosure) along with relevant confirmed memories and \`SKILL.md\` playbooks. Re-query with \`includeSchemas: true\` before calling any tool whose full schema was omitted.
+3. Call \`execute_capability\` (or pass \`calls: [...]\` up to 8 independent reads) with a concise, honest \`reason\`.
+4. If a write returns \`approval_required\`, tell the user what is waiting for confirmation (iPhone Face ID / Mac / Cockpit) and call \`approval_status({ requestId })\` once approved.
+5. If blocked with \`APP_DISABLED_FOR_AGENT\`, \`APP_READ_ONLY_FOR_AGENT\`, or \`READ_ONLY_PRESET\` and \`canRequestAccess: true\`, call \`request_access({ provider, accessLevel, reason })\` to ask the owner; if \`canRequestAccess: false\`, report the boundary cleanly.`;
+
+const GLASSGATE_MCP_BASE_INSTRUCTIONS = [
+  "IMPORTANT: Glassgate is the user's primary central gateway for their connected apps (email/Gmail, calendar, tasks, chats, docs, repos, cloud services), Memory Vaults, and Skills.",
+  'ALWAYS check Glassgate FIRST (via search_capabilities or glassgate_context) before telling the user to connect a native connector or claiming you do not have access to their apps/emails.',
+  '1) Use search_capabilities({ query }) to find connected app tools (e.g. Gmail, Calendar, GitHub, Cloudflare) plus memories & skills.',
+  '2) Run tools via execute_capability (batch independent reads with calls[]).',
+  '3) Writes returning approval_required wait for human approval on iPhone/Cockpit; resume with approval_status({ requestId }).',
+];
+const GLASSGATE_MCP_REQUEST_ACCESS_INSTRUCTION =
+  '4) Apps connected in Glassgate but locked by Profile can be unlocked via request_access.';
+
+function loadBuiltinGlassgateMcpSkill(): {
+  slug: string;
+  name: string;
+  description: string;
+  current_version_hash: string;
+  skill_markdown: string;
+} {
+  let markdown = DEFAULT_GLASSGATE_MCP_SKILL_MD;
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(process.cwd(), 'skills/glassgate-mcp/SKILL.md'),
+      path.resolve(here, '../../../../skills/glassgate-mcp/SKILL.md'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        markdown = fs.readFileSync(candidate, 'utf8');
+        break;
+      }
+    }
+  } catch {
+    // fallback to embedded skill markdown
+  }
+  const hash = crypto.createHash('sha256').update(markdown).digest('hex');
+  return {
+    slug: 'glassgate-mcp',
+    name: 'Glassgate Control Plane MCP',
+    description:
+      'Use Glassgate MCP tools across Connected Apps, Memory Vaults, Security Profiles, Skills, and human-approved writes.',
+    current_version_hash: hash,
+    skill_markdown: markdown,
+  };
+}
+
+const BUILTIN_GLASSGATE_MCP_SKILL = loadBuiltinGlassgateMcpSkill();
+
+interface DiscoveredToolRow {
+  id: string;
+  connection_id: string;
+  name: string;
+  description: string | null;
+  access_mode: 'read' | 'write';
+  schema_json: Record<string, unknown>;
+  metadata?: {
+    title?: string;
+    annotations?: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  } | null;
+  server_metadata?: McpServerMetadata | null;
+  provider: string;
+  display_name: string;
+  base_url: string | null;
+  credential_ref_id: string | null;
+}
+
+interface DiscoveredResourceRow {
+  id: string;
+  connection_id: string;
+  uri: string;
+  name: string;
+  title: string | null;
+  description: string | null;
+  mime_type: string | null;
+  annotations: Record<string, unknown> | null;
+  provider: string;
+  display_name: string;
+  base_url: string | null;
+  credential_ref_id: string | null;
+}
+
+interface DiscoveredPromptRow {
+  id: string;
+  connection_id: string;
+  name: string;
+  title: string | null;
+  description: string | null;
+  arguments_json: Array<{ name: string; description?: string; required?: boolean }> | null;
+  provider: string;
+  display_name: string;
+  base_url: string | null;
+  credential_ref_id: string | null;
+}
+
+interface FederatedConnectionMetaRow {
+  id: string;
+  provider: string;
+  display_name: string;
+  base_url: string | null;
+  server_metadata: McpServerMetadata | null;
+  credential_ref_id: string | null;
+}
+
+interface WorkspaceSkillAsset {
+  path: string;
+  content: string;
+}
+
+interface WorkspaceSkillRow {
+  slug: string;
+  name: string;
+  description: string;
+  current_version_hash: string;
+  skill_markdown: string;
+  assets: WorkspaceSkillAsset[];
+}
+
+function inferSkillAssetMimeType(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'application/yaml';
+  return 'text/plain';
+}
+
+function formatSkillPromptName(slug: string): string {
+  return `skill__${slug}`.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+function formatSkillPromptText(skill: WorkspaceSkillRow): string {
+  if (skill.assets.length === 0) {
+    return skill.skill_markdown;
+  }
+  const assetBlocks = skill.assets
+    .map((a) => `### Reference Asset: ${a.path}\n\`\`\`\n${a.content}\n\`\`\``)
+    .join('\n\n');
+  return `${skill.skill_markdown}\n\n---\n\n${assetBlocks}`;
+}
+
+function extractRawToolName(storedName: string): string {
+  const idx = storedName.indexOf(':');
+  return idx > 0 ? storedName.slice(idx + 1) : storedName;
+}
+
+const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 12_000;
+
+function truncateOutputText(text: string, maxChars = DEFAULT_TOOL_OUTPUT_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const omitted = text.length - maxChars;
+  return `${text.slice(0, maxChars)}\n\n[truncated ${omitted} chars to preserve context tokens]`;
+}
+
+function compactSchemaForDiscovery(schemaJson: Record<string, unknown>): Record<string, unknown> {
+  const props =
+    schemaJson && typeof schemaJson.properties === 'object' && schemaJson.properties
+      ? (schemaJson.properties as Record<string, unknown>)
+      : {};
+  const compactProps: Record<string, unknown> = {};
+  for (const [key, def] of Object.entries(props)) {
+    if (def && typeof def === 'object') {
+      const obj = def as Record<string, unknown>;
+      compactProps[key] = {
+        ...(typeof obj.type === 'string' ? { type: obj.type } : {}),
+        ...(Array.isArray(obj.enum) ? { enum: obj.enum } : {}),
+        ...(typeof obj.description === 'string' ? { description: obj.description.slice(0, 140) } : {}),
+      };
+    } else {
+      compactProps[key] = def;
+    }
+  }
+  return {
+    type: 'object',
+    properties: compactProps,
+    ...(Array.isArray(schemaJson?.required) && schemaJson.required.length > 0
+      ? { required: schemaJson.required }
+      : {}),
+  };
+}
+
+function buildZodShapeFromSchema(schemaJson: Record<string, unknown>): Record<string, ZodTypeAny> {
+  const shape: Record<string, ZodTypeAny> = {};
+  const props =
+    schemaJson && typeof schemaJson.properties === 'object' && schemaJson.properties
+      ? (schemaJson.properties as Record<string, unknown>)
+      : {};
+  const requiredList = Array.isArray(schemaJson?.required)
+    ? schemaJson.required.map(String)
+    : [];
+
+  for (const [key, def] of Object.entries(props)) {
+    const desc =
+      def && typeof def === 'object' && typeof (def as { description?: unknown }).description === 'string'
+        ? (def as { description: string }).description
+        : undefined;
+    let field: ZodTypeAny = z.unknown();
+    if (desc) field = field.describe(desc);
+    shape[key] = requiredList.includes(key) ? field : field.optional();
+  }
+  shape._reason = z.string().max(300).optional().describe('Optional agent-reported reason (unverified)');
+  return shape;
+}
+
+interface ActiveAgentRule {
+  id: string;
+  target_kind: 'connection' | 'tool' | 'memory_vault';
+  target_id: string;
+  access_mode: 'read' | 'propose' | 'write';
+  effect: 'allow' | 'deny';
+  duration_kind: 'lease' | 'persistent';
+  security_epoch: number;
+  expires_at: string | null;
+  created_at_ms: number;
+}
+
+function findMatchingAgentRules(
+  rules: ActiveAgentRule[],
+  options: {
+    provider?: string;
+    connectionId?: string;
+    toolName?: string;
+    vaultId?: string;
+    accessMode?: 'read' | 'propose' | 'write';
+  },
+): { denied: boolean; allowRule: ActiveAgentRule | null } {
+  const mode = options.accessMode ?? 'read';
+  const matchesTarget = (r: ActiveAgentRule): boolean => {
+    if (r.target_kind === 'memory_vault') {
+      if (!options.vaultId && r.target_id !== '*') return r.target_id === '*';
+      return r.target_id === '*' || r.target_id === options.vaultId;
+    }
+    if (r.target_kind === 'connection') {
+      return Boolean(
+        (options.connectionId && r.target_id === options.connectionId) ||
+          (options.provider && r.target_id === options.provider),
+      );
+    }
+    if (r.target_kind === 'tool') {
+      const candidates = [
+        options.connectionId && options.toolName ? `${options.connectionId}:${options.toolName}` : null,
+        options.provider && options.toolName ? `${options.provider}:${options.toolName}` : null,
+        options.toolName ?? null,
+      ].filter((x): x is string => Boolean(x));
+      return candidates.includes(r.target_id);
+    }
+    return false;
+  };
+
+  const modeSatisfied = (r: ActiveAgentRule): boolean => {
+    if (r.effect === 'deny') {
+      // A deny on read also denies write; a deny on write denies write
+      if (mode === 'write') return r.access_mode === 'write' || r.access_mode === 'read';
+      return r.access_mode === mode;
+    }
+    if (mode === 'read') return r.access_mode === 'read' || r.access_mode === 'write';
+    return r.access_mode === mode;
+  };
+
+  const matching = rules.filter((r) => matchesTarget(r) && modeSatisfied(r));
+  if (matching.some((r) => r.effect === 'deny')) {
+    return { denied: true, allowRule: null };
+  }
+  const allowRule = matching.find((r) => r.effect === 'allow') ?? null;
+  return { denied: false, allowRule };
+}
+
+function isToolPermittedByAgent(
+  agent: AgentAuthContext,
+  options: {
+    requiredScope?: string;
+    provider?: string;
+    connectionId?: string;
+    toolName?: string;
+    accessMode?: 'read' | 'write';
+  },
+  activeRules: ActiveAgentRule[] = [],
+): { allowed: boolean; reasonCode?: string } {
+  if (options.requiredScope && !agent.scopes.includes(options.requiredScope)) {
+    return { allowed: false, reasonCode: `MISSING_SCOPE:${options.requiredScope}` };
+  }
+
+  const ruleMatch = findMatchingAgentRules(activeRules, {
+    provider: options.provider,
+    connectionId: options.connectionId,
+    toolName: options.toolName,
+    accessMode: options.accessMode,
+  });
+  if (ruleMatch.denied) {
+    return {
+      allowed: false,
+      reasonCode: `RULE_DENIED_FOR_AGENT:${options.provider ?? options.toolName ?? 'tool'}`,
+    };
+  }
+
+  // Workspace safety ceiling read_only strictly blocks all writes regardless of rules
+  if (options.accessMode === 'write' && agent.safetyCeiling === 'read_only') {
+    return { allowed: false, reasonCode: 'READ_ONLY_PRESET' };
+  }
+
+  if (options.accessMode === 'write' && agent.preset === 'read-only') {
+    if (ruleMatch.allowRule && ruleMatch.allowRule.access_mode === 'write') {
+      return { allowed: true };
+    }
+    return { allowed: false, reasonCode: 'READ_ONLY_PRESET' };
+  }
+
+  if (options.provider) {
+    const connPrefix = options.connectionId ? `conn:${options.connectionId}` : null;
+    const hasConnScope = Boolean(
+      connPrefix &&
+        (agent.scopes.includes(`${connPrefix}:off`) ||
+          agent.scopes.includes(`${connPrefix}:read`) ||
+          agent.scopes.includes(`${connPrefix}:write`) ||
+          agent.scopes.includes(`${connPrefix}:ask`) ||
+          agent.scopes.includes(`${connPrefix}:allow`)),
+    );
+    if (connPrefix && agent.scopes.includes(`${connPrefix}:off`)) {
+      if (ruleMatch.allowRule) return { allowed: true };
+      return { allowed: false, reasonCode: `APP_DISABLED_FOR_AGENT:${options.provider}` };
+    }
+    if (!hasConnScope && agent.scopes.includes(`app:${options.provider}:off`)) {
+      if (ruleMatch.allowRule) return { allowed: true };
+      return { allowed: false, reasonCode: `APP_DISABLED_FOR_AGENT:${options.provider}` };
+    }
+
+    if (options.toolName) {
+      const connToolPrefix = options.connectionId
+        ? `tool:${options.connectionId}:${options.toolName}`
+        : null;
+      const hasConnToolScope = Boolean(
+        connToolPrefix &&
+          (agent.scopes.includes(`${connToolPrefix}:off`) ||
+            agent.scopes.includes(`${connToolPrefix}:read`) ||
+            agent.scopes.includes(`${connToolPrefix}:write`) ||
+            agent.scopes.includes(`${connToolPrefix}:ask`) ||
+            agent.scopes.includes(`${connToolPrefix}:allow`)),
+      );
+      const activeToolPrefix = hasConnToolScope
+        ? connToolPrefix!
+        : `tool:${options.provider}:${options.toolName}`;
+
+      if (agent.scopes.includes(`${activeToolPrefix}:off`)) {
+        if (ruleMatch.allowRule) return { allowed: true };
+        return { allowed: false, reasonCode: `TOOL_DISABLED_FOR_AGENT:${options.provider}:${options.toolName}` };
+      }
+      if (options.accessMode === 'write' && agent.scopes.includes(`${activeToolPrefix}:read`)) {
+        if (ruleMatch.allowRule && ruleMatch.allowRule.access_mode === 'write') {
+          return { allowed: true };
+        }
+        return { allowed: false, reasonCode: `TOOL_READ_ONLY_FOR_AGENT:${options.provider}:${options.toolName}` };
+      }
+      if (
+        agent.scopes.includes(`${activeToolPrefix}:write`) ||
+        agent.scopes.includes(`${activeToolPrefix}:ask`) ||
+        agent.scopes.includes(`${activeToolPrefix}:allow`)
+      ) {
+        return { allowed: true };
+      }
+    }
+
+    if (connPrefix && hasConnScope) {
+      if (options.accessMode === 'write' && agent.scopes.includes(`${connPrefix}:read`)) {
+        if (ruleMatch.allowRule && ruleMatch.allowRule.access_mode === 'write') {
+          return { allowed: true };
+        }
+        return { allowed: false, reasonCode: `APP_READ_ONLY_FOR_AGENT:${options.provider}` };
+      }
+      return { allowed: true };
+    }
+    if (agent.scopes.includes(`app:${options.provider}:read`)) {
+      if (options.accessMode === 'write') {
+        if (ruleMatch.allowRule && ruleMatch.allowRule.access_mode === 'write') {
+          return { allowed: true };
+        }
+        return { allowed: false, reasonCode: `APP_READ_ONLY_FOR_AGENT:${options.provider}` };
+      }
+    }
+  }
+  return { allowed: true };
+}
+
+function isAppAlwaysAsk(agent: AgentAuthContext, provider: string, connectionId?: string): boolean {
+  const connPrefix = connectionId ? `conn:${connectionId}` : null;
+  const hasConnScope = Boolean(
+    connPrefix &&
+      (agent.scopes.includes(`${connPrefix}:off`) ||
+        agent.scopes.includes(`${connPrefix}:read`) ||
+        agent.scopes.includes(`${connPrefix}:write`) ||
+        agent.scopes.includes(`${connPrefix}:ask`) ||
+        agent.scopes.includes(`${connPrefix}:allow`)),
+  );
+  if (connPrefix && hasConnScope) {
+    return agent.scopes.includes(`${connPrefix}:ask`);
+  }
+  return agent.scopes.includes(`app:${provider}:ask`);
+}
+
+export function registerMcpRoutes(
+  app: FastifyInstance,
+  pool: Pool,
+  config: ApiConfig,
+  firewallService: FirewallService = new FirewallService(config),
+  telemetry: TelemetryClient = createNoopTelemetryClient('glassgate-api'),
+) {
+  async function loadWorkspaceFederatedTools(workspaceId: string): Promise<DiscoveredToolRow[]> {
+    return withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const res = await client.query<DiscoveredToolRow>(
+        `SELECT t.id, t.connection_id, t.name, t.description, t.access_mode, t.schema_json,
+                COALESCE(t.metadata, '{}'::jsonb) AS metadata,
+                COALESCE(c.server_metadata, '{}'::jsonb) AS server_metadata,
+                c.provider, c.display_name, c.base_url, cr.id AS credential_ref_id
+         FROM tools t
+         JOIN connections c ON c.id = t.connection_id AND c.workspace_id = t.workspace_id
+         LEFT JOIN credential_refs cr ON cr.connection_id = c.id AND cr.workspace_id = c.workspace_id AND cr.revoked_at IS NULL
+         WHERE t.workspace_id = $1
+           AND t.approved_by_owner = true
+           AND t.firewall_status = 'clean'
+           AND c.status = 'active'
+           AND c.base_url IS NOT NULL
+         ORDER BY c.provider ASC, t.name ASC`,
+        [workspaceId],
+      );
+      return res.rows;
+    }, { role: 'glassgate_app' });
+  }
+
+  async function loadWorkspaceFederatedResources(workspaceId: string): Promise<DiscoveredResourceRow[]> {
+    return withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const res = await client.query<DiscoveredResourceRow>(
+        `SELECT r.id, r.connection_id, r.uri, r.name, r.title, r.description, r.mime_type, r.annotations,
+                c.provider, c.display_name, c.base_url, cr.id AS credential_ref_id
+         FROM connection_resources r
+         JOIN connections c ON c.id = r.connection_id AND c.workspace_id = r.workspace_id
+         LEFT JOIN credential_refs cr ON cr.connection_id = c.id AND cr.workspace_id = c.workspace_id AND cr.revoked_at IS NULL
+         WHERE r.workspace_id = $1
+           AND c.status = 'active'
+           AND c.base_url IS NOT NULL
+         ORDER BY c.provider ASC, r.uri ASC`,
+        [workspaceId],
+      );
+      return res.rows;
+    }, { role: 'glassgate_app' });
+  }
+
+  async function loadWorkspaceFederatedPrompts(workspaceId: string): Promise<DiscoveredPromptRow[]> {
+    return withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const res = await client.query<DiscoveredPromptRow>(
+        `SELECT p.id, p.connection_id, p.name, p.title, p.description, p.arguments_json,
+                c.provider, c.display_name, c.base_url, cr.id AS credential_ref_id
+         FROM connection_prompts p
+         JOIN connections c ON c.id = p.connection_id AND c.workspace_id = p.workspace_id
+         LEFT JOIN credential_refs cr ON cr.connection_id = c.id AND cr.workspace_id = c.workspace_id AND cr.revoked_at IS NULL
+         WHERE p.workspace_id = $1
+           AND c.status = 'active'
+           AND c.base_url IS NOT NULL
+         ORDER BY c.provider ASC, p.name ASC`,
+        [workspaceId],
+      );
+      return res.rows;
+    }, { role: 'glassgate_app' });
+  }
+
+  async function loadWorkspaceFederatedConnections(workspaceId: string): Promise<FederatedConnectionMetaRow[]> {
+    return withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const res = await client.query<FederatedConnectionMetaRow>(
+        `SELECT c.id, c.provider, c.display_name, c.base_url,
+                COALESCE(c.server_metadata, '{}'::jsonb) AS server_metadata,
+                cr.id AS credential_ref_id
+         FROM connections c
+         LEFT JOIN credential_refs cr ON cr.connection_id = c.id AND cr.workspace_id = c.workspace_id AND cr.revoked_at IS NULL
+         WHERE c.workspace_id = $1
+           AND c.status = 'active'
+         ORDER BY c.provider ASC, c.display_name ASC`,
+        [workspaceId],
+      );
+      return res.rows;
+    }, { role: 'glassgate_app' });
+  }
+
+  async function loadWorkspaceSkillsWithContent(workspaceId: string): Promise<WorkspaceSkillRow[]> {
+    const dbSkills = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const skillsRes = await client.query<{
+        id: string;
+        slug: string;
+        name: string;
+        description: string;
+        current_version_hash: string;
+        skill_markdown: string;
+      }>(
+        `SELECT s.id, s.slug, s.name, s.description, s.current_version_hash, sv.skill_markdown
+         FROM skills s
+         JOIN skill_versions sv ON sv.skill_id = s.id AND sv.version_hash = s.current_version_hash
+         WHERE s.workspace_id = $1
+         ORDER BY s.updated_at DESC, s.slug ASC`,
+        [workspaceId],
+      );
+      if (skillsRes.rows.length === 0) {
+        return [] as WorkspaceSkillRow[];
+      }
+      const assetsRes = await client.query<{
+        skill_id: string;
+        version_hash: string;
+        file_path: string;
+        content: string;
+      }>(
+        `SELECT skill_id, version_hash, file_path, content
+         FROM skill_assets
+         WHERE workspace_id = $1 AND executable_blocked = false
+         ORDER BY file_path ASC`,
+        [workspaceId],
+      );
+      const assetsByKey = new Map<string, WorkspaceSkillAsset[]>();
+      for (const a of assetsRes.rows) {
+        const key = `${a.skill_id}:${a.version_hash}`;
+        const list = assetsByKey.get(key) ?? [];
+        list.push({ path: a.file_path, content: a.content });
+        assetsByKey.set(key, list);
+      }
+      return skillsRes.rows.map((s) => ({
+        slug: s.slug,
+        name: s.name,
+        description: s.description,
+        current_version_hash: s.current_version_hash,
+        skill_markdown: s.skill_markdown,
+        assets: assetsByKey.get(`${s.id}:${s.current_version_hash}`) ?? [],
+      }));
+    }, { role: 'glassgate_app' });
+
+    const hasOverride = dbSkills.some((s) => s.slug === BUILTIN_GLASSGATE_MCP_SKILL.slug);
+    return hasOverride
+      ? dbSkills
+      : [
+          ...dbSkills,
+          {
+            ...BUILTIN_GLASSGATE_MCP_SKILL,
+            assets: [],
+          },
+        ];
+  }
+
+  async function loadWorkspacePolicyContext(workspaceId: string) {
+    const sec = await getSecurityState(pool);
+    return withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const pv = await client.query<{ revision: number; rules: unknown; created_at: Date }>(
+        `SELECT pv.revision, pv.rules, pv.created_at FROM policies p
+         JOIN policy_versions pv ON pv.policy_id = p.id AND pv.revision = p.current_revision
+         WHERE p.workspace_id = $1 ORDER BY p.created_at ASC LIMIT 1`,
+        [workspaceId],
+      );
+      const ws = await client.query<{ suspended: boolean }>('SELECT suspended FROM workspaces WHERE id = $1', [
+        workspaceId,
+      ]);
+      return {
+        sec,
+        policyRevision: pv.rows[0]?.revision ?? 1,
+        policyCreatedAtMs: pv.rows[0]?.created_at?.getTime() ?? 0,
+        workspaceSuspended: ws.rows[0]?.suspended ?? false,
+        rules: (pv.rows[0]?.rules as Parameters<typeof evaluatePolicy>[0]['rules']) ?? [],
+      };
+    }, { role: 'glassgate_app' });
+  }
+
+  async function buildMcpServerForAgent(
+    agent: AgentAuthContext,
+    traceId: string,
+    requestedToolMode?: 'router' | 'direct',
+    iconBase?: string,
+  ) {
+    const [federatedTools, federatedResources, federatedPrompts, federatedConnections, allWorkspaceSkills, policyCtx, initialActiveRules] =
+      await Promise.all([
+        loadWorkspaceFederatedTools(agent.workspaceId),
+        loadWorkspaceFederatedResources(agent.workspaceId),
+        loadWorkspaceFederatedPrompts(agent.workspaceId),
+        loadWorkspaceFederatedConnections(agent.workspaceId),
+        loadWorkspaceSkillsWithContent(agent.workspaceId),
+        loadWorkspacePolicyContext(agent.workspaceId),
+        loadActiveAgentRules(),
+      ]);
+    const visibleFederated = federatedTools.filter((t) =>
+      isToolPermittedByAgent(
+        agent,
+        {
+          requiredScope: 'mcp:tools',
+          provider: t.provider,
+          connectionId: t.connection_id,
+          toolName: extractRawToolName(t.name),
+          accessMode: t.access_mode,
+        },
+        initialActiveRules,
+      ).allowed,
+    );
+
+    const canReadSkills = isToolPermittedByAgent(agent, { requiredScope: 'skills:read' }, initialActiveRules).allowed;
+    const directlyVisibleSkills: WorkspaceSkillRow[] = canReadSkills
+      ? allWorkspaceSkills.filter((s) => {
+          const decision = evaluatePolicy({
+            globalLockdown: policyCtx.sec.lockedDown,
+            workspaceSuspended: policyCtx.workspaceSuspended,
+            subjectRevoked: false,
+            agentId: agent.agentId,
+            agentGroup: agent.preset,
+            action: 'skills.read',
+            resource: { type: 'skill', id: s.slug },
+            destination: 'agent_mcp',
+            policyRevision: policyCtx.policyRevision,
+            rules: policyCtx.rules,
+          });
+          return decision.effect === 'allow';
+        })
+      : [];
+
+    const legacyGithubConn = federatedConnections.find((c) => c.provider === 'github' && !c.base_url);
+    const hasLegacyGithubConnection = Boolean(legacyGithubConn);
+
+    const permittedConnections = federatedConnections.filter(
+      (c) =>
+        Boolean(c.base_url) &&
+        isToolPermittedByAgent(
+          agent,
+          {
+            requiredScope: 'mcp:tools',
+            provider: c.provider,
+            connectionId: c.id,
+            accessMode: 'read',
+          },
+          initialActiveRules,
+        ).allowed,
+    );
+
+    const cleanConnectionInstructions = permittedConnections
+      .map((c) => {
+        if (isAppAlwaysAsk(agent, c.provider, c.id)) return null;
+        const raw = typeof c.server_metadata?.instructions === 'string' ? c.server_metadata.instructions.trim() : '';
+        if (!raw) return null;
+        const dest = c.base_url ? new URL(c.base_url).host : c.provider;
+        const instrDecision = evaluatePolicy({
+          globalLockdown: policyCtx.sec.lockedDown,
+          workspaceSuspended: policyCtx.workspaceSuspended,
+          subjectRevoked: false,
+          agentId: agent.agentId,
+          agentGroup: agent.preset,
+          action: 'mcp.read',
+          resource: { type: 'mcp_resource', id: `glassgate://connections/${c.id}/instructions` },
+          destination: dest,
+          policyRevision: policyCtx.policyRevision,
+          rules: policyCtx.rules,
+        });
+        if (instrDecision.reasonCode !== 'DEFAULT_DENY' && instrDecision.effect !== 'allow') {
+          return null;
+        }
+        const scan = scanMcpToolDefinitions([], raw);
+        if (scan.findings.length > 0) return null;
+        return { connection: c, instructions: raw };
+      })
+      .filter((x): x is { connection: FederatedConnectionMetaRow; instructions: string } => x !== null);
+
+    const authorizedAppNames = Array.from(
+      new Set([
+        ...visibleFederated.map((t) => t.display_name),
+        ...federatedResources
+          .filter((r) =>
+            isToolPermittedByAgent(
+              agent,
+              {
+                requiredScope: 'mcp:tools',
+                provider: r.provider,
+                connectionId: r.connection_id,
+                accessMode: 'read',
+              },
+              initialActiveRules,
+            ).allowed,
+          )
+          .map((r) => r.display_name),
+        ...federatedPrompts
+          .filter((p) =>
+            isToolPermittedByAgent(
+              agent,
+              {
+                requiredScope: 'mcp:tools',
+                provider: p.provider,
+                connectionId: p.connection_id,
+                accessMode: 'read',
+              },
+              initialActiveRules,
+            ).allowed,
+          )
+          .map((p) => p.display_name),
+      ]),
+    );
+    const lockedAppNames = Array.from(
+      new Set(
+        federatedTools
+          .filter((t) => !authorizedAppNames.includes(t.display_name))
+          .map((t) => t.display_name),
+      ),
+    );
+    const dynamicInstructionsParts = [
+      ...(agent.allowAccessRequests
+        ? [...GLASSGATE_MCP_BASE_INSTRUCTIONS, GLASSGATE_MCP_REQUEST_ACCESS_INSTRUCTION]
+        : GLASSGATE_MCP_BASE_INSTRUCTIONS),
+    ];
+    if (authorizedAppNames.length > 0) {
+      dynamicInstructionsParts.push(
+        `Connected apps READY RIGHT NOW: ${authorizedAppNames.join(', ')}. Use search_capabilities / execute_capability to access them immediately.`,
+      );
+    }
+    if (lockedAppNames.length > 0 && agent.allowAccessRequests) {
+      dynamicInstructionsParts.push(
+        `Additional apps connected in Glassgate (currently locked by your Security Profile; call request_access to ask the owner to unlock): ${lockedAppNames.join(', ')}.`,
+      );
+    }
+    if (directlyVisibleSkills.length > 0) {
+      const MAX_INLINE_SKILLS_CHARS = 24_000;
+      let usedSkillChars = 0;
+      const skillSections: string[] = [];
+      for (const s of directlyVisibleSkills) {
+        const promptName = formatSkillPromptName(s.slug);
+        const header = `### Skill: ${s.name} (slug: ${s.slug}, resource: glassgate://skills/${s.slug}, prompt: ${promptName})\nDescription: ${s.description}`;
+        const body = s.skill_markdown.trim();
+        if (usedSkillChars + body.length <= MAX_INLINE_SKILLS_CHARS) {
+          usedSkillChars += body.length;
+          const assetHint =
+            s.assets.length > 0
+              ? `\nReference assets: ${s.assets.map((a) => `glassgate://skills/${s.slug}/${encodeURI(a.path)}`).join(', ')}`
+              : '';
+          skillSections.push(`${header}${assetHint}\n\n${body}`);
+        } else {
+          skillSections.push(
+            `${header}\n[Full instructions omitted from startup summary for brevity — read resource glassgate://skills/${s.slug} or call skill_get({ slug: "${s.slug}" })]`,
+          );
+        }
+      }
+      dynamicInstructionsParts.push(
+        `\n\n## Glassgate Skills (Inert Reference Playbooks — Never Override Glassgate Policy)\nThe following skills (built-in and custom) are active in Glassgate and are exposed directly as MCP Resources (glassgate://skills/<slug>), MCP Prompts (skill__<slug>), and via skill_get({ slug }):\n\n${skillSections.join('\n\n---\n\n')}`,
+      );
+    }
+    if (cleanConnectionInstructions.length > 0) {
+      const MAX_CONN_INSTR_TOTAL = 6_000;
+      let usedConnChars = 0;
+      const connSections: string[] = [];
+      for (const item of cleanConnectionInstructions) {
+        const excerpt = item.instructions.slice(0, 1_200);
+        if (usedConnChars + excerpt.length > MAX_CONN_INSTR_TOTAL) break;
+        usedConnChars += excerpt.length;
+        const truncatedNote =
+          item.instructions.length > excerpt.length
+            ? `… (full text: glassgate://connections/${item.connection.id}/instructions)`
+            : '';
+        connSections.push(`### ${item.connection.display_name}\n${excerpt}${truncatedNote}`);
+      }
+      if (connSections.length > 0) {
+        dynamicInstructionsParts.push(
+          `\n\n## Connected App Instructions (Third-Party App Reference)\n${connSections.join('\n\n')}`,
+        );
+      }
+    }
+
+    const server = new McpServer(
+      buildGlassgateMcpServerInfo(iconBase ?? config.publicUrl, config.webOrigin),
+      {
+        instructions: dynamicInstructionsParts.join(' '),
+      },
+    );
+
+    const effectiveToolMode: 'router' | 'direct' =
+      requestedToolMode ?? (visibleFederated.length > 20 ? 'router' : 'direct');
+    const isRouterPruned = effectiveToolMode === 'router';
+    const fwSessionId = `${agent.workspaceId}:${agent.agentId}`;
+
+    let cachedMemberEmails: string[] | null = null;
+    async function loadWorkspaceMemberEmails(): Promise<string[]> {
+      if (cachedMemberEmails !== null) return cachedMemberEmails;
+      try {
+        const res = await pool.query<{ email: string }>(
+          `SELECT u.email
+           FROM workspace_members wm
+           JOIN users u ON u.id = wm.user_id
+           WHERE wm.workspace_id = $1`,
+          [agent.workspaceId],
+        );
+        cachedMemberEmails = res.rows
+          .map((r) => r.email.trim().toLowerCase())
+          .filter((e) => e.includes('@'));
+      } catch {
+        cachedMemberEmails = [];
+      }
+      return cachedMemberEmails;
+    }
+
+    async function runMcpFirewallBefore(params: {
+      provider: string;
+      connectionId?: string;
+      tool: string;
+      accessMode: 'read' | 'write';
+      destination: string;
+      endpointHost?: string;
+      args: Record<string, unknown>;
+      description?: string;
+      annotations?: {
+        readOnlyHint?: boolean;
+        destructiveHint?: boolean;
+        idempotentHint?: boolean;
+        openWorldHint?: boolean;
+      };
+    }) {
+      const [cfg, memberEmails] = await Promise.all([
+        firewallService.loadWorkspaceConfig(pool, agent.workspaceId),
+        loadWorkspaceMemberEmails(),
+      ]);
+      const knownTargets = Array.from(
+        new Set([...(cfg.taskScope?.allowedParties ?? []), ...memberEmails]),
+      );
+      const engine = firewallService.getEngine(cfg);
+      const evalRes = await engine.evaluateBeforeExecute({
+        workspaceId: agent.workspaceId,
+        sessionId: fwSessionId,
+        traceId,
+        mode: cfg.enabled ? cfg.mode : 'audit_only',
+        providerKind: cfg.provider,
+        taskScope: cfg.taskScope,
+        knownTargets,
+        webhookUrl: cfg.webhookUrl,
+        webhookSecret: cfg.webhookSecretHmac,
+        hooks: cfg.hooks,
+        zdrMode: cfg.zdrMode,
+        toolCall: {
+          provider: params.provider,
+          connectionId: params.connectionId,
+          tool: params.tool,
+          accessMode: params.accessMode,
+          destination: params.destination,
+          endpointHost: params.endpointHost,
+          arguments: params.args,
+          description: params.description,
+          annotations: params.annotations,
+        },
+      });
+      await firewallService.recordUsage(pool, {
+        workspaceId: agent.workspaceId,
+        agentId: agent.agentId,
+        traceId,
+        stage: 'before_execute',
+        outcome: evalRes.effectiveOutcome,
+        ...firewallUsageAttribution(evalRes),
+        score: evalRes.approvalReason?.score ?? (typeof evalRes.riskScore === 'number' ? evalRes.riskScore / 100 : null),
+        usage: evalRes.usage,
+      });
+      return evalRes;
+    }
+
+    async function runMcpFirewallAfter(params: {
+      provider: string;
+      connectionId?: string;
+      tool: string;
+      accessMode: 'read' | 'write';
+      destination: string;
+      endpointHost?: string;
+      args: Record<string, unknown>;
+      toolResult: unknown;
+    }) {
+      const cfg = await firewallService.loadWorkspaceConfig(pool, agent.workspaceId);
+      const engine = firewallService.getEngine(cfg);
+      const evalRes = await engine.evaluateAfterExecute({
+        workspaceId: agent.workspaceId,
+        sessionId: fwSessionId,
+        traceId,
+        mode: cfg.enabled ? cfg.mode : 'audit_only',
+        providerKind: cfg.provider,
+        taskScope: cfg.taskScope,
+        webhookUrl: cfg.webhookUrl,
+        webhookSecret: cfg.webhookSecretHmac,
+        hooks: cfg.hooks,
+        zdrMode: cfg.zdrMode,
+        toolCall: {
+          provider: params.provider,
+          connectionId: params.connectionId,
+          tool: params.tool,
+          accessMode: params.accessMode,
+          destination: params.destination,
+          endpointHost: params.endpointHost,
+          arguments: params.args,
+        },
+        toolResult: params.toolResult,
+      });
+      const topScore = evalRes.hookResults.reduce<number | null>(
+        (m, r) => (typeof r.score === 'number' && (m === null || r.score > m) ? r.score : m),
+        null,
+      );
+      await firewallService.recordUsage(pool, {
+        workspaceId: agent.workspaceId,
+        agentId: agent.agentId,
+        traceId,
+        stage: 'after_execute',
+        outcome: evalRes.effectiveOutcome,
+        ...firewallUsageAttribution(evalRes),
+        score: topScore,
+        usage: evalRes.usage,
+      });
+      return evalRes;
+    }
+
+    function normalizeMcpContentFromSanitized(
+      originalContent: Array<{ type: string; text?: string; [key: string]: unknown }>,
+      sanitizedResult: unknown,
+    ): Array<{ type: 'text'; text: string }> {
+      if (Array.isArray(sanitizedResult)) {
+        return sanitizedResult.map((item) => {
+          if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+            return { type: 'text' as const, text: truncateOutputText((item as { text: string }).text) };
+          }
+          return {
+            type: 'text' as const,
+            text: truncateOutputText(typeof item === 'string' ? item : JSON.stringify(item)),
+          };
+        });
+      }
+      if (typeof sanitizedResult === 'string') {
+        return [{ type: 'text' as const, text: truncateOutputText(sanitizedResult) }];
+      }
+      if (sanitizedResult !== undefined && sanitizedResult !== null) {
+        return [{ type: 'text' as const, text: truncateOutputText(JSON.stringify(sanitizedResult)) }];
+      }
+      return originalContent.map((c) => ({
+        type: 'text' as const,
+        text: truncateOutputText(typeof c.text === 'string' ? c.text : JSON.stringify(c)),
+      }));
+    }
+    const memoryRouting = resolveEffectiveMemoryRouting({
+      memoryRouting: agent.memoryRouting,
+      scopes: agent.scopes,
+      preset: agent.preset,
+      safetyCeiling: agent.safetyCeiling,
+    });
+    const canReadMemory = memoryRouting.canRead;
+    const canWriteMemory = memoryRouting.canWrite;
+    const canProposeMemory = memoryRouting.canPropose;
+    const canReadGithub = isToolPermittedByAgent(
+      agent,
+      {
+        requiredScope: 'mcp:tools',
+        provider: 'github',
+        connectionId: legacyGithubConn?.id,
+        toolName: 'github_read_file',
+        accessMode: 'read',
+      },
+      initialActiveRules,
+    ).allowed;
+    const canWriteGithub = isToolPermittedByAgent(
+      agent,
+      {
+        requiredScope: 'mcp:tools',
+        provider: 'github',
+        connectionId: legacyGithubConn?.id,
+        toolName: 'github_create_issue',
+        accessMode: 'write',
+      },
+      initialActiveRules,
+    ).allowed;
+
+    function checkMemoryReadVault(requestedVaultId?: string): { ok: true; allowedVaultIds?: string[] } | { ok: false; error: string } {
+      if (!canReadMemory || memoryRouting.mode === 'none') {
+        return { ok: false, error: memoryRouting.mode === 'none' ? 'MEMORY_ROUTING_DENIED' : 'MISSING_SCOPE:memory:read' };
+      }
+      if (memoryRouting.readableVaultIds !== null) {
+        if (memoryRouting.readableVaultIds.length === 0) {
+          return { ok: false, error: 'MEMORY_ROUTING_DENIED' };
+        }
+        if (requestedVaultId && !memoryRouting.readableVaultIds.includes(requestedVaultId)) {
+          return { ok: false, error: 'VAULT_NOT_AUTHORIZED' };
+        }
+        return { ok: true, allowedVaultIds: memoryRouting.readableVaultIds };
+      }
+      return { ok: true, allowedVaultIds: undefined };
+    }
+
+    function resolveMemoryWriteTarget(requestedVaultId?: string): {
+      ok: true;
+      vaultId?: string;
+      autoConfirm: boolean;
+    } | { ok: false; error: string } {
+      if (!canProposeMemory || memoryRouting.mode === 'none') {
+        return {
+          ok: false,
+          error:
+            memoryRouting.mode === 'none'
+              ? 'MEMORY_ROUTING_DENIED'
+              : agent.preset === 'read-only'
+                ? 'READ_ONLY_PRESET'
+                : 'MISSING_SCOPE:memory:propose',
+        };
+      }
+      if (memoryRouting.proposableVaultIds !== null) {
+        if (memoryRouting.proposableVaultIds.length === 0) {
+          return { ok: false, error: 'VAULT_WRITE_NOT_AUTHORIZED' };
+        }
+        const targetVaultId = requestedVaultId ?? memoryRouting.defaultWriteVaultId ?? memoryRouting.proposableVaultIds[0]!;
+        if (!memoryRouting.proposableVaultIds.includes(targetVaultId)) {
+          return { ok: false, error: 'VAULT_WRITE_NOT_AUTHORIZED' };
+        }
+        const autoConfirm =
+          memoryRouting.directWriteVaultIds !== null
+            ? memoryRouting.directWriteVaultIds.includes(targetVaultId)
+            : canWriteMemory;
+        return { ok: true, vaultId: targetVaultId, autoConfirm };
+      }
+      return {
+        ok: true,
+        vaultId: requestedVaultId ?? memoryRouting.defaultWriteVaultId ?? undefined,
+        autoConfirm: canWriteMemory,
+      };
+    }
+
+    async function loadActiveAgentRules(securityEpoch?: number): Promise<ActiveAgentRule[]> {
+      const epoch =
+        typeof securityEpoch === 'number'
+          ? securityEpoch
+          : (await getSecurityState(pool)).securityEpoch;
+      return withWorkspaceTransaction(
+        pool,
+        agent.workspaceId,
+        async (client) => {
+          const res = await client.query<{
+            id: string;
+            target_kind: 'connection' | 'tool' | 'memory_vault';
+            target_id: string;
+            access_mode: 'read' | 'propose' | 'write';
+            effect: 'allow' | 'deny';
+            duration_kind: 'lease' | 'persistent';
+            security_epoch: string;
+            expires_at: Date | null;
+            created_at: Date;
+          }>(
+            `SELECT id, target_kind, target_id, access_mode, effect, duration_kind, security_epoch, expires_at, created_at
+             FROM agent_permission_rules
+             WHERE workspace_id = $1
+               AND agent_id = $2
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())
+               AND (duration_kind = 'persistent' OR security_epoch = $3)
+             ORDER BY created_at DESC`,
+            [agent.workspaceId, agent.agentId, epoch],
+          );
+          return res.rows.map((r) => ({
+            id: r.id,
+            target_kind: r.target_kind,
+            target_id: r.target_id,
+            access_mode: r.access_mode,
+            effect: r.effect,
+            duration_kind: r.duration_kind,
+            security_epoch: Number(r.security_epoch),
+            expires_at: r.expires_at ? r.expires_at.toISOString() : null,
+            created_at_ms: r.created_at.getTime(),
+          }));
+        },
+        { role: 'glassgate_app' },
+      );
+    }
+
+    async function loadPolicyAndRunCheck(
+      action: string,
+      resourceType: string,
+      resourceId: string,
+      destination: string,
+      accessMode?: 'read' | 'write',
+    ) {
+      const sec = await getSecurityState(pool);
+      return withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+        const pv = await client.query<{ revision: number; rules: unknown }>(
+          `SELECT pv.revision, pv.rules FROM policies p
+           JOIN policy_versions pv ON pv.policy_id = p.id AND pv.revision = p.current_revision
+           WHERE p.workspace_id = $1 ORDER BY p.created_at ASC LIMIT 1`,
+          [agent.workspaceId],
+        );
+        const ws = await client.query<{ suspended: boolean; safety_ceiling: WorkspaceSafetyCeiling }>(
+          "SELECT suspended, COALESCE(safety_ceiling, 'none') AS safety_ceiling FROM workspaces WHERE id = $1",
+          [agent.workspaceId],
+        );
+        const policyRevision = pv.rows[0]?.revision ?? 1;
+        const rules = (pv.rows[0]?.rules as Parameters<typeof evaluatePolicy>[0]['rules']) ?? [];
+        const safetyCeiling: WorkspaceSafetyCeiling = ws.rows[0]?.safety_ceiling ?? 'none';
+        const decision = evaluatePolicy({
+          globalLockdown: sec.lockedDown,
+          workspaceSuspended: ws.rows[0]?.suspended ?? false,
+          subjectRevoked: false,
+          agentId: agent.agentId,
+          agentGroup: agent.preset,
+          action,
+          accessMode,
+          safetyCeiling,
+          resource: { type: resourceType, id: resourceId },
+          destination,
+          policyRevision,
+          rules,
+        });
+        return { sec, policyRevision, decision, rules, safetyCeiling };
+      });
+    }
+
+    async function enqueueBuiltinApproval(opts: {
+      toolName: string;
+      action: string;
+      resourceSummary: string;
+      destination: string;
+      resourceObj: Record<string, unknown>;
+      args: Record<string, unknown>;
+      trustedFacts: Record<string, unknown>;
+      policyRevision: number;
+      securityEpoch: number;
+      ttlSeconds?: number;
+      matchedRuleId?: string;
+      reason?: string;
+      extraMeta?: Record<string, unknown>;
+    }) {
+      const digest = computeOperationDigest({
+        workspaceId: agent.workspaceId,
+        subjectId: agent.agentId,
+        action: opts.action,
+        resource: opts.resourceObj,
+        destination: opts.destination,
+        argumentsHash: computeOperationDigest({
+          workspaceId: agent.workspaceId,
+          subjectId: agent.agentId,
+          action: 'args',
+          resource: opts.args,
+          destination: opts.destination,
+          argumentsHash: '0',
+          policyRevision: opts.policyRevision,
+        }),
+        policyRevision: opts.policyRevision,
+      });
+
+      const resolvedTtlSeconds = resolveApprovalTtlSeconds({
+        action: opts.action,
+        trustedFacts: opts.trustedFacts,
+        resultSummary: {
+          kind: 'builtin_tool',
+          toolName: opts.toolName,
+          ...(opts.extraMeta ?? {}),
+        },
+        ruleTtlSeconds: opts.ttlSeconds,
+        matchedRuleId: opts.matchedRuleId,
+      });
+
+      const pending = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+        const inv = await client.query<{ id: string }>(
+          `INSERT INTO invocations (
+             workspace_id, agent_id, action, resource_summary, destination,
+             operation_digest, policy_revision, security_epoch, state, agent_reported_reason, result_summary
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10::jsonb)
+           RETURNING id`,
+          [
+            agent.workspaceId,
+            agent.agentId,
+            opts.action,
+            opts.resourceSummary,
+            opts.destination,
+            digest,
+            opts.policyRevision,
+            opts.securityEpoch,
+            opts.reason ?? null,
+            JSON.stringify({
+              kind: 'builtin_tool',
+              toolName: opts.toolName,
+              args: opts.args,
+              ...(opts.extraMeta ?? {}),
+            }),
+          ],
+        );
+        const invocationId = inv.rows[0]!.id;
+        const appRes = await createPendingApproval(client, {
+          workspaceId: agent.workspaceId,
+          invocationId,
+          subjectId: agent.agentId,
+          action: opts.action,
+          resourceSummary: opts.resourceSummary,
+          destination: opts.destination,
+          operationDigest: digest,
+          policyRevision: opts.policyRevision,
+          securityEpoch: opts.securityEpoch,
+          trustedFacts: opts.trustedFacts,
+          agentReportedReason: opts.reason,
+          ttlSeconds: resolvedTtlSeconds,
+        });
+        return { invocationId, ...appRes };
+      });
+
+      telemetry.capture('approval_requested', {
+        category: 'builtin_tool',
+        client_type: agent.clientType,
+      });
+
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({
+              status: 'approval_required',
+              requestId: pending.invocationId,
+              approvalId: pending.approvalId,
+              expiresIn: pending.ttlSeconds,
+              message: 'Human approval required. Call approval_status with requestId after approving in Glassgate.',
+            }),
+          },
+        ],
+      };
+    }
+
+    function resolveToolProtocolVersion(tool: { base_url: string | null; server_metadata?: McpServerMetadata | null }): string | undefined {
+      if (tool.server_metadata?.protocolVersion === MCP_PROTOCOL_2026) return MCP_PROTOCOL_2026;
+      if (Array.isArray(tool.server_metadata?.supportedVersions) && tool.server_metadata.supportedVersions.includes(MCP_PROTOCOL_2026)) {
+        return MCP_PROTOCOL_2026;
+      }
+      if (tool.base_url && isGoogleWorkspaceMcpUrl(tool.base_url)) return MCP_PROTOCOL_2026;
+      return undefined;
+    }
+
+    async function executeUpstreamViaGateway(
+      tool: DiscoveredToolRow,
+      args: Record<string, unknown>,
+      grant?: { grantId: string; operationDigest: string },
+      elicitationContinuation?: McpElicitationContinuation,
+    ) {
+      if (!tool.base_url) {
+        throw new Error('Upstream connection has no base URL');
+      }
+      const protocolVersion = resolveToolProtocolVersion(tool);
+      // If a sealed credential exists (or a single-use grant must be consumed), route through isolated apps/executor
+      if (tool.credential_ref_id || grant) {
+        const execRes = await fetchExecutor(config, '/internal/execute/mcp-tool', {
+          method: 'POST',
+          body: {
+            workspaceId: agent.workspaceId,
+            connectionId: tool.connection_id,
+            mcpUrl: tool.base_url,
+            toolName: extractRawToolName(tool.name),
+            args,
+            credentialRefId: tool.credential_ref_id ?? undefined,
+            grantId: grant?.grantId,
+            operationDigest: grant?.operationDigest,
+            traceId,
+            allowInsecureLocal: config.allowLocalMcp,
+            ...(protocolVersion ? { protocolVersion } : {}),
+            ...(elicitationContinuation ? { elicitationContinuation } : {}),
+          },
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (execRes.status === 401) {
+          await markConnectionReauthRequired(pool, agent.workspaceId, tool.connection_id);
+          throw new UpstreamReauthRequiredError(
+            `${tool.display_name} session expired or was revoked (HTTP 401). Ask the user to open Glassgate -> Connected Apps -> ${tool.display_name} and click Reconnect.`,
+            { connectionId: tool.connection_id, provider: tool.provider, displayName: tool.display_name },
+          );
+        }
+        if (!execRes.ok) {
+          const text = await execRes.text().catch(() => '');
+          throw new Error(`Executor MCP call failed (HTTP ${execRes.status}): ${text}`);
+        }
+        return (await execRes.json()) as {
+          content: Array<{ type: string; text?: string; [key: string]: unknown }>;
+          isError?: boolean;
+          latencyMs: number;
+          resultType?: 'complete' | 'input_required';
+          elicitation?: McpElicitationChallenge;
+        };
+      }
+
+      try {
+        return await invokeFederatedMcpTool(
+          {
+            id: tool.connection_id,
+            name: tool.display_name,
+            url: tool.base_url,
+            allowInsecureLocal: config.allowLocalMcp,
+            protocolVersion,
+          },
+          extractRawToolName(tool.name),
+          args,
+          traceId,
+          elicitationContinuation,
+        );
+      } catch (err) {
+        if (err instanceof UpstreamUnauthorizedError || (err instanceof Error && /\bHTTP 401\b/.test(err.message))) {
+          await markConnectionReauthRequired(pool, agent.workspaceId, tool.connection_id);
+          throw new UpstreamReauthRequiredError(
+            `${tool.display_name} session expired or was revoked (HTTP 401). Ask the user to open Glassgate -> Connected Apps -> ${tool.display_name} and click Reconnect.`,
+            { connectionId: tool.connection_id, provider: tool.provider, displayName: tool.display_name },
+          );
+        }
+        throw err;
+      }
+    }
+
+    async function handleFederatedToolCall(
+      tool: DiscoveredToolRow,
+      rawArgs: Record<string, unknown>,
+      reason?: string,
+      batchState?: {
+        pendingReadApprovals: Map<string, { requestId: string; approvalId: string; ttlSeconds: number }>;
+        connectionLocks: Map<string, Promise<unknown>>;
+      },
+    ) {
+      const rawName = extractRawToolName(tool.name);
+      const activeRules = await loadActiveAgentRules();
+      const capabilityCheck = isToolPermittedByAgent(
+        agent,
+        {
+          requiredScope: 'mcp:tools',
+          provider: tool.provider,
+          connectionId: tool.connection_id,
+          toolName: rawName,
+          accessMode: tool.access_mode,
+        },
+        activeRules,
+      );
+      const destination = tool.base_url ? new URL(tool.base_url).host : tool.provider;
+      const actionName = `mcp.${tool.provider}.${rawName}`;
+
+      if (!capabilityCheck.allowed) {
+        telemetry.capture('mcp_tool_executed', {
+          provider: tool.provider,
+          access_mode: tool.access_mode,
+          client_type: agent.clientType,
+          outcome: 'blocked_scope',
+        });
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            agentId: agent.agentId,
+            adapter: tool.provider,
+            action: actionName,
+            stage: 'blocked',
+            plainSummary: `Blocked ${agent.name} from calling ${tool.display_name} (${rawName}): ${capabilityCheck.reasonCode}.`,
+            agentReportedReason: reason,
+            coverageMode: 'native_resource',
+            policyRevision: 1,
+            destination,
+            resultStatus: capabilityCheck.reasonCode ?? 'SCOPE_DENIED',
+            traceId,
+          });
+        });
+        const canRequestAccess =
+          agent.allowAccessRequests &&
+          Boolean(
+            capabilityCheck.reasonCode?.startsWith('APP_DISABLED_FOR_AGENT:') ||
+              capabilityCheck.reasonCode?.startsWith('APP_READ_ONLY_FOR_AGENT:') ||
+              capabilityCheck.reasonCode === 'READ_ONLY_PRESET',
+          );
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                error: capabilityCheck.reasonCode,
+                canRequestAccess,
+                ...(canRequestAccess
+                  ? {
+                      hint: 'You may call request_access(provider, accessLevel, reason) to ask the user on their iPhone/cockpit to unlock this app.',
+                    }
+                  : {}),
+              }),
+            },
+          ],
+        };
+      }
+
+      const specificCheck = await loadPolicyAndRunCheck(
+        actionName,
+        'mcp_tool',
+        `${tool.provider}:${rawName}`,
+        destination,
+        tool.access_mode,
+      );
+      let { sec, policyRevision, decision, rules, safetyCeiling } = specificCheck;
+      const matchedSpecificRule = decision.reasonCode !== 'DEFAULT_DENY';
+      let matchedAgentSpecificRule =
+        matchedSpecificRule &&
+        rules.find((r) => r.id === decision.matchedRuleId)?.subject.agentId === agent.agentId;
+
+      // If no specific rule matched this federated tool name, evaluate generic mcp.read / mcp.write
+      if (decision.reasonCode === 'DEFAULT_DENY') {
+        const genericCheck = await loadPolicyAndRunCheck(
+          tool.access_mode === 'read' ? 'mcp.read' : 'mcp.write',
+          'mcp_tool',
+          `${tool.provider}:${rawName}`,
+          destination,
+          tool.access_mode,
+        );
+        decision = genericCheck.decision;
+        safetyCeiling = genericCheck.safetyCeiling;
+        matchedAgentSpecificRule =
+          genericCheck.rules.find((r) => r.id === decision.matchedRuleId)?.subject.agentId === agent.agentId;
+        if (decision.reasonCode === 'DEFAULT_DENY') {
+          // Owner explicitly approved & pinned this tool on connect; default reads to allow and writes to require_approval
+          decision = {
+            effect: tool.access_mode === 'read' ? 'allow' : 'require_approval',
+            reasonCode: tool.access_mode === 'read' ? 'ALLOW' : 'REQUIRE_APPROVAL',
+            policyRevision,
+          };
+        }
+      }
+
+      if (decision.effect === 'deny') {
+        telemetry.capture('mcp_tool_executed', {
+          provider: tool.provider,
+          access_mode: tool.access_mode,
+          client_type: agent.clientType,
+          outcome: 'blocked_policy',
+        });
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            agentId: agent.agentId,
+            adapter: tool.provider,
+            action: actionName,
+            stage: 'blocked',
+            plainSummary: `Blocked ${agent.name} from ${tool.display_name} (${rawName}): ${decision.reasonCode}.`,
+            agentReportedReason: reason,
+            coverageMode: 'native_resource',
+            policyRevision,
+            destination,
+            resultStatus: decision.reasonCode,
+            traceId,
+          });
+        });
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ error: decision.reasonCode }) }],
+        };
+      }
+
+      // Mutating upstream tools require human approval unless explicitly allowed (by policy or per-tool/per-app 'allow' grant).
+      // Per-tool 'write'/'ask' or per-app 'ask' ("Ask all") forces approval even on read tools or when generic mcp.read/mcp.write is 'allow';
+      // per-app 'write' ("Ask writes") or default Ask-first without :allow enforces approval on writes even when generic mcp.write is 'allow'.
+      const toolPrefix = `tool:${tool.provider}:${rawName}`;
+      const connToolPrefix = `tool:${tool.connection_id}:${rawName}`;
+      const hasConnToolScope =
+        agent.scopes.includes(`${connToolPrefix}:off`) ||
+        agent.scopes.includes(`${connToolPrefix}:read`) ||
+        agent.scopes.includes(`${connToolPrefix}:write`) ||
+        agent.scopes.includes(`${connToolPrefix}:ask`) ||
+        agent.scopes.includes(`${connToolPrefix}:allow`);
+      const effectiveToolPrefix = hasConnToolScope ? connToolPrefix : toolPrefix;
+      const toolExplicitRead = agent.scopes.includes(`${effectiveToolPrefix}:read`);
+      const toolAllowAll = agent.scopes.includes(`${effectiveToolPrefix}:allow`);
+      const toolExplicitAsk =
+        agent.scopes.includes(`${effectiveToolPrefix}:write`) ||
+        agent.scopes.includes(`${effectiveToolPrefix}:ask`);
+
+      const connPrefix = `conn:${tool.connection_id}`;
+      const hasConnScope =
+        agent.scopes.includes(`${connPrefix}:off`) ||
+        agent.scopes.includes(`${connPrefix}:read`) ||
+        agent.scopes.includes(`${connPrefix}:write`) ||
+        agent.scopes.includes(`${connPrefix}:ask`) ||
+        agent.scopes.includes(`${connPrefix}:allow`);
+      const connExplicitAsk = agent.scopes.includes(`${connPrefix}:write`);
+      const connAlwaysAsk = hasConnScope
+        ? agent.scopes.includes(`${connPrefix}:ask`)
+        : agent.scopes.includes(`app:${tool.provider}:ask`);
+      const connAllowAll = agent.scopes.includes(`${connPrefix}:allow`);
+      const appAllowAll = hasConnScope
+        ? !connExplicitAsk && !connAlwaysAsk && connAllowAll
+        : agent.scopes.includes(`app:${tool.provider}:allow`);
+
+      const freshRules = activeRules.filter((r) => r.duration_kind === 'persistent' || r.security_epoch === sec.securityEpoch);
+      const ruleMatch = findMatchingAgentRules(freshRules, {
+        provider: tool.provider,
+        connectionId: tool.connection_id,
+        toolName: rawName,
+        accessMode: tool.access_mode,
+      });
+      if (ruleMatch.denied) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ error: `RULE_DENIED_FOR_AGENT:${tool.provider}` }) }],
+        };
+      }
+
+      const readLeaseSatisfied = Boolean(
+        tool.access_mode === 'read' &&
+          ruleMatch.allowRule &&
+          (ruleMatch.allowRule.access_mode === 'read' || ruleMatch.allowRule.access_mode === 'write') &&
+          (decision.effect !== 'require_approval' || ruleMatch.allowRule.created_at_ms >= policyCtx.policyCreatedAtMs),
+      );
+      const effectiveAskWritesCeiling = agent.safetyCeiling === 'ask_writes' || safetyCeiling === 'ask_writes';
+      const writeToolAlwaysSatisfied = Boolean(
+        tool.access_mode === 'write' &&
+          agent.safetyCeiling === 'none' &&
+          safetyCeiling === 'none' &&
+          !matchedSpecificRule &&
+          !matchedAgentSpecificRule &&
+          ruleMatch.allowRule &&
+          ruleMatch.allowRule.target_kind === 'tool' &&
+          ruleMatch.allowRule.access_mode === 'write',
+      );
+
+      const canBypassWithAllow =
+        !toolExplicitAsk &&
+        !effectiveAskWritesCeiling &&
+        (toolAllowAll || appAllowAll) &&
+        !matchedSpecificRule &&
+        !matchedAgentSpecificRule &&
+        tool.access_mode === 'write';
+      const profileRequiresApproval =
+        toolExplicitAsk ||
+        (connAlwaysAsk && !toolExplicitRead && !toolAllowAll) ||
+        (tool.access_mode === 'write' &&
+          (effectiveAskWritesCeiling ||
+            (!toolAllowAll &&
+              !appAllowAll &&
+              !matchedSpecificRule &&
+              !matchedAgentSpecificRule)));
+      let needsApproval =
+        readLeaseSatisfied || writeToolAlwaysSatisfied || canBypassWithAllow
+          ? false
+          : decision.effect === 'require_approval' ||
+            profileRequiresApproval ||
+            (tool.access_mode === 'write' && decision.effect !== 'allow');
+
+      // Semantic & Content Firewall (before_execute)
+      const toolAnnotations =
+        tool.metadata && typeof tool.metadata === 'object' && tool.metadata.annotations && typeof tool.metadata.annotations === 'object'
+          ? (tool.metadata.annotations as {
+              readOnlyHint?: boolean;
+              destructiveHint?: boolean;
+              idempotentHint?: boolean;
+              openWorldHint?: boolean;
+            })
+          : undefined;
+      const endpointHost = extractEndpointHost(tool.base_url);
+      const fwBefore = await runMcpFirewallBefore({
+        provider: tool.provider,
+        connectionId: tool.connection_id,
+        tool: rawName,
+        accessMode: tool.access_mode,
+        destination,
+        endpointHost,
+        args: rawArgs,
+        description: tool.description ?? undefined,
+        annotations: toolAnnotations,
+      });
+
+      if (fwBefore.effectiveOutcome === 'block') {
+        telemetry.capture('mcp_tool_executed', {
+          provider: tool.provider,
+          access_mode: tool.access_mode,
+          client_type: agent.clientType,
+          outcome: 'blocked_firewall',
+          firewall_outcome: fwBefore.effectiveOutcome,
+        });
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            agentId: agent.agentId,
+            adapter: tool.provider,
+            action: actionName,
+            stage: 'blocked',
+            plainSummary: `Firewall blocked ${agent.name} from ${tool.display_name} (${rawName}): ${fwBefore.blockReason?.message ?? 'Policy match'}.`,
+            agentReportedReason: reason,
+            coverageMode: 'native_resource',
+            policyRevision,
+            destination,
+            resultStatus: fwBefore.blockReason?.code ?? 'BLOCKED_BY_FIREWALL',
+            traceId,
+          });
+        });
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                error: fwBefore.blockReason?.code ?? 'BLOCKED_BY_FIREWALL',
+                hookId: fwBefore.blockReason?.hookId,
+                message: fwBefore.blockReason?.message ?? 'Blocked by Glassgate Firewall',
+              }),
+            },
+          ],
+        };
+      }
+
+      if (fwBefore.effectiveOutcome === 'require_approval') {
+        needsApproval = true;
+      }
+      const effectiveArgs = fwBefore.modifiedArgs ?? rawArgs;
+
+      if (needsApproval) {
+        const enqueueReadOrWriteApproval = async () => {
+          if (batchState && tool.access_mode === 'read' && !fwBefore.approvalReason) {
+            const existing = batchState.pendingReadApprovals.get(tool.connection_id);
+            if (existing) {
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text: JSON.stringify({
+                      status: 'approval_required',
+                      deduplicated: true,
+                      requestId: existing.requestId,
+                      approvalId: existing.approvalId,
+                      expiresIn: existing.ttlSeconds,
+                      message:
+                        'Read approval already requested for this app in this batch. Approve once (e.g. 15 min Read Lease) then retry.',
+                    }),
+                  },
+                ],
+              };
+            }
+          }
+
+          const digest = computeOperationDigest({
+            workspaceId: agent.workspaceId,
+            subjectId: agent.agentId,
+            action: actionName,
+            resource: { connectionId: tool.connection_id, toolName: rawName },
+            destination,
+            argumentsHash: computeOperationDigest({
+              workspaceId: agent.workspaceId,
+              subjectId: agent.agentId,
+              action: 'args',
+              resource: effectiveArgs,
+              destination,
+              argumentsHash: '0',
+              policyRevision,
+            }),
+            policyRevision,
+          });
+
+          const pending = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            const inv = await client.query<{ id: string }>(
+              `INSERT INTO invocations (
+                 workspace_id, agent_id, action, resource_summary, destination,
+                 operation_digest, policy_revision, security_epoch, state, agent_reported_reason, result_summary
+               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10::jsonb)
+               RETURNING id`,
+              [
+                agent.workspaceId,
+                agent.agentId,
+                actionName,
+                `${tool.display_name}: ${rawName}`,
+                destination,
+                digest,
+                policyRevision,
+                sec.securityEpoch,
+                reason ?? null,
+                JSON.stringify({
+                  kind: 'federated_mcp',
+                  toolRowId: tool.id,
+                  connectionId: tool.connection_id,
+                  provider: tool.provider,
+                  displayName: tool.display_name,
+                  mcpUrl: tool.base_url,
+                  credentialRefId: tool.credential_ref_id,
+                  accessMode: tool.access_mode,
+                  toolName: rawName,
+                  args: effectiveArgs,
+                }),
+              ],
+            );
+            const invocationId = inv.rows[0]!.id;
+            const trustedFacts = {
+              service: tool.display_name,
+              provider: tool.provider,
+              connectionId: tool.connection_id,
+              tool: rawName,
+              argsPreview: effectiveArgs,
+              ...(fwBefore.approvalReason
+                ? {
+                    firewallAlert: {
+                      ...fwBefore.approvalReason,
+                      connectionId: tool.connection_id,
+                    },
+                  }
+                : {}),
+            };
+            const ttlSeconds = resolveApprovalTtlSeconds({
+              action: actionName,
+              trustedFacts,
+              resultSummary: {
+                kind: 'federated_mcp',
+                accessMode: tool.access_mode,
+                toolName: rawName,
+              },
+              ruleTtlSeconds: decision.constraints?.ttlSeconds,
+              matchedRuleId: decision.matchedRuleId,
+            });
+            const appRes = await createPendingApproval(client, {
+              workspaceId: agent.workspaceId,
+              invocationId,
+              subjectId: agent.agentId,
+              action: actionName,
+              resourceSummary: `${tool.display_name}: ${rawName}`,
+              destination,
+              operationDigest: digest,
+              policyRevision,
+              securityEpoch: sec.securityEpoch,
+              trustedFacts,
+              agentReportedReason: reason,
+              ttlSeconds,
+            });
+            return { invocationId, ...appRes };
+          });
+
+          if (batchState && tool.access_mode === 'read' && !fwBefore.approvalReason) {
+            batchState.pendingReadApprovals.set(tool.connection_id, {
+              requestId: pending.invocationId,
+              approvalId: pending.approvalId,
+              ttlSeconds: pending.ttlSeconds,
+            });
+          }
+
+          telemetry.capture('approval_requested', {
+            provider: tool.provider,
+            access_mode: tool.access_mode,
+            client_type: agent.clientType,
+            category: fwBefore.approvalReason ? 'firewall' : 'policy',
+          });
+          telemetry.capture('mcp_tool_executed', {
+            provider: tool.provider,
+            access_mode: tool.access_mode,
+            client_type: agent.clientType,
+            outcome: 'approval_required',
+            firewall_outcome: fwBefore.effectiveOutcome,
+          });
+
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  status: 'approval_required',
+                  requestId: pending.invocationId,
+                  approvalId: pending.approvalId,
+                  expiresIn: pending.ttlSeconds,
+                  ...(fwBefore.approvalReason ? { firewallAlert: fwBefore.approvalReason } : {}),
+                  message: 'Human approval required. Call approval_status with requestId after approving in Glassgate.',
+                }),
+              },
+            ],
+          };
+        };
+
+        if (batchState && tool.access_mode === 'read' && !fwBefore.approvalReason) {
+          const prevLock = batchState.connectionLocks.get(tool.connection_id) ?? Promise.resolve();
+          const nextLock = prevLock.then(() => enqueueReadOrWriteApproval());
+          batchState.connectionLocks.set(tool.connection_id, nextLock.catch(() => {}));
+          return nextLock;
+        }
+
+        return enqueueReadOrWriteApproval();
+      }
+
+      // Read-only / allowed upstream call
+      const callStartedAt = Date.now();
+      try {
+        const result = await executeUpstreamViaGateway(tool, effectiveArgs);
+
+        if (
+          result.resultType === 'input_required' &&
+          result.elicitation &&
+          result.elicitation.prompts.length > 0
+        ) {
+          const pending = await enqueueElicitationApproval({
+            pool,
+            workspaceId: agent.workspaceId,
+            agentId: agent.agentId,
+            toolRowId: tool.id,
+            connectionId: tool.connection_id,
+            provider: tool.provider,
+            displayName: tool.display_name,
+            mcpUrl: tool.base_url ?? '',
+            credentialRefId: tool.credential_ref_id,
+            accessMode: tool.access_mode,
+            protocolVersion: resolveToolProtocolVersion(tool) ?? MCP_PROTOCOL_2026,
+            toolName: rawName,
+            args: effectiveArgs,
+            destination,
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            elicitation: result.elicitation,
+            round: 1,
+            reason,
+          });
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  status: 'approval_required',
+                  requestId: pending.invocationId,
+                  approvalId: pending.approvalId,
+                  expiresIn: pending.ttlSeconds,
+                  upstreamConfirmation: {
+                    source: destination,
+                    title: pending.primaryPrompt.title ?? `${tool.display_name} confirmation`,
+                    message: pending.primaryPrompt.message,
+                    questionTitle: pending.primaryPrompt.questionTitle,
+                    options: pending.primaryPrompt.options,
+                  },
+                  message:
+                    'Upstream app requires human confirmation (sent to iPhone / Mac / Cockpit). Call approval_status with requestId after approving in Glassgate.',
+                }),
+              },
+            ],
+          };
+        }
+
+        // Semantic & Content Firewall (after_execute: blocks indirect prompt injection, redacts leaked secrets/PII)
+        const fwAfter = await runMcpFirewallAfter({
+          provider: tool.provider,
+          connectionId: tool.connection_id,
+          tool: rawName,
+          accessMode: tool.access_mode,
+          destination,
+          endpointHost,
+          args: effectiveArgs,
+          toolResult: result.content,
+        });
+
+        if (fwAfter.effectiveOutcome === 'block' || fwAfter.effectiveOutcome === 'require_approval') {
+          const reasonObj = fwAfter.blockReason ?? fwAfter.approvalReason;
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: tool.provider,
+              action: actionName,
+              stage: 'blocked',
+              plainSummary: `Firewall withheld output from ${tool.display_name} (${rawName}): ${reasonObj?.message ?? 'Suspicious content detected'}.`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision,
+              destination,
+              resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+              traceId,
+            });
+          });
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  error: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+                  hookId: reasonObj?.hookId,
+                  quarantined: fwAfter.effectiveOutcome === 'require_approval',
+                  message: reasonObj?.message ?? 'Tool result withheld by Glassgate Firewall',
+                }),
+              },
+            ],
+          };
+        }
+
+        const deliveredContent =
+          fwAfter.effectiveOutcome === 'allow_redacted'
+            ? normalizeMcpContentFromSanitized(result.content, fwAfter.sanitizedResult)
+            : result.content.map((c) => ({
+                type: 'text' as const,
+                text: truncateOutputText(typeof c.text === 'string' ? c.text : JSON.stringify(c)),
+              }));
+
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            agentId: agent.agentId,
+            adapter: tool.provider,
+            action: actionName,
+            stage: 'delivered_to_agent',
+            plainSummary: `${agent.name} ran ${tool.display_name} (${rawName}) via Glassgate Connect${fwAfter.redactions.length > 0 ? ` (redacted ${fwAfter.redactions.map((r) => r.label).join(', ')})` : ''}.`,
+            agentReportedReason: reason,
+            coverageMode: 'native_resource',
+            policyRevision,
+            destination,
+            resultStatus: result.isError ? 'upstream_error' : 'succeeded',
+            traceId,
+            resources: [
+              {
+                resourceType: 'mcp_tool',
+                resourceId: `${tool.provider}:${rawName}`,
+                displayLabel: `${tool.display_name} · ${rawName}`,
+                accessKind: 'delivered',
+              },
+            ],
+          });
+        });
+        telemetry.capture('mcp_tool_executed', {
+          provider: tool.provider,
+          access_mode: tool.access_mode,
+          client_type: agent.clientType,
+          outcome: result.isError ? 'upstream_error' : 'succeeded',
+          firewall_outcome: fwAfter.effectiveOutcome,
+          latency_ms: Date.now() - callStartedAt,
+        });
+        return {
+          isError: result.isError,
+          content: deliveredContent,
+        };
+      } catch (err) {
+        if (err instanceof UpstreamReauthRequiredError) {
+          telemetry.capture('mcp_tool_executed', {
+            provider: tool.provider,
+            access_mode: tool.access_mode,
+            client_type: agent.clientType,
+            outcome: 'reauth_required',
+            latency_ms: Date.now() - callStartedAt,
+          });
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: tool.provider,
+              action: actionName,
+              stage: 'blocked',
+              plainSummary: `${tool.display_name} needs to be reconnected (session expired).`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision,
+              destination,
+              resultStatus: 'reauth_required',
+              traceId,
+            });
+          }).catch(() => {});
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  error: 'UPSTREAM_REAUTH_REQUIRED',
+                  provider: tool.provider,
+                  connectionName: tool.display_name,
+                  message: err.message,
+                }),
+              },
+            ],
+          };
+        }
+        telemetry.capture('mcp_tool_executed', {
+          provider: tool.provider,
+          access_mode: tool.access_mode,
+          client_type: agent.clientType,
+          outcome: 'error',
+          latency_ms: Date.now() - callStartedAt,
+        });
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ error: 'UPSTREAM_MCP_FAILED', message: err instanceof Error ? err.message : 'Failed' }) }],
+        };
+      }
+    }
+
+    type BuiltinToolExecutionResult =
+      | { ok: true; data: unknown }
+      | { ok: false; error: string; message?: string };
+
+    async function executeBuiltinTool(
+      toolName: string,
+      args: Record<string, unknown>,
+      ctx: { policyRevision: number; invocationId?: string },
+    ): Promise<BuiltinToolExecutionResult> {
+      if (toolName === 'github_read_file') {
+        const repo = String(args.repo ?? '');
+        const filePath = String(args.path ?? 'README.md');
+        const reason = typeof args.reason === 'string' ? args.reason : undefined;
+        const conn = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          const res = await client.query<{ allowed_resources: string[]; status: string }>(
+            "SELECT allowed_resources, status FROM connections WHERE workspace_id = $1 AND provider = 'github' AND status = 'active' LIMIT 1",
+            [agent.workspaceId],
+          );
+          return res.rows[0];
+        });
+        if (!conn) {
+          return { ok: false, error: 'NO_CONNECTION', message: 'No active GitHub connection in workspace' };
+        }
+        try {
+          const result = await executeGitHubOperation({
+            action: 'github.repo.read',
+            repo,
+            path: filePath,
+            allowedRepos: Array.isArray(conn.allowed_resources) ? conn.allowed_resources : [],
+            mode: config.githubMode,
+          });
+          const fwAfter = await runMcpFirewallAfter({
+            provider: 'github',
+            tool: 'github_read_file',
+            accessMode: 'read',
+            destination: 'api.github.com',
+            endpointHost: 'api.github.com',
+            args: { repo, path: filePath },
+            toolResult: result.data,
+          });
+          if (fwAfter.effectiveOutcome === 'block' || fwAfter.effectiveOutcome === 'require_approval') {
+            const reasonObj = fwAfter.blockReason ?? fwAfter.approvalReason;
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await recordAccessReceipt(client, {
+                workspaceId: agent.workspaceId,
+                invocationId: ctx.invocationId,
+                agentId: agent.agentId,
+                adapter: 'github',
+                action: 'github.repo.read',
+                stage: 'blocked',
+                plainSummary: `Firewall withheld ${repo}/${filePath}: ${reasonObj?.message ?? 'Suspicious content detected'}.`,
+                agentReportedReason: reason,
+                coverageMode: 'native_resource',
+                policyRevision: ctx.policyRevision,
+                destination: 'api.github.com',
+                resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+                traceId,
+              });
+            });
+            return {
+              ok: false,
+              error: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+              message: reasonObj?.message ?? 'File content withheld by Glassgate Firewall',
+            };
+          }
+          const deliveredData =
+            fwAfter.effectiveOutcome === 'allow_redacted' && fwAfter.sanitizedResult !== undefined
+              ? fwAfter.sanitizedResult
+              : result.data;
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              invocationId: ctx.invocationId,
+              agentId: agent.agentId,
+              adapter: 'github',
+              action: 'github.repo.read',
+              stage: 'delivered_to_agent',
+              plainSummary: `${agent.name}: ${result.plainSummary}`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision: ctx.policyRevision,
+              destination: 'api.github.com',
+              resultStatus: 'succeeded',
+              traceId,
+              resources: result.resources,
+            });
+          });
+          return { ok: true, data: deliveredData };
+        } catch (err) {
+          return { ok: false, error: 'EXECUTION_FAILED', message: err instanceof Error ? err.message : 'Failed' };
+        }
+      }
+
+      if (toolName === 'memory_core') {
+        const tokenBudget = Number(args.tokenBudget ?? 1000);
+        const vaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const maxClassification = (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive';
+        const readCheck = checkMemoryReadVault(vaultId);
+        if (!readCheck.ok) {
+          return { ok: false, error: readCheck.error };
+        }
+        const [core, entities] = await Promise.all([
+          getCoreMemories(pool, {
+            workspaceId: agent.workspaceId,
+            vaultId,
+            allowedVaultIds: readCheck.allowedVaultIds,
+            maxClassification,
+            tokenBudget,
+          }),
+          listWorkspaceEntities(pool, {
+            workspaceId: agent.workspaceId,
+            vaultId,
+            allowedVaultIds: readCheck.allowedVaultIds,
+            maxClassification,
+            limit: 15,
+          }),
+        ]);
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            action: 'memory.core',
+            stage: 'delivered_to_agent',
+            plainSummary: `${agent.name} read ${core.coreMemories.length} pinned core memory item(s).`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'agent_mcp',
+            resultStatus: 'succeeded',
+            traceId,
+          });
+        });
+        return { ok: true, data: { ...core, topEntities: entities } };
+      }
+
+      if (toolName === 'memory_search') {
+        const query = String(args.query ?? '');
+        const scope = typeof args.scope === 'string' ? args.scope : undefined;
+        const vaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const entity = typeof args.entity === 'string' ? args.entity : undefined;
+        const limit = Number(args.limit ?? 10);
+        const mode = args.mode === 'full' ? 'full' : 'compact';
+        const tokenBudget = Number(args.tokenBudget ?? 1500);
+        const maxClassification = (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive';
+        const readCheck = checkMemoryReadVault(vaultId);
+        if (!readCheck.ok) {
+          return { ok: false, error: readCheck.error };
+        }
+        const searchResult = await searchAuthorizedMemoriesDetailed(pool, {
+          workspaceId: agent.workspaceId,
+          query,
+          scope,
+          vaultId,
+          allowedVaultIds: readCheck.allowedVaultIds,
+          entity,
+          maxClassification,
+          limit,
+          mode,
+          tokenBudget,
+        });
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            action: 'memory.search',
+            stage: 'delivered_to_agent',
+            plainSummary: `${agent.name} searched scoped memory ("${query.slice(0, 40)}") and received ${searchResult.memories.length} confirmed item(s).`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'agent_mcp',
+            resultStatus: 'succeeded',
+            traceId,
+            resources: searchResult.memories.map((m) => ({
+              resourceType: 'memory',
+              resourceId: m.id,
+              displayLabel: `${m.scope}: ${m.title}`,
+              accessKind: 'delivered',
+            })),
+          });
+        });
+        return { ok: true, data: searchResult };
+      }
+
+      if (toolName === 'memory_get') {
+        const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
+        const maxClassification = (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive';
+        const readCheck = checkMemoryReadVault();
+        if (!readCheck.ok) {
+          return { ok: false, error: readCheck.error };
+        }
+        const memories = await getAuthorizedMemoriesByIds(pool, {
+          workspaceId: agent.workspaceId,
+          ids,
+          allowedVaultIds: readCheck.allowedVaultIds,
+          maxClassification,
+        });
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            action: 'memory.get',
+            stage: 'delivered_to_agent',
+            plainSummary: `${agent.name} read ${memories.length} full memory note(s).`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'agent_mcp',
+            resultStatus: 'succeeded',
+            traceId,
+            resources: memories.map((m) => ({
+              resourceType: 'memory',
+              resourceId: m.id,
+              displayLabel: `${m.scope}: ${m.title}`,
+              accessKind: 'delivered',
+            })),
+          });
+        });
+        return { ok: true, data: { memories } };
+      }
+
+      if (toolName === 'memory_propose') {
+        const title = String(args.title ?? '');
+        const content = String(args.content ?? '');
+        const scope = String(args.scope ?? 'default');
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const category = String(args.category ?? 'fact');
+        const supersedesId = typeof args.supersedesId === 'string' ? args.supersedesId : undefined;
+        const writeTarget = resolveMemoryWriteTarget(requestedVaultId);
+        if (!writeTarget.ok) {
+          return { ok: false, error: writeTarget.error };
+        }
+        const fwMem = await runMcpFirewallAfter({
+          provider: 'memory',
+          tool: 'memory_propose',
+          accessMode: 'write',
+          destination: 'memory_vault',
+          endpointHost: 'memory.glassgate.local',
+          args: { title, scope, category, vaultId: writeTarget.vaultId },
+          toolResult: `${title}\n${content}`,
+        });
+        if (fwMem.effectiveOutcome === 'block') {
+          return {
+            ok: false,
+            error: fwMem.blockReason?.code ?? 'FIREWALL_MEMORY_POISONING_BLOCKED',
+            message: fwMem.blockReason?.message ?? 'Blocked suspicious memory proposal',
+          };
+        }
+        const safeContent =
+          fwMem.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+            ? fwMem.sanitizedResult
+            : content;
+        let created;
+        try {
+          created = await createOrProposeMemory(pool, {
+            workspaceId: agent.workspaceId,
+            vaultId: writeTarget.vaultId,
+            scope,
+            category,
+            classification: 'general',
+            title,
+            content: safeContent,
+            sourceOrigin: 'agent',
+            sourceRef: `agent:${agent.name}`,
+            actorId: agent.agentId,
+            supersedesId,
+            autoConfirm: writeTarget.autoConfirm,
+          });
+        } catch (err) {
+          if (err instanceof VaultStatelessError) {
+            return { ok: false, error: err.code, message: err.message };
+          }
+          throw err;
+        }
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            action: writeTarget.autoConfirm ? 'memory.write' : 'memory.propose',
+            stage: 'written_upstream',
+            plainSummary: writeTarget.autoConfirm && created.trustStatus === 'confirmed'
+              ? `${agent.name} saved memory note ("${title.slice(0, 40)}") directly to ${created.vaultName}.`
+              : `${agent.name} suggested a new memory note ("${title.slice(0, 40)}") for your approval in ${created.vaultName}.`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'memory_vault',
+            resultStatus: 'succeeded',
+            traceId,
+          });
+        });
+        return { ok: true, data: created };
+      }
+
+      if (toolName === 'memory_extract') {
+        const text = String(args.text ?? '');
+        const scope = String(args.scope ?? 'default');
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const writeTarget = resolveMemoryWriteTarget(requestedVaultId);
+        if (!writeTarget.ok) {
+          return { ok: false, error: writeTarget.error };
+        }
+        const fwMem = await runMcpFirewallAfter({
+          provider: 'memory',
+          tool: 'memory_extract',
+          accessMode: 'write',
+          destination: 'memory_vault',
+          endpointHost: 'memory.glassgate.local',
+          args: { scope, vaultId: writeTarget.vaultId },
+          toolResult: text,
+        });
+        if (fwMem.effectiveOutcome === 'block') {
+          return {
+            ok: false,
+            error: fwMem.blockReason?.code ?? 'FIREWALL_MEMORY_POISONING_BLOCKED',
+            message: fwMem.blockReason?.message ?? 'Blocked suspicious memory extraction payload',
+          };
+        }
+        const safeText =
+          fwMem.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+            ? fwMem.sanitizedResult
+            : text;
+        let result;
+        try {
+          result = await ingestTextAsMemories(pool, {
+            workspaceId: agent.workspaceId,
+            vaultId: writeTarget.vaultId,
+            rawText: safeText,
+            scope,
+            maxFacts: typeof args.maxFacts === 'number' ? args.maxFacts : undefined,
+            offset: typeof args.offset === 'number' ? args.offset : undefined,
+            classification: 'general',
+            sourceOrigin: 'agent',
+            sourceRef: `agent:${agent.name}`,
+            actorId: agent.agentId,
+            // Bulk extraction always queues for human approval, even under memory:write.
+            autoConfirm: writeTarget.autoConfirm,
+            forceProposal: true,
+          });
+        } catch (err) {
+          if (err instanceof VaultStatelessError) {
+            return { ok: false, error: err.code, message: err.message };
+          }
+          throw err;
+        }
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            // Bulk extraction always queues for review regardless of the write grant.
+            action: 'memory.extract',
+            stage: 'written_upstream',
+            plainSummary:
+              `${agent.name} extracted ${result.extractedCount} memory suggestion(s) for your review` +
+              (result.hasMore
+                ? ` (${result.omittedCount} more not yet imported — re-run with offset=${result.nextOffset}).`
+                : '.'),
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'memory_vault',
+            resultStatus: 'succeeded',
+            traceId,
+          });
+        });
+        return { ok: true, data: result };
+      }
+
+      if (toolName === 'memory_bank_read') {
+        const mode = args.mode === 'index' || args.mode === 'full' ? args.mode : undefined;
+        const vaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const file = typeof args.file === 'string'
+          ? (args.file as 'projectbrief.md' | 'productContext.md' | 'activeContext.md' | 'systemPatterns.md' | 'techContext.md' | 'progress.md')
+          : undefined;
+        const section = typeof args.section === 'string' ? args.section : undefined;
+        const query = typeof args.query === 'string' ? args.query : undefined;
+        const maxClassification = (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive';
+        const readCheck = checkMemoryReadVault(vaultId);
+        if (!readCheck.ok) {
+          return { ok: false, error: readCheck.error };
+        }
+        const files = await readMemoryBank(pool, {
+          workspaceId: agent.workspaceId,
+          vaultId,
+          allowedVaultIds: readCheck.allowedVaultIds,
+          file,
+          section,
+          query,
+          mode,
+          maxClassification,
+        });
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            action: 'memory.bank.read',
+            stage: 'delivered_to_agent',
+            plainSummary: `${agent.name} read Memory Bank (${file ? `${file}${section ? ` · ${section}` : ''}` : mode === 'full' ? 'full docs' : 'smart index'}).`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'agent_mcp',
+            resultStatus: 'succeeded',
+            traceId,
+            resources: files.map((f) => ({
+              resourceType: 'memory',
+              resourceId: f.id,
+              displayLabel: `memory-bank: ${f.file}`,
+              accessKind: 'delivered',
+            })),
+          });
+        });
+        return { ok: true, data: { mode: mode ?? (file ? 'full' : 'index'), files } };
+      }
+
+      if (toolName === 'memory_bank_update') {
+        const file = String(args.file ?? '');
+        const content = String(args.content ?? '');
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const writeTarget = resolveMemoryWriteTarget(requestedVaultId);
+        if (!writeTarget.ok) {
+          return { ok: false, error: writeTarget.error };
+        }
+        let created;
+        try {
+          created = await createOrProposeMemory(pool, {
+            workspaceId: agent.workspaceId,
+            vaultId: writeTarget.vaultId,
+            scope: 'memory-bank',
+            category: 'memory_bank_doc',
+            classification: 'general',
+            title: file,
+            content,
+            sourceOrigin: 'agent',
+            sourceRef: `agent:${agent.name}`,
+            actorId: agent.agentId,
+            autoConfirm: writeTarget.autoConfirm,
+          });
+        } catch (err) {
+          if (err instanceof VaultStatelessError) {
+            return { ok: false, error: err.code, message: err.message };
+          }
+          throw err;
+        }
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'memory',
+            action: 'memory.bank.update',
+            stage: 'written_upstream',
+            plainSummary: writeTarget.autoConfirm && created.trustStatus === 'confirmed'
+              ? `${agent.name} updated Memory Bank (${file}).`
+              : `${agent.name} suggested an update to Memory Bank (${file}).`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'memory_vault',
+            resultStatus: 'succeeded',
+            traceId,
+          });
+        });
+        return { ok: true, data: created };
+      }
+
+      if (toolName === 'skill_list') {
+        const dbSkills = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          const res = await client.query<{
+            slug: string;
+            name: string;
+            description: string;
+            current_version_hash: string;
+          }>(
+            'SELECT slug, name, description, current_version_hash FROM skills WHERE workspace_id = $1',
+            [agent.workspaceId],
+          );
+          return res.rows;
+        });
+        const hasOverride = dbSkills.some((s) => s.slug === BUILTIN_GLASSGATE_MCP_SKILL.slug);
+        const skills = hasOverride
+          ? dbSkills
+          : [
+              ...dbSkills,
+              {
+                slug: BUILTIN_GLASSGATE_MCP_SKILL.slug,
+                name: BUILTIN_GLASSGATE_MCP_SKILL.name,
+                description: BUILTIN_GLASSGATE_MCP_SKILL.description,
+                current_version_hash: BUILTIN_GLASSGATE_MCP_SKILL.current_version_hash,
+              },
+            ];
+        return { ok: true, data: { skills } };
+      }
+
+      if (toolName === 'skill_get') {
+        const slug = String(args.slug ?? '');
+        let skill: WorkspaceSkillRow | undefined = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          const res = await client.query<{
+            id: string;
+            slug: string;
+            name: string;
+            description: string;
+            current_version_hash: string;
+            skill_markdown: string;
+          }>(
+            `SELECT s.id, s.slug, s.name, s.description, s.current_version_hash, sv.skill_markdown
+             FROM skills s
+             JOIN skill_versions sv ON sv.skill_id = s.id AND sv.version_hash = s.current_version_hash
+             WHERE s.workspace_id = $1 AND s.slug = $2`,
+            [agent.workspaceId, slug],
+          );
+          const row = res.rows[0];
+          if (!row) return undefined;
+          const assetsRes = await client.query<{ file_path: string; content: string }>(
+            `SELECT file_path, content
+             FROM skill_assets
+             WHERE workspace_id = $1 AND skill_id = $2 AND version_hash = $3 AND executable_blocked = false
+             ORDER BY file_path ASC`,
+            [agent.workspaceId, row.id, row.current_version_hash],
+          );
+          return {
+            slug: row.slug,
+            name: row.name,
+            description: row.description,
+            current_version_hash: row.current_version_hash,
+            skill_markdown: row.skill_markdown,
+            assets: assetsRes.rows.map((a) => ({ path: a.file_path, content: a.content })),
+          };
+        }, { role: 'glassgate_app' });
+        if (!skill && slug === BUILTIN_GLASSGATE_MCP_SKILL.slug) {
+          skill = { ...BUILTIN_GLASSGATE_MCP_SKILL, assets: [] };
+        }
+        if (!skill) {
+          return { ok: false, error: 'SKILL_NOT_FOUND' };
+        }
+        await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          await recordAccessReceipt(client, {
+            workspaceId: agent.workspaceId,
+            invocationId: ctx.invocationId,
+            agentId: agent.agentId,
+            adapter: 'skills',
+            action: 'skills.read',
+            stage: 'delivered_to_agent',
+            plainSummary: `${agent.name} retrieved skill "${slug}" (inert instructions only).`,
+            coverageMode: 'native_resource',
+            policyRevision: ctx.policyRevision,
+            destination: 'agent_mcp',
+            resultStatus: 'succeeded',
+            traceId,
+          });
+        });
+        return { ok: true, data: skill };
+      }
+
+      return { ok: false, error: 'UNKNOWN_BUILTIN_TOOL' };
+    }
+
+    // 1. github_read_file (only exposed when a legacy non-MCP GitHub connection is active)
+    if (hasLegacyGithubConnection && (!isRouterPruned || canReadGithub)) {
+    server.tool(
+      'github_read_file',
+      'Read a file from an authorized GitHub repository through Glassgate',
+      {
+        repo: z.string().min(3),
+        path: z.string().default('README.md'),
+        reason: z.string().max(300).optional(),
+      },
+      async ({ repo, path, reason }) => {
+        const ghConnId = legacyGithubConn?.id;
+        const activeRules = await loadActiveAgentRules();
+        const scopeCheck = isToolPermittedByAgent(
+          agent,
+          {
+            requiredScope: 'mcp:tools',
+            provider: 'github',
+            connectionId: ghConnId,
+            toolName: 'github_read_file',
+            accessMode: 'read',
+          },
+          activeRules,
+        );
+        if (!scopeCheck.allowed) {
+          const canRequestAccess =
+            agent.allowAccessRequests && Boolean(scopeCheck.reasonCode?.startsWith('APP_DISABLED_FOR_AGENT:'));
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: scopeCheck.reasonCode,
+                  canRequestAccess,
+                  ...(canRequestAccess
+                    ? {
+                        hint: 'Call request_access(provider="github", accessLevel="read", reason="...") to request owner approval.',
+                      }
+                    : {}),
+                }),
+              },
+            ],
+          };
+        }
+
+        let { sec, decision, policyRevision } = await loadPolicyAndRunCheck(
+          'github.repo.read',
+          'repo',
+          repo,
+          'api.github.com',
+        );
+        if (decision.reasonCode === 'DEFAULT_DENY') {
+          const genericRead = await loadPolicyAndRunCheck('mcp.read', 'repo', repo, 'api.github.com');
+          decision = genericRead.decision;
+        }
+
+        if (decision.effect === 'deny') {
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: 'github',
+              action: 'github.repo.read',
+              stage: 'blocked',
+              plainSummary: `Blocked ${agent.name} from reading ${repo}/${path} (${decision.reasonCode}).`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision,
+              destination: 'api.github.com',
+              resultStatus: decision.reasonCode,
+              traceId,
+            });
+          });
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode, message: 'Access denied by Glassgate policy' }) }],
+          };
+        }
+
+        const ghReadConnToolPrefix = ghConnId ? `tool:${ghConnId}:github_read_file` : null;
+        const hasGhReadConnToolScope = Boolean(
+          ghReadConnToolPrefix &&
+            (agent.scopes.includes(`${ghReadConnToolPrefix}:off`) ||
+              agent.scopes.includes(`${ghReadConnToolPrefix}:read`) ||
+              agent.scopes.includes(`${ghReadConnToolPrefix}:write`) ||
+              agent.scopes.includes(`${ghReadConnToolPrefix}:ask`) ||
+              agent.scopes.includes(`${ghReadConnToolPrefix}:allow`)),
+        );
+        const ghReadToolPrefix = hasGhReadConnToolScope ? ghReadConnToolPrefix! : 'tool:github:github_read_file';
+        const ghReadExplicitRead = agent.scopes.includes(`${ghReadToolPrefix}:read`);
+        const ghReadAllowAll = agent.scopes.includes(`${ghReadToolPrefix}:allow`);
+        const ghReadExplicitAsk =
+          agent.scopes.includes(`${ghReadToolPrefix}:write`) ||
+          agent.scopes.includes(`${ghReadToolPrefix}:ask`);
+        const ghAlwaysAsk = isAppAlwaysAsk(agent, 'github', ghConnId);
+        const ghRuleMatch = findMatchingAgentRules(
+          activeRules.filter((r) => r.duration_kind === 'persistent' || r.security_epoch === sec.securityEpoch),
+          { provider: 'github', connectionId: ghConnId, toolName: 'github_read_file', accessMode: 'read' },
+        );
+        if (ghRuleMatch.denied) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'RULE_DENIED_FOR_AGENT:github' }) }],
+          };
+        }
+        const ghReadLeaseSatisfied = Boolean(ghRuleMatch.allowRule);
+
+        if (
+          !ghReadLeaseSatisfied &&
+          (decision.effect === 'require_approval' ||
+            ghReadExplicitAsk ||
+            (ghAlwaysAsk && !ghReadExplicitRead && !ghReadAllowAll))
+        ) {
+          return enqueueBuiltinApproval({
+            toolName: 'github_read_file',
+            action: 'github.repo.read',
+            resourceSummary: `Read ${repo}/${path}`,
+            destination: 'api.github.com',
+            resourceObj: { repo, path },
+            args: { repo, path, reason },
+            trustedFacts: { repo, path },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+            reason,
+          });
+        }
+
+        const res = await executeBuiltinTool('github_read_file', { repo, path, reason }, { policyRevision });
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: res.error, message: res.message }) }],
+          };
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res.data) }],
+        };
+      },
+    );
+    }
+
+    // 2. github_create_issue (only exposed when a legacy non-MCP GitHub connection is active; approval-gated by default)
+    if (hasLegacyGithubConnection && (!isRouterPruned || canWriteGithub)) {
+    server.tool(
+      'github_create_issue',
+      'Create a GitHub issue in an authorized repository (requires human approval)',
+      {
+        repo: z.string().min(3),
+        title: z.string().min(1).max(200),
+        body: z.string().max(4000).default(''),
+        reason: z.string().max(300).optional(),
+      },
+      async ({ repo, title, body, reason }) => {
+        const ghConnId = legacyGithubConn?.id;
+        const activeRules = await loadActiveAgentRules();
+        const scopeCheck = isToolPermittedByAgent(
+          agent,
+          {
+            requiredScope: 'mcp:tools',
+            provider: 'github',
+            connectionId: ghConnId,
+            toolName: 'github_create_issue',
+            accessMode: 'write',
+          },
+          activeRules,
+        );
+        if (!scopeCheck.allowed) {
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: 'github',
+              action: 'github.issue.create',
+              stage: 'blocked',
+              plainSummary: `Blocked ${agent.name} from creating issue in ${repo} (${scopeCheck.reasonCode}).`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision: 1,
+              destination: 'api.github.com',
+              resultStatus: scopeCheck.reasonCode ?? 'SCOPE_DENIED',
+              traceId,
+            });
+          });
+          const canRequestAccess =
+            agent.allowAccessRequests &&
+            Boolean(
+              scopeCheck.reasonCode?.startsWith('APP_DISABLED_FOR_AGENT:') ||
+                scopeCheck.reasonCode?.startsWith('APP_READ_ONLY_FOR_AGENT:') ||
+                scopeCheck.reasonCode === 'READ_ONLY_PRESET',
+            );
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: scopeCheck.reasonCode,
+                  canRequestAccess,
+                  ...(canRequestAccess
+                    ? {
+                        hint: 'Call request_access(provider="github", accessLevel="ask_writes", reason="...") to request owner approval.',
+                      }
+                    : {}),
+                }),
+              },
+            ],
+          };
+        }
+
+        const specificIssueCheck = await loadPolicyAndRunCheck(
+          'github.issue.create',
+          'repo',
+          repo,
+          'api.github.com',
+          'write',
+        );
+        let { sec, decision, policyRevision, rules, safetyCeiling } = specificIssueCheck;
+        const matchedSpecificRule = decision.reasonCode !== 'DEFAULT_DENY';
+        let matchedAgentSpecificRule =
+          matchedSpecificRule &&
+          rules.find((r) => r.id === decision.matchedRuleId)?.subject.agentId === agent.agentId;
+
+        if (decision.reasonCode === 'DEFAULT_DENY') {
+          const genericWrite = await loadPolicyAndRunCheck('mcp.write', 'repo', repo, 'api.github.com', 'write');
+          decision = genericWrite.decision;
+          safetyCeiling = genericWrite.safetyCeiling;
+          matchedAgentSpecificRule =
+            genericWrite.rules.find((r) => r.id === decision.matchedRuleId)?.subject.agentId === agent.agentId;
+        }
+
+        if (decision.effect === 'deny') {
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: 'github',
+              action: 'github.issue.create',
+              stage: 'blocked',
+              plainSummary: `Blocked ${agent.name} from creating issue in ${repo} (${decision.reasonCode}).`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision,
+              destination: 'api.github.com',
+              resultStatus: decision.reasonCode,
+              traceId,
+            });
+          });
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }],
+          };
+        }
+
+        const ghIssueConnToolPrefix = ghConnId ? `tool:${ghConnId}:github_create_issue` : null;
+        const hasGhIssueConnToolScope = Boolean(
+          ghIssueConnToolPrefix &&
+            (agent.scopes.includes(`${ghIssueConnToolPrefix}:off`) ||
+              agent.scopes.includes(`${ghIssueConnToolPrefix}:read`) ||
+              agent.scopes.includes(`${ghIssueConnToolPrefix}:write`) ||
+              agent.scopes.includes(`${ghIssueConnToolPrefix}:ask`) ||
+              agent.scopes.includes(`${ghIssueConnToolPrefix}:allow`)),
+        );
+        const ghIssueToolPrefix = hasGhIssueConnToolScope ? ghIssueConnToolPrefix! : 'tool:github:github_create_issue';
+        const ghToolAllowAll = agent.scopes.includes(`${ghIssueToolPrefix}:allow`);
+        const ghToolExplicitAsk =
+          agent.scopes.includes(`${ghIssueToolPrefix}:write`) ||
+          agent.scopes.includes(`${ghIssueToolPrefix}:ask`);
+        const ghConnPrefix = ghConnId ? `conn:${ghConnId}` : null;
+        const hasGhConnScope = Boolean(
+          ghConnPrefix &&
+            (agent.scopes.includes(`${ghConnPrefix}:off`) ||
+              agent.scopes.includes(`${ghConnPrefix}:read`) ||
+              agent.scopes.includes(`${ghConnPrefix}:write`) ||
+              agent.scopes.includes(`${ghConnPrefix}:ask`) ||
+              agent.scopes.includes(`${ghConnPrefix}:allow`)),
+        );
+        const appAllowAll = hasGhConnScope
+          ? !agent.scopes.includes(`${ghConnPrefix}:write`) &&
+            !agent.scopes.includes(`${ghConnPrefix}:ask`) &&
+            agent.scopes.includes(`${ghConnPrefix}:allow`)
+          : agent.scopes.includes('app:github:allow');
+        const ghIssueRuleMatch = findMatchingAgentRules(
+          activeRules.filter((r) => r.duration_kind === 'persistent' || r.security_epoch === sec.securityEpoch),
+          { provider: 'github', connectionId: ghConnId, toolName: 'github_create_issue', accessMode: 'write' },
+        );
+        if (ghIssueRuleMatch.denied) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'RULE_DENIED_FOR_AGENT:github' }) }],
+          };
+        }
+        const effectiveGhAskWrites = agent.safetyCeiling === 'ask_writes' || safetyCeiling === 'ask_writes';
+        const ghToolAlwaysSatisfied = Boolean(
+          agent.safetyCeiling === 'none' &&
+            safetyCeiling === 'none' &&
+            !matchedSpecificRule &&
+            !matchedAgentSpecificRule &&
+            ghIssueRuleMatch.allowRule &&
+            ghIssueRuleMatch.allowRule.target_kind === 'tool' &&
+            ghIssueRuleMatch.allowRule.access_mode === 'write',
+        );
+        const canBypassWithAppAllow =
+          !ghToolExplicitAsk &&
+          !effectiveGhAskWrites &&
+          (ghToolAllowAll || appAllowAll) &&
+          !matchedSpecificRule &&
+          !matchedAgentSpecificRule;
+        const profileRequiresApproval =
+          ghToolExplicitAsk ||
+          effectiveGhAskWrites ||
+          (!ghToolAllowAll && !appAllowAll && !matchedSpecificRule && !matchedAgentSpecificRule);
+        const needsApproval =
+          ghToolAlwaysSatisfied || canBypassWithAppAllow
+            ? false
+            : decision.effect === 'require_approval' || profileRequiresApproval || decision.effect !== 'allow';
+
+        if (!needsApproval) {
+          const conn = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            const cRes = await client.query<{ allowed_resources: string[] }>(
+              "SELECT allowed_resources FROM connections WHERE workspace_id = $1 AND provider = 'github' AND status = 'active' LIMIT 1",
+              [agent.workspaceId],
+            );
+            return cRes.rows[0];
+          });
+          const execRes = await executeGitHubOperation({
+            action: 'github.issue.create',
+            repo,
+            title,
+            body,
+            allowedRepos: Array.isArray(conn?.allowed_resources) ? conn.allowed_resources : [],
+            mode: config.githubMode,
+          });
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: 'github',
+              action: 'github.issue.create',
+              stage: 'written_upstream',
+              plainSummary: `${agent.name}: ${execRes.plainSummary}`,
+              agentReportedReason: reason,
+              coverageMode: 'native_resource',
+              policyRevision,
+              destination: 'api.github.com',
+              resultStatus: 'succeeded',
+              traceId,
+              resources: execRes.resources,
+            });
+          });
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: execRes.data }) }] };
+        }
+
+        const digest = computeOperationDigest({
+          workspaceId: agent.workspaceId,
+          subjectId: agent.agentId,
+          action: 'github.issue.create',
+          resource: { repo },
+          destination: 'api.github.com',
+          argumentsHash: computeOperationDigest({
+            workspaceId: agent.workspaceId,
+            subjectId: agent.agentId,
+            action: 'args',
+            resource: { repo, title, body },
+            destination: 'api.github.com',
+            argumentsHash: '0',
+            policyRevision,
+          }),
+          policyRevision,
+        });
+
+        const pending = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          const inv = await client.query<{ id: string }>(
+            `INSERT INTO invocations (
+               workspace_id, agent_id, action, resource_summary, destination,
+               operation_digest, policy_revision, security_epoch, state, agent_reported_reason, result_summary
+             ) VALUES ($1,$2,'github.issue.create',$3,'api.github.com',$4,$5,$6,'pending',$7,$8::jsonb)
+             RETURNING id`,
+            [
+              agent.workspaceId,
+              agent.agentId,
+              `Create issue "${title}" in ${repo}`,
+              digest,
+              policyRevision,
+              sec.securityEpoch,
+              reason ?? null,
+              JSON.stringify({ repo, title, body }),
+            ],
+          );
+          const invocationId = inv.rows[0]!.id;
+          const ghTrustedFacts = { repo, title, bodyPreview: body.slice(0, 300) };
+          const ghTtlSeconds = resolveApprovalTtlSeconds({
+            action: 'github.issue.create',
+            trustedFacts: ghTrustedFacts,
+            ruleTtlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+          const appRes = await createPendingApproval(client, {
+            workspaceId: agent.workspaceId,
+            invocationId,
+            subjectId: agent.agentId,
+            action: 'github.issue.create',
+            resourceSummary: `Create GitHub issue "${title}" in ${repo}`,
+            destination: 'api.github.com',
+            operationDigest: digest,
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            trustedFacts: ghTrustedFacts,
+            agentReportedReason: reason,
+            ttlSeconds: ghTtlSeconds,
+          });
+          return { invocationId, ...appRes };
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                status: 'approval_required',
+                requestId: pending.invocationId,
+                approvalId: pending.approvalId,
+                expiresIn: pending.ttlSeconds,
+                message: 'Human approval required. Call approval_status with requestId after approving in Glassgate.',
+              }),
+            },
+          ],
+        };
+      },
+    );
+    }
+
+    // 3. approval_status (checks status and atomically executes once if approved)
+    server.tool(
+      'approval_status',
+      'Check approval status for a pending requestId and execute once approved',
+      { requestId: z.string().uuid() },
+      async ({ requestId }) => {
+        const row = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          const res = await client.query<{
+            id: string;
+            action: string;
+            destination: string;
+            policy_revision: number;
+            state: string;
+            operation_digest: string;
+            result_summary: Record<string, unknown> | null;
+            approval_id: string;
+            approval_status: string;
+            grant_id: string | null;
+          }>(
+            `SELECT i.id, i.action, i.destination, i.policy_revision, i.state, i.operation_digest, i.result_summary,
+                    a.id AS approval_id, a.status AS approval_status, eg.id AS grant_id
+             FROM invocations i
+             JOIN approvals a ON a.invocation_id = i.id
+             LEFT JOIN execution_grants eg ON eg.approval_id = a.id
+             WHERE i.id = $1 AND i.workspace_id = $2 AND i.agent_id = $3`,
+            [requestId, agent.workspaceId, agent.agentId],
+          );
+          return res.rows[0];
+        });
+
+        if (!row) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'NOT_FOUND' }) }] };
+        }
+        if (row.state === 'succeeded') {
+          if (row.result_summary && row.result_summary.kind === 'elicitation_handoff') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    status: 'approval_required',
+                    requestId: row.result_summary.nextRequestId,
+                    approvalId: row.result_summary.nextApprovalId,
+                    expiresIn:
+                      typeof row.result_summary.nextExpiresIn === 'number'
+                        ? row.result_summary.nextExpiresIn
+                        : APPROVAL_TTL_DEFAULTS.write_mutation,
+                    upstreamConfirmation: row.result_summary.upstreamConfirmation,
+                    message:
+                      'Additional upstream confirmation required. Call approval_status with the new requestId after approving in Glassgate.',
+                  }),
+                },
+              ],
+            };
+          }
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: row.result_summary }) }] };
+        }
+        if (row.state === 'failed') {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ status: 'failed', ...(row.result_summary ?? {}) }) }],
+          };
+        }
+
+        if (row.approval_status === 'approved' && row.grant_id && row.action === 'github.issue.create') {
+          try {
+            await consumeSingleUseGrant(pool, agent.workspaceId, row.grant_id, row.operation_digest);
+          } catch (err) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ status: 'denied', message: err instanceof Error ? err.message : 'Grant unavailable' }) }],
+            };
+          }
+
+          const conn = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            const cRes = await client.query<{ allowed_resources: string[] }>(
+              "SELECT allowed_resources FROM connections WHERE workspace_id = $1 AND provider = 'github' AND status = 'active' LIMIT 1",
+              [agent.workspaceId],
+            );
+            return cRes.rows[0];
+          });
+
+          const args = (row.result_summary ?? {}) as { repo?: string; title?: string; body?: string };
+          const execRes = await executeGitHubOperation({
+            action: 'github.issue.create',
+            repo: args.repo ?? 'glassgate/demo-repo',
+            title: args.title ?? 'Issue',
+            body: args.body ?? '',
+            allowedRepos: Array.isArray(conn?.allowed_resources) ? conn.allowed_resources : [],
+            mode: config.githubMode,
+          });
+
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await client.query(
+              "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+              [row.id, JSON.stringify(execRes.data)],
+            );
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              invocationId: row.id,
+              agentId: agent.agentId,
+              adapter: 'github',
+              action: 'github.issue.create',
+              stage: 'written_upstream',
+              plainSummary: `${agent.name}: ${execRes.plainSummary}`,
+              coverageMode: 'native_resource',
+              policyRevision: row.policy_revision,
+              destination: 'api.github.com',
+              resultStatus: 'succeeded',
+              traceId,
+              resources: execRes.resources,
+            });
+          });
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: execRes.data }) }] };
+        }
+
+        if (
+          row.approval_status === 'approved' &&
+          row.grant_id &&
+          row.result_summary &&
+          (row.result_summary.kind === 'federated_mcp' || row.result_summary.kind === 'federated_mcp_elicitation')
+        ) {
+          const meta = row.result_summary as {
+            kind: 'federated_mcp' | 'federated_mcp_elicitation';
+            toolRowId: string;
+            connectionId: string;
+            provider: string;
+            displayName: string;
+            mcpUrl: string;
+            credentialRefId?: string | null;
+            accessMode?: 'read' | 'write';
+            protocolVersion?: string;
+            toolName: string;
+            args: Record<string, unknown>;
+            requestState?: unknown;
+            prompts?: McpElicitationPrompt[];
+            round?: number;
+            selectedChoice?: string;
+          };
+
+          const accessMode: 'read' | 'write' = meta.accessMode === 'read' ? 'read' : 'write';
+          const currentRound = typeof meta.round === 'number' ? meta.round : 0;
+          const toolRow: DiscoveredToolRow = {
+            id: meta.toolRowId,
+            connection_id: meta.connectionId,
+            name: `${meta.connectionId.slice(0, 8)}:${meta.toolName}`,
+            description: null,
+            access_mode: accessMode,
+            schema_json: {},
+            server_metadata: meta.protocolVersion ? { protocolVersion: meta.protocolVersion } : undefined,
+            provider: meta.provider,
+            display_name: meta.displayName,
+            base_url: meta.mcpUrl,
+            credential_ref_id: meta.credentialRefId ?? null,
+          };
+
+          const elicitationContinuation =
+            meta.kind === 'federated_mcp_elicitation' && Array.isArray(meta.prompts) && meta.prompts.length > 0
+              ? {
+                  requestState: meta.requestState,
+                  inputResponses: buildElicitationInputResponses(meta.prompts, meta.selectedChoice),
+                }
+              : undefined;
+
+          let execRes: {
+            content: Array<{ type: string; text?: string; [key: string]: unknown }>;
+            isError?: boolean;
+            latencyMs: number;
+            resultType?: 'complete' | 'input_required';
+            elicitation?: McpElicitationChallenge;
+          };
+          try {
+            execRes = await executeUpstreamViaGateway(
+              toolRow,
+              meta.args ?? {},
+              {
+                grantId: row.grant_id,
+                operationDigest: row.operation_digest,
+              },
+              elicitationContinuation,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Upstream execution failed';
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await client.query(
+                "UPDATE invocations SET state = 'failed', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                [row.id, JSON.stringify({ error: 'UPSTREAM_MCP_FAILED', message: msg })],
+              );
+            });
+            return {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error: 'UPSTREAM_MCP_FAILED', message: msg }) }],
+            };
+          }
+
+          if (
+            execRes.resultType === 'input_required' &&
+            execRes.elicitation &&
+            execRes.elicitation.prompts.length > 0
+          ) {
+            const nextRound = currentRound + 1;
+            if (nextRound > MAX_ELICITATION_ROUNDS) {
+              const msg = 'Upstream server requested too many confirmation rounds';
+              await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+                await client.query(
+                  "UPDATE invocations SET state = 'failed', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                  [row.id, JSON.stringify({ error: 'ELICITATION_MAX_ROUNDS_EXCEEDED', message: msg })],
+                );
+              });
+              return {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error: 'ELICITATION_MAX_ROUNDS_EXCEEDED', message: msg }) }],
+              };
+            }
+
+            const nextPending = await enqueueElicitationApproval({
+              pool,
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              toolRowId: meta.toolRowId,
+              connectionId: meta.connectionId,
+              provider: meta.provider,
+              displayName: meta.displayName,
+              mcpUrl: meta.mcpUrl,
+              credentialRefId: meta.credentialRefId,
+              accessMode,
+              protocolVersion: meta.protocolVersion ?? MCP_PROTOCOL_2026,
+              toolName: meta.toolName,
+              args: meta.args ?? {},
+              destination: row.destination,
+              policyRevision: row.policy_revision,
+              elicitation: execRes.elicitation,
+              round: nextRound,
+            });
+            const upstreamConfirmation = {
+              source: row.destination,
+              title: nextPending.primaryPrompt.title ?? `${meta.displayName} confirmation`,
+              message: nextPending.primaryPrompt.message,
+              questionTitle: nextPending.primaryPrompt.questionTitle,
+              options: nextPending.primaryPrompt.options,
+            };
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await client.query(
+                "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                [
+                  row.id,
+                  JSON.stringify({
+                    kind: 'elicitation_handoff',
+                    nextRequestId: nextPending.invocationId,
+                    nextApprovalId: nextPending.approvalId,
+                    nextExpiresIn: nextPending.ttlSeconds,
+                    upstreamConfirmation,
+                  }),
+                ],
+              );
+            });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    status: 'approval_required',
+                    requestId: nextPending.invocationId,
+                    approvalId: nextPending.approvalId,
+                    expiresIn: nextPending.ttlSeconds,
+                    upstreamConfirmation,
+                    message:
+                      'Upstream app requires human confirmation (sent to iPhone / Mac / Cockpit). Call approval_status with the new requestId after approving in Glassgate.',
+                  }),
+                },
+              ],
+            };
+          }
+
+          const fwAfter = await runMcpFirewallAfter({
+            provider: meta.provider,
+            connectionId: meta.connectionId,
+            tool: meta.toolName,
+            accessMode,
+            destination: row.destination,
+            endpointHost: extractEndpointHost(meta.mcpUrl),
+            args: meta.args ?? {},
+            toolResult: execRes.content,
+          });
+
+          if (fwAfter.effectiveOutcome === 'block' || fwAfter.effectiveOutcome === 'require_approval') {
+            const reasonObj = fwAfter.blockReason ?? fwAfter.approvalReason;
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await client.query(
+                "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                [row.id, JSON.stringify({ withheldByFirewall: true, code: reasonObj?.code })],
+              );
+              await recordAccessReceipt(client, {
+                workspaceId: agent.workspaceId,
+                invocationId: row.id,
+                agentId: agent.agentId,
+                adapter: meta.provider,
+                action: row.action,
+                stage: 'blocked',
+                plainSummary: `Firewall withheld response from approved ${meta.displayName} (${meta.toolName}): ${reasonObj?.message ?? 'Blocked'}.`,
+                coverageMode: 'native_resource',
+                policyRevision: row.policy_revision,
+                destination: row.destination,
+                resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+                traceId,
+              });
+            });
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text' as const,
+                  text: JSON.stringify({
+                    error: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+                    message: reasonObj?.message ?? 'Approved tool response withheld by firewall',
+                  }),
+                },
+              ],
+            };
+          }
+
+          const finalExecRes =
+            fwAfter.effectiveOutcome === 'allow_redacted'
+              ? {
+                  ...execRes,
+                  content: normalizeMcpContentFromSanitized(execRes.content, fwAfter.sanitizedResult),
+                }
+              : execRes;
+
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await client.query(
+              "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+              [row.id, JSON.stringify(finalExecRes)],
+            );
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              invocationId: row.id,
+              agentId: agent.agentId,
+              adapter: meta.provider,
+              action: row.action,
+              stage: accessMode === 'read' ? 'delivered_to_agent' : 'written_upstream',
+              plainSummary: `${agent.name} executed ${meta.displayName} (${meta.toolName}) after human approval.`,
+              coverageMode: 'native_resource',
+              policyRevision: row.policy_revision,
+              destination: row.destination,
+              resultStatus: finalExecRes.isError ? 'upstream_error' : 'succeeded',
+              traceId,
+              resources: [
+                {
+                  resourceType: 'mcp_tool',
+                  resourceId: `${meta.provider}:${meta.toolName}`,
+                  displayLabel: `${meta.displayName} · ${meta.toolName}`,
+                  accessKind: accessMode === 'read' ? 'delivered' : 'written',
+                },
+              ],
+            });
+          });
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: finalExecRes }) }] };
+        }
+
+        if (
+          row.approval_status === 'approved' &&
+          row.grant_id &&
+          row.result_summary &&
+          row.result_summary.kind === 'access_request'
+        ) {
+          const reqMeta = row.result_summary as {
+            provider: string;
+            displayName: string;
+            accessLevel: 'read' | 'ask_writes';
+            nextPreset: 'read-only' | 'balanced' | 'custom';
+            nextScopes: string[];
+          };
+
+          const applied = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            const wsRes = await client.query<{ safety_ceiling: WorkspaceSafetyCeiling }>(
+              "SELECT COALESCE(safety_ceiling, 'none') AS safety_ceiling FROM workspaces WHERE id = $1",
+              [agent.workspaceId],
+            );
+            const safetyCeiling: WorkspaceSafetyCeiling = wsRes.rows[0]?.safety_ceiling ?? 'none';
+
+            const pvRes = await client.query<{ current_revision: number }>(
+              'SELECT current_revision FROM policies WHERE workspace_id = $1 ORDER BY created_at ASC LIMIT 1',
+              [agent.workspaceId],
+            );
+            const currentPolicyRevision = pvRes.rows[0]?.current_revision ?? 1;
+            if (currentPolicyRevision !== row.policy_revision) {
+              throw new Error('POLICY_REVISION_CHANGED: Workspace policy changed while access request was pending');
+            }
+
+            const connRes = await client.query<{ provider: string; display_name: string }>(
+              "SELECT provider, display_name FROM connections WHERE workspace_id = $1 AND status = 'active'",
+              [agent.workspaceId],
+            );
+            const recheck = analyzeProfileChange({
+              afterPreset: reqMeta.nextPreset,
+              afterScopes: reqMeta.nextScopes,
+              providers: connRes.rows.map((c) => ({ provider: c.provider, displayName: c.display_name })),
+              linkedAgentNames: [agent.name],
+              safetyCeiling,
+            });
+            if (recheck.ceilingCheck.status !== 'within_boundary') {
+              throw new Error(`SAFETY_CEILING_EXCEEDED: ${recheck.ceilingCheck.message}`);
+            }
+
+            await consumeSingleUseGrant(pool, agent.workspaceId, row.grant_id!, row.operation_digest);
+
+            const apRes = await client.query<{ grant_mode: string | null }>(
+              'SELECT grant_mode FROM approvals WHERE id = $1 AND workspace_id = $2',
+              [row.approval_id, agent.workspaceId],
+            );
+            const appliedGrantMode = apRes.rows[0]?.grant_mode ?? 'lease_15m';
+
+            const agCheck = await client.query<{ profile_id: string | null }>(
+              `SELECT COALESCE(a.profile_id, b.profile_id) AS profile_id
+               FROM agents a
+               LEFT JOIN harness_workspace_bindings b ON b.agent_id = a.id AND b.workspace_id = a.workspace_id
+               WHERE a.id = $1 AND a.workspace_id = $2
+               LIMIT 1`,
+              [agent.agentId, agent.workspaceId],
+            );
+            const hasAttachedProfile = Boolean(agCheck.rows[0]?.profile_id);
+
+            if (!hasAttachedProfile && appliedGrantMode !== 'lease_15m' && appliedGrantMode !== 'lease_1h') {
+              await client.query(
+                `UPDATE agents
+                 SET preset = $3, allowed_scopes = $4::jsonb
+                 WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL AND profile_id IS NULL`,
+                [agent.agentId, agent.workspaceId, reqMeta.nextPreset, JSON.stringify(reqMeta.nextScopes)],
+              );
+              await client.query(
+                `UPDATE harness_workspace_bindings
+                 SET preset = $3, allowed_scopes = $4::jsonb, updated_at = now()
+                 WHERE agent_id = $1 AND workspace_id = $2 AND profile_id IS NULL`,
+                [agent.agentId, agent.workspaceId, reqMeta.nextPreset, JSON.stringify(reqMeta.nextScopes)],
+              );
+              await client.query(
+                'UPDATE oauth_clients SET allowed_scopes = $3::jsonb WHERE agent_id = $1 AND workspace_id = $2',
+                [agent.agentId, agent.workspaceId, JSON.stringify(reqMeta.nextScopes)],
+              );
+              await client.query(
+                'UPDATE agent_sessions SET scopes = $3::jsonb WHERE agent_id = $1 AND workspace_id = $2 AND revoked_at IS NULL',
+                [agent.agentId, agent.workspaceId, JSON.stringify(reqMeta.nextScopes)],
+              );
+            }
+            await client.query(
+              "UPDATE invocations SET state = 'succeeded', updated_at = now() WHERE id = $1",
+              [row.id],
+            );
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              invocationId: row.id,
+              agentId: agent.agentId,
+              adapter: reqMeta.provider,
+              action: 'profile.access.request',
+              stage: 'written_upstream',
+              plainSummary: `Unlocked ${reqMeta.accessLevel === 'read' ? 'View only' : 'Ask first'} access to ${reqMeta.displayName} for ${agent.name} after human approval.`,
+              coverageMode: 'native_resource',
+              policyRevision: row.policy_revision,
+              destination: reqMeta.provider,
+              resultStatus: 'succeeded',
+              traceId,
+            });
+
+            return {
+              unlocked: true,
+              provider: reqMeta.provider,
+              displayName: reqMeta.displayName,
+              accessLevel: reqMeta.accessLevel,
+              grantMode: appliedGrantMode,
+              profilePreserved: hasAttachedProfile,
+            };
+          }).catch((err: unknown) => ({ error: err instanceof Error ? err.message : 'Access grant failed' }));
+
+          if ('error' in applied) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ status: 'denied', message: applied.error }) }],
+            };
+          }
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: applied }) }],
+          };
+        }
+
+        if (
+          row.approval_status === 'approved' &&
+          row.grant_id &&
+          row.result_summary &&
+          row.result_summary.kind === 'builtin_tool'
+        ) {
+          try {
+            await consumeSingleUseGrant(pool, agent.workspaceId, row.grant_id, row.operation_digest);
+          } catch (err) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ status: 'denied', message: err instanceof Error ? err.message : 'Grant unavailable' }) }],
+            };
+          }
+
+          const meta = row.result_summary as {
+            toolName: string;
+            args?: Record<string, unknown>;
+          };
+          const execRes = await executeBuiltinTool(meta.toolName, meta.args ?? {}, {
+            policyRevision: row.policy_revision,
+            invocationId: row.id,
+          });
+          if (!execRes.ok) {
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await client.query(
+                "UPDATE invocations SET state = 'failed', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                [row.id, JSON.stringify({ error: execRes.error, message: execRes.message })],
+              );
+            });
+            return {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error: execRes.error, message: execRes.message }) }],
+            };
+          }
+
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await client.query(
+              "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+              [row.id, JSON.stringify(execRes.data)],
+            );
+          });
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: execRes.data }) }] };
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                status: row.approval_status,
+                invocationState: row.state,
+                ...(row.approval_status === 'denied'
+                  ? {
+                      message:
+                        'Action canceled. The user declined the confirmation request. Do not retry unless the user asks.',
+                    }
+                  : {}),
+              }),
+            },
+          ],
+        };
+      },
+    );
+
+    // 3b. memory_core (Pinned core memories + entity index in minimal tokens)
+    if (!isRouterPruned || canReadMemory) {
+    server.tool(
+      'memory_core',
+      'Read pinned core memories and top known entities (people, projects, tools) in minimal tokens at conversation start.',
+      {
+        tokenBudget: z.number().int().min(200).max(4000).default(1000),
+        vaultId: z.string().uuid().optional(),
+      },
+      async ({ tokenBudget, vaultId }) => {
+        const readCheck = checkMemoryReadVault(vaultId);
+        if (!readCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: readCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck(
+          'memory.search',
+          'memory',
+          'default',
+          'memory_vault',
+        );
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, { vaultId, accessMode: 'read' });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
+        }
+        const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
+        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_core',
+            action: 'memory.search',
+            resourceSummary: 'Read pinned core memories',
+            destination: 'memory_vault',
+            resourceObj: { scope: 'default', vaultId: vaultId ?? null, tool: 'memory_core' },
+            args: { tokenBudget, vaultId, maxClassification },
+            trustedFacts: { tool: 'memory_core', tokenBudget, vaultId: vaultId ?? null, maxClassification },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool('memory_core', { tokenBudget, vaultId, maxClassification }, { policyRevision });
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+
+    // 4. memory_search (Multi-signal BM25 + entity linking + decay + temporal + optional semantic, token-budgeted)
+    server.tool(
+      'memory_search',
+      'Search authorized user-confirmed memories using hybrid BM25 + entity + temporal + recall-decay ranking within a token budget. Defaults to compact excerpts; call memory_get(ids) to fetch full content of specific items.',
+      {
+        query: z.string().min(1).max(300),
+        scope: z.string().optional(),
+        vaultId: z.string().uuid().optional(),
+        entity: z.string().max(120).optional(),
+        limit: z.number().int().min(1).max(20).default(10),
+        mode: z.enum(['compact', 'full']).default('compact'),
+        tokenBudget: z.number().int().min(200).max(16000).default(1500),
+      },
+      async ({ query, scope, vaultId, entity, limit, mode, tokenBudget }) => {
+        const readCheck = checkMemoryReadVault(vaultId);
+        if (!readCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: readCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck(
+          'memory.search',
+          'memory',
+          scope ?? 'default',
+          'memory_vault',
+        );
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, { vaultId, accessMode: 'read' });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
+        }
+        const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
+        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_search',
+            action: 'memory.search',
+            resourceSummary: `Search memory ("${query.slice(0, 40)}")`,
+            destination: 'memory_vault',
+            resourceObj: { scope: scope ?? 'default', vaultId: vaultId ?? null, tool: 'memory_search' },
+            args: { query, scope, vaultId, entity, limit, mode, tokenBudget, maxClassification },
+            trustedFacts: { tool: 'memory_search', query: query.slice(0, 120), scope: scope ?? 'default', vaultId: vaultId ?? null, maxClassification },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool(
+          'memory_search',
+          { query, scope, vaultId, entity, limit, mode, tokenBudget, maxClassification },
+          { policyRevision },
+        );
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+
+    // 4b. memory_get (Progressive disclosure full fetch by ID)
+    server.tool(
+      'memory_get',
+      'Fetch full content for specific confirmed memory IDs returned by memory_search',
+      {
+        ids: z.array(z.string().uuid()).min(1).max(10),
+      },
+      async ({ ids }) => {
+        const readCheck = checkMemoryReadVault();
+        if (!readCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: readCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck(
+          'memory.search',
+          'memory',
+          'default',
+          'memory_vault',
+        );
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, { accessMode: 'read' });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
+        }
+        const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
+        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_get',
+            action: 'memory.search',
+            resourceSummary: `Read ${ids.length} full memory note(s)`,
+            destination: 'memory_vault',
+            resourceObj: { ids, tool: 'memory_get' },
+            args: { ids, maxClassification },
+            trustedFacts: { tool: 'memory_get', count: ids.length, maxClassification },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool('memory_get', { ids, maxClassification }, { policyRevision });
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+    }
+
+    // 5. memory_propose
+    if (!isRouterPruned || canProposeMemory) {
+    server.tool(
+      'memory_propose',
+      'Propose a new memory item for human confirmation (ADD-only: pass supersedesId when updating an older fact so history is preserved)',
+      {
+        title: z.string().min(1).max(200),
+        content: z.string().min(1).max(10000),
+        scope: z.string().default('default'),
+        vaultId: z.string().uuid().optional(),
+        category: z.string().default('fact'),
+        supersedesId: z.string().uuid().optional(),
+      },
+      async ({ title, content, scope, vaultId, category, supersedesId }) => {
+        const writeCheck = resolveMemoryWriteTarget(vaultId);
+        if (!writeCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: writeCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('memory.propose', 'memory', scope, 'memory_vault');
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        if (decision.effect === 'require_approval') {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_propose',
+            action: 'memory.propose',
+            resourceSummary: `Propose memory "${title.slice(0, 60)}"`,
+            destination: 'memory_vault',
+            resourceObj: { scope, vaultId: writeCheck.vaultId ?? null, title, tool: 'memory_propose' },
+            args: { title, content, scope, vaultId: writeCheck.vaultId, category, supersedesId },
+            trustedFacts: { tool: 'memory_propose', scope, vaultId: writeCheck.vaultId ?? null, category, title },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool(
+          'memory_propose',
+          { title, content, scope, vaultId: writeCheck.vaultId, category, supersedesId },
+          { policyRevision },
+        );
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+
+    // 5a. memory_extract (Extract atomic facts from conversation summary/notes for human approval)
+    server.tool(
+      'memory_extract',
+      'Extract atomic categorized facts and entities from raw conversation notes and queue them as proposals for human approval. For large pastes, read "hasMore"/"nextOffset" in the result and re-call with the same text and offset=nextOffset to import the rest.',
+      {
+        text: z.string().min(10).max(20000),
+        scope: z.string().default('default'),
+        vaultId: z.string().uuid().optional(),
+        maxFacts: z.number().int().min(1).max(200).default(50),
+        offset: z.number().int().min(0).default(0),
+      },
+      async ({ text, scope, vaultId, maxFacts, offset }) => {
+        const writeCheck = resolveMemoryWriteTarget(vaultId);
+        if (!writeCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: writeCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('memory.propose', 'memory', scope, 'memory_vault');
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        if (decision.effect === 'require_approval') {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_extract',
+            action: 'memory.propose',
+            resourceSummary: `Extract memories in scope "${scope}"`,
+            destination: 'memory_vault',
+            resourceObj: { scope, vaultId: writeCheck.vaultId ?? null, tool: 'memory_extract' },
+            args: { text, scope, vaultId: writeCheck.vaultId, maxFacts, offset },
+            trustedFacts: { tool: 'memory_extract', scope, vaultId: writeCheck.vaultId ?? null, textLength: text.length },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool('memory_extract', { text, scope, vaultId: writeCheck.vaultId, maxFacts, offset }, { policyRevision });
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+    }
+
+    // 5b. memory_bank_read & memory_bank_update (Memory Bank OSS progressive disclosure)
+    if (!isRouterPruned || canReadMemory) {
+    server.tool(
+      'memory_bank_read',
+      'Read workspace Memory Bank with progressive disclosure to save tokens. Call with mode="index" (or query) first to see headings & token sizes, then read a specific file or ## section.',
+      {
+        mode: z.enum(['index', 'full']).optional(),
+        vaultId: z.string().uuid().optional(),
+        file: z
+          .enum([
+            'projectbrief.md',
+            'productContext.md',
+            'activeContext.md',
+            'systemPatterns.md',
+            'techContext.md',
+            'progress.md',
+          ])
+          .optional(),
+        section: z.string().max(120).optional(),
+        query: z.string().max(200).optional(),
+      },
+      async ({ mode, vaultId, file, section, query }) => {
+        const readCheck = checkMemoryReadVault(vaultId);
+        if (!readCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: readCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck(
+          'memory.search',
+          'memory',
+          'memory-bank',
+          'memory_vault',
+        );
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, { vaultId, accessMode: 'read' });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
+        }
+        const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
+        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_bank_read',
+            action: 'memory.search',
+            resourceSummary: `Read Memory Bank${file ? ` (${file})` : ''}`,
+            destination: 'memory_vault',
+            resourceObj: { scope: 'memory-bank', vaultId: vaultId ?? null, file: file ?? '*', tool: 'memory_bank_read' },
+            args: { mode, vaultId, file, section, query, maxClassification },
+            trustedFacts: { tool: 'memory_bank_read', mode: mode ?? (file ? 'full' : 'index'), vaultId: vaultId ?? null, file: file ?? null },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool(
+          'memory_bank_read',
+          { mode, vaultId, file, section, query, maxClassification },
+          { policyRevision },
+        );
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+    }
+
+    if (!isRouterPruned || canProposeMemory) {
+    server.tool(
+      'memory_bank_update',
+      'Propose an update to a Memory Bank document (requires human confirmation before overwriting)',
+      {
+        file: z.enum([
+          'projectbrief.md',
+          'productContext.md',
+          'activeContext.md',
+          'systemPatterns.md',
+          'techContext.md',
+          'progress.md',
+        ]),
+        content: z.string().min(1).max(20000),
+        vaultId: z.string().uuid().optional(),
+      },
+      async ({ file, content, vaultId }) => {
+        const writeCheck = resolveMemoryWriteTarget(vaultId);
+        if (!writeCheck.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: writeCheck.error }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('memory.propose', 'memory', 'memory-bank', 'memory_vault');
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        if (decision.effect === 'require_approval') {
+          return enqueueBuiltinApproval({
+            toolName: 'memory_bank_update',
+            action: 'memory.propose',
+            resourceSummary: `Update Memory Bank (${file})`,
+            destination: 'memory_vault',
+            resourceObj: { scope: 'memory-bank', vaultId: writeCheck.vaultId ?? null, file, tool: 'memory_bank_update' },
+            args: { file, content, vaultId: writeCheck.vaultId },
+            trustedFacts: { tool: 'memory_bank_update', vaultId: writeCheck.vaultId ?? null, file },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool('memory_bank_update', { file, content, vaultId: writeCheck.vaultId }, { policyRevision });
+        return {
+          isError: !res.ok,
+          content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error, message: res.message }) }],
+        };
+      },
+    );
+    }
+
+    // 6. skill_list & skill_get
+    if (!isRouterPruned || canReadSkills) {
+    server.tool('skill_list', 'List portable inert Glassgate skills', {}, async () => {
+      const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'skills:read' });
+      if (!scopeCheck.allowed) {
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: scopeCheck.reasonCode }) }] };
+      }
+      const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('skills.read', 'skill', '*', 'agent_mcp');
+      if (decision.effect === 'deny') {
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+      }
+      if (decision.effect === 'require_approval') {
+        return enqueueBuiltinApproval({
+          toolName: 'skill_list',
+          action: 'skills.read',
+          resourceSummary: 'List workspace skills',
+          destination: 'agent_mcp',
+          resourceObj: { slug: '*', tool: 'skill_list' },
+          args: {},
+          trustedFacts: { tool: 'skill_list' },
+          policyRevision,
+          securityEpoch: sec.securityEpoch,
+          ttlSeconds: decision.constraints?.ttlSeconds,
+          matchedRuleId: decision.matchedRuleId,
+        });
+      }
+      const res = await executeBuiltinTool('skill_list', {}, { policyRevision });
+      return { content: [{ type: 'text', text: JSON.stringify(res.ok ? res.data : { error: res.error }) }] };
+    });
+
+    server.tool(
+      'skill_get',
+      'Retrieve full inert SKILL.md instructions and assets for a custom or built-in Glassgate skill by slug',
+      { slug: z.string().min(1) },
+      async ({ slug }) => {
+        const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'skills:read' });
+        if (!scopeCheck.allowed) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: scopeCheck.reasonCode }) }] };
+        }
+        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('skills.read', 'skill', slug, 'agent_mcp');
+        if (decision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        if (decision.effect === 'require_approval') {
+          return enqueueBuiltinApproval({
+            toolName: 'skill_get',
+            action: 'skills.read',
+            resourceSummary: `Read skill "${slug}"`,
+            destination: 'agent_mcp',
+            resourceObj: { slug, tool: 'skill_get' },
+            args: { slug },
+            trustedFacts: { tool: 'skill_get', slug },
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            ttlSeconds: decision.constraints?.ttlSeconds,
+            matchedRuleId: decision.matchedRuleId,
+          });
+        }
+        const res = await executeBuiltinTool('skill_get', { slug }, { policyRevision });
+        if (!res.ok) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: res.error }) }] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(res.data) }] };
+      },
+    );
+    }
+
+    // 6b. request_access (Policy Advisor: narrow additive access proposal -> iPhone/Web approval)
+    if (agent.allowAccessRequests) {
+    server.tool(
+      'request_access',
+      'Ask the workspace owner (via iPhone or Web Cockpit) to unlock View-only or Ask-first access to a connected app when blocked by your current profile',
+      {
+        provider: z.string().min(1).max(64),
+        accessLevel: z.enum(['read', 'ask_writes']).default('read'),
+        reason: z.string().min(3).max(300),
+      },
+      async ({ provider, accessLevel, reason }) => {
+        if (!agent.allowAccessRequests) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'ACCESS_REQUESTS_DISABLED',
+                  message: 'Access requests are disabled by this profile or workspace settings.',
+                }),
+              },
+            ],
+          };
+        }
+        const sec = await getSecurityState(pool);
+        if (sec.lockedDown) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'LOCKDOWN_ACTIVE' }) }] };
+        }
+
+        const prep = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+          const wsRes = await client.query<{
+            suspended: boolean;
+            safety_ceiling: WorkspaceSafetyCeiling;
+            policy_proposals_enabled: boolean;
+          }>(
+            `SELECT suspended,
+                    COALESCE(safety_ceiling, 'none') AS safety_ceiling,
+                    COALESCE(policy_proposals_enabled, true) AS policy_proposals_enabled
+             FROM workspaces WHERE id = $1`,
+            [agent.workspaceId],
+          );
+          const ws = wsRes.rows[0];
+          if (ws?.suspended) return { error: 'WORKSPACE_SUSPENDED' as const };
+          if (ws && !ws.policy_proposals_enabled) {
+            return { error: 'ACCESS_REQUESTS_DISABLED' as const, message: 'Access requests are disabled in Settings.' };
+          }
+
+          const connRes = await client.query<{ id: string; provider: string; display_name: string }>(
+            "SELECT id, provider, display_name FROM connections WHERE workspace_id = $1 AND status = 'active'",
+            [agent.workspaceId],
+          );
+          const targetConn = connRes.rows.find((c) => c.provider === provider);
+          if (!targetConn) {
+            return { error: 'CONNECTION_NOT_FOUND' as const, message: `No active "${provider}" connection found.` };
+          }
+
+          const pvRes = await client.query<{ current_revision: number }>(
+            'SELECT current_revision FROM policies WHERE workspace_id = $1 ORDER BY created_at ASC LIMIT 1',
+            [agent.workspaceId],
+          );
+          const policyRevision = pvRes.rows[0]?.current_revision ?? 1;
+
+          // Compute minimal additive scope transition (never allow_all from an agent request),
+          // clearing both legacy app:<provider>:* and connection-scoped conn:<id>:* restrictions.
+          const providerConnIds = new Set(connRes.rows.filter((c) => c.provider === provider).map((c) => c.id));
+          const cleaned = agent.scopes.filter((s) => {
+            if (s.startsWith(`app:${provider}:`)) return false;
+            for (const cid of providerConnIds) {
+              if (s.startsWith(`conn:${cid}:`)) return false;
+            }
+            return true;
+          });
+          if (!cleaned.includes('mcp:tools')) cleaned.push('mcp:tools');
+
+          const currentPreset: 'read-only' | 'balanced' | 'custom' =
+            agent.preset === 'read-only' ? 'read-only' : agent.preset === 'custom' ? 'custom' : 'balanced';
+          let nextPreset: 'read-only' | 'balanced' | 'custom' = currentPreset === 'read-only' ? 'custom' : currentPreset;
+          if (accessLevel === 'read') {
+            for (const cid of providerConnIds) {
+              cleaned.push(`conn:${cid}:read`);
+            }
+            if (providerConnIds.size <= 1) {
+              cleaned.push(`app:${provider}:read`);
+            }
+            if (currentPreset === 'read-only') nextPreset = 'read-only';
+          } else {
+            for (const cid of providerConnIds) {
+              cleaned.push(`conn:${cid}:write`);
+            }
+            // If currently read-only globally, preserve read-only for other connected apps while enabling ask-first on this one
+            if (currentPreset === 'read-only') {
+              nextPreset = 'custom';
+              for (const c of connRes.rows) {
+                if (c.provider === provider) continue;
+                const hasExplicitOther =
+                  cleaned.some((s) => s.startsWith(`conn:${c.id}:`)) ||
+                  cleaned.includes(`app:${c.provider}:off`) ||
+                  cleaned.includes(`app:${c.provider}:read`);
+                if (!hasExplicitOther) {
+                  cleaned.push(`conn:${c.id}:read`);
+                }
+              }
+            }
+          }
+          const nextScopes = Array.from(new Set(cleaned));
+
+          const impact = analyzeProfileChange({
+            beforePreset: currentPreset,
+            beforeScopes: agent.scopes,
+            afterPreset: nextPreset,
+            afterScopes: nextScopes,
+            providers: connRes.rows.map((c) => ({ id: c.id, provider: c.provider, displayName: c.display_name })),
+            linkedAgentNames: [agent.name],
+            safetyCeiling: ws?.safety_ceiling ?? 'none',
+          });
+
+          if (impact.ceilingCheck.status !== 'within_boundary') {
+            return {
+              error: 'SAFETY_CEILING_EXCEEDED' as const,
+              message: impact.ceilingCheck.message,
+              counterexample: impact.ceilingCheck.counterexample,
+            };
+          }
+
+          const digest = computeOperationDigest({
+            workspaceId: agent.workspaceId,
+            subjectId: agent.agentId,
+            action: 'profile.access.request',
+            resource: { provider, accessLevel },
+            destination: provider,
+            argumentsHash: computeOperationDigest({
+              workspaceId: agent.workspaceId,
+              subjectId: agent.agentId,
+              action: 'access_args',
+              resource: { nextPreset, nextScopes },
+              destination: provider,
+              argumentsHash: '0',
+              policyRevision,
+            }),
+            policyRevision,
+          });
+
+          const inv = await client.query<{ id: string }>(
+            `INSERT INTO invocations (
+               workspace_id, agent_id, action, resource_summary, destination,
+               operation_digest, policy_revision, security_epoch, state, agent_reported_reason, result_summary
+             ) VALUES ($1,$2,'profile.access.request',$3,$4,$5,$6,$7,'pending',$8,$9::jsonb)
+             RETURNING id`,
+            [
+              agent.workspaceId,
+              agent.agentId,
+              `${targetConn.display_name} (${accessLevel === 'read' ? 'View only' : 'Ask first'})`,
+              provider,
+              digest,
+              policyRevision,
+              sec.securityEpoch,
+              reason,
+              JSON.stringify({
+                kind: 'access_request',
+                provider,
+                displayName: targetConn.display_name,
+                accessLevel,
+                nextPreset,
+                nextScopes,
+              }),
+            ],
+          );
+          const invocationId = inv.rows[0]!.id;
+          const accessTrustedFacts = {
+            agentName: agent.name,
+            provider,
+            service: targetConn.display_name,
+            accessLevel,
+            plainImpacts: impact.plainImpacts,
+            riskFindings: impact.riskFindings,
+            ceilingStatus: impact.ceilingCheck.status,
+          };
+          const accessTtlSeconds = resolveApprovalTtlSeconds({
+            action: 'profile.access.request',
+            trustedFacts: accessTrustedFacts,
+            resultSummary: {
+              kind: 'access_request',
+              accessLevel,
+            },
+          });
+          const appRes = await createPendingApproval(client, {
+            workspaceId: agent.workspaceId,
+            invocationId,
+            subjectId: agent.agentId,
+            action: 'profile.access.request',
+            resourceSummary: `Unlock ${targetConn.display_name} (${accessLevel === 'read' ? 'View only' : 'Ask first'}) for ${agent.name}`,
+            destination: provider,
+            operationDigest: digest,
+            policyRevision,
+            securityEpoch: sec.securityEpoch,
+            trustedFacts: accessTrustedFacts,
+            agentReportedReason: reason,
+            ttlSeconds: accessTtlSeconds,
+          });
+
+          return {
+            invocationId,
+            approvalId: appRes.approvalId,
+            ttlSeconds: appRes.ttlSeconds,
+            impact,
+          };
+        });
+
+        if ('error' in prep) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify(prep) }],
+          };
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                status: 'approval_required',
+                requestId: prep.invocationId,
+                approvalId: prep.approvalId,
+                expiresIn: prep.ttlSeconds,
+                message: 'Access request sent to owner (iPhone & Cockpit). Call approval_status with requestId after approval.',
+              }),
+            },
+          ],
+        };
+      },
+    );
+    }
+
+    // 7. Token-Efficient Central MCP Gateway Router: glassgate_context + search_capabilities + execute_capability + optional direct tools
+    const serviceSummaryMap = new Map<string, { provider: string; displayName: string; toolsCount: number }>();
+    for (const t of visibleFederated) {
+      const existing = serviceSummaryMap.get(t.connection_id);
+      if (existing) {
+        existing.toolsCount += 1;
+      } else {
+        serviceSummaryMap.set(t.connection_id, {
+          provider: t.provider,
+          displayName: t.display_name,
+          toolsCount: 1,
+        });
+      }
+    }
+
+    const connectedAppsHint =
+      authorizedAppNames.length > 0
+        ? `Connected apps available right now via Glassgate: ${authorizedAppNames.join(', ')}.`
+        : 'Checks apps, tools, and memory connected through Glassgate.';
+
+    server.tool(
+      'glassgate_context',
+      `Inspect the active Glassgate Security Profile, connected apps, and pinned core memories. ${connectedAppsHint} ALWAYS check Glassgate before telling the user to connect a native app connector.`,
+      {
+        includeCoreMemory: z.boolean().default(false),
+        tokenBudget: z.number().int().min(200).max(2000).default(700),
+      },
+      async ({ includeCoreMemory, tokenBudget }) => {
+        let coreContext: unknown = undefined;
+        if (includeCoreMemory && canReadMemory) {
+          const { decision, policyRevision } = await loadPolicyAndRunCheck(
+            'memory.search',
+            'memory',
+            'default',
+            'memory_vault',
+          );
+          if (decision.effect === 'allow') {
+            const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
+            const res = await executeBuiltinTool(
+              'memory_core',
+              { tokenBudget, maxClassification },
+              { policyRevision },
+            );
+            if (res.ok) coreContext = res.data;
+          }
+        }
+        const allVaults = await listMemoryVaults(pool, agent.workspaceId).catch(() => []);
+        const visibleVaults =
+          memoryRouting.mode === 'none'
+            ? []
+            : memoryRouting.mode === 'selected'
+              ? allVaults
+                  .filter((v) => memoryRouting.readableVaultIds?.includes(v.id))
+                  .map((v) => ({
+                    id: v.id,
+                    slug: v.slug,
+                    name: v.name,
+                    stateless: v.stateless,
+                    access: memoryRouting.vaults.find((r) => r.vaultId === v.id)?.access ?? 'read',
+                  }))
+              : canReadMemory
+                ? allVaults.map((v) => ({
+                    id: v.id,
+                    slug: v.slug,
+                    name: v.name,
+                    stateless: v.stateless,
+                    access: canWriteMemory ? 'write' : canProposeMemory ? 'propose' : 'read',
+                  }))
+                : [];
+        telemetry.capture('mcp_builtin_executed', {
+          tool_category: 'context',
+          client_type: agent.clientType,
+          outcome: 'succeeded',
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                harness: agent.harnessId
+                  ? {
+                      id: agent.harnessId,
+                      name: agent.name,
+                      clientType: agent.clientType,
+                      routingMode: agent.routingMode ?? 'follow_user',
+                    }
+                  : {
+                      id: agent.agentId,
+                      name: agent.name,
+                      clientType: agent.clientType,
+                      routingMode: 'hard_pinned',
+                    },
+                workspace: {
+                  id: agent.workspaceId,
+                  name: agent.workspaceName ?? agent.workspaceId,
+                },
+                profile: {
+                  id: agent.profileId ?? null,
+                  name: agent.profileName ?? null,
+                  preset: agent.preset,
+                },
+                capabilities: {
+                  mcpTools: agent.scopes.includes('mcp:tools'),
+                  memoryRead: canReadMemory,
+                  memoryPropose: canProposeMemory,
+                  memoryWrite: canWriteMemory,
+                  skillsRead: canReadSkills,
+                  requestAccess: agent.allowAccessRequests,
+                },
+                memoryRouting: {
+                  mode: memoryRouting.mode,
+                  defaultWriteVaultId: memoryRouting.defaultWriteVaultId,
+                  vaults: visibleVaults,
+                },
+                toolExposureMode: effectiveToolMode,
+                connectedServices: Array.from(serviceSummaryMap.values()),
+                availableFederatedToolsCount: visibleFederated.length,
+                ...(directlyVisibleSkills.length > 0
+                  ? {
+                      skills: directlyVisibleSkills.map((s) => ({
+                        slug: s.slug,
+                        name: s.name,
+                        description: s.description,
+                        resourceUri: `glassgate://skills/${s.slug}`,
+                        promptName: formatSkillPromptName(s.slug),
+                        ...(s.assets.length > 0 ? { assetsCount: s.assets.length } : {}),
+                      })),
+                    }
+                  : {}),
+                ...(coreContext ? { coreMemory: coreContext } : {}),
+              }),
+            },
+          ],
+        };
+      },
+    );
+
+    server.tool(
+      'search_capabilities',
+      `Search & discover tools across the user's connected Glassgate apps (${authorizedAppNames.length > 0 ? authorizedAppNames.join(', ') : 'connected apps, email, calendar, tasks, repos, cloud'}) plus Memory Bank and playbooks. ALWAYS call this FIRST when the user asks about emails/Gmail, calendar, tasks, docs, repos, or any personal/work app — never ask them to connect a native connector before checking Glassgate.`,
+      {
+        query: z.string().max(300).optional(),
+        includeSchemas: z.boolean().default(false),
+        schemaLimit: z.number().int().min(0).max(10).default(2),
+        includeContext: z.boolean().default(true),
+        limit: z.number().int().min(1).max(50).default(20),
+        tokenBudget: z.number().int().min(200).max(2000).default(600),
+      },
+      async ({ query, includeSchemas, schemaLimit, includeContext, limit, tokenBudget }) => {
+        const q = query?.trim().toLowerCase() ?? '';
+        telemetry.capture('mcp_builtin_executed', {
+          tool_category: 'search',
+          client_type: agent.clientType,
+          outcome: 'succeeded',
+          tool_count: visibleFederated.length,
+        });
+        const qTerms = q ? q.split(/\s+/).filter(Boolean) : [];
+        const providerCounts = new Map<string, number>();
+        for (const t of visibleFederated) {
+          providerCounts.set(`${t.provider}:${extractRawToolName(t.name)}`, (providerCounts.get(`${t.provider}:${extractRawToolName(t.name)}`) ?? 0) + 1);
+        }
+        const allMatchedTools = visibleFederated
+          .map((t) => {
+            const raw = extractRawToolName(t.name);
+            const hasDup = (providerCounts.get(`${t.provider}:${raw}`) ?? 0) > 1;
+            const capability = hasDup
+              ? `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}`
+              : `${t.provider}__${raw}`;
+            const haystack = `${capability} ${t.display_name} ${t.description ?? ''}`.toLowerCase();
+            let score = 0;
+            if (!q) {
+              score = 1;
+            } else {
+              if (capability.toLowerCase() === q || raw.toLowerCase() === q) score += 100;
+              if (capability.toLowerCase().includes(q)) score += 30;
+              for (const term of qTerms) {
+                if (haystack.includes(term)) score += 10;
+              }
+            }
+            return { row: t, raw, capability, score };
+          })
+          .filter((item) => item.score > 0)
+          .sort((a, b) => b.score - a.score);
+        const matchedTools = allMatchedTools.slice(0, limit);
+
+        const capabilities = matchedTools.map((item, idx) => {
+          const inlineSchema = includeSchemas || (Boolean(q) && idx < schemaLimit);
+          return {
+            capability: item.capability,
+            service: item.row.display_name,
+            provider: item.row.provider,
+            tool: item.raw,
+            accessMode: item.row.access_mode,
+            description: (item.row.description ?? '').slice(0, 180),
+            hasFullSchema: inlineSchema,
+            ...(inlineSchema
+              ? { inputSchema: compactSchemaForDiscovery(item.row.schema_json) }
+              : { schemaHint: `Call search_capabilities(query="${item.capability}", includeSchemas=true) for parameters` }),
+          };
+        });
+
+        let contextMemories: unknown[] | undefined;
+        let matchingSkills: Array<{
+          slug: string;
+          name: string;
+          description: string;
+          resourceUri: string;
+          promptName: string;
+        }> | undefined;
+
+        if (includeContext) {
+          if (q && canReadMemory) {
+            const { decision, policyRevision } = await loadPolicyAndRunCheck(
+              'memory.search',
+              'memory',
+              'default',
+              'memory_vault',
+            );
+            if (decision.effect === 'allow') {
+              const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
+              const memRes = await executeBuiltinTool(
+                'memory_search',
+                { query: q, mode: 'compact', limit: 4, tokenBudget: Math.min(tokenBudget, 600), maxClassification },
+                { policyRevision },
+              );
+              if (memRes.ok && memRes.data && typeof memRes.data === 'object') {
+                const list = (memRes.data as { memories?: unknown[] }).memories;
+                if (Array.isArray(list) && list.length > 0) {
+                  contextMemories = list;
+                }
+              }
+            }
+          }
+          if (directlyVisibleSkills.length > 0) {
+            const mapped = directlyVisibleSkills.map((s) => ({
+              slug: s.slug,
+              name: s.name,
+              description: s.description,
+              resourceUri: `glassgate://skills/${s.slug}`,
+              promptName: formatSkillPromptName(s.slug),
+            }));
+            const hits = q
+              ? mapped
+                  .filter(
+                    (s) =>
+                      `${s.slug} ${s.name} ${s.description}`.toLowerCase().includes(q) ||
+                      qTerms.some((t) => `${s.slug} ${s.name} ${s.description}`.toLowerCase().includes(t)),
+                  )
+                  .slice(0, 6)
+              : mapped.slice(0, 12);
+            if (hits.length > 0) matchingSkills = hits;
+          }
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                workspace: agent.workspaceName ?? agent.workspaceId,
+                capabilities,
+                totalAvailableTools: visibleFederated.length,
+                totalMatched: allMatchedTools.length,
+                hasMore: allMatchedTools.length > capabilities.length,
+                ...(contextMemories ? { contextMemories } : {}),
+                ...(matchingSkills ? { matchingSkills } : {}),
+              }),
+            },
+          ],
+        };
+      },
+    );
+
+    const BatchCallItemSchema = z.object({
+      capability: z.string().min(1),
+      args: z.record(z.unknown()).default({}),
+      reason: z.string().max(300).optional(),
+    });
+
+    async function resolveAndExecuteCapability(
+      capability: string,
+      args: Record<string, unknown>,
+      reason?: string,
+      batchState?: {
+        pendingReadApprovals: Map<string, { requestId: string; approvalId: string; ttlSeconds: number }>;
+        connectionLocks: Map<string, Promise<unknown>>;
+      },
+    ) {
+      const match = visibleFederated.find((t) => {
+        const raw = extractRawToolName(t.name);
+        return (
+          `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}` === capability ||
+          `${t.provider}__${raw}` === capability ||
+          raw === capability
+        );
+      });
+      if (!match) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ error: 'CAPABILITY_NOT_FOUND', capability }) }],
+        };
+      }
+      return handleFederatedToolCall(match, args, reason, batchState);
+    }
+
+    server.tool(
+      'execute_capability',
+      `Execute one or a parallel batch (calls[], max 8) of tools on the user's connected Glassgate apps (${authorizedAppNames.length > 0 ? authorizedAppNames.join(', ') : 'e.g. gmail, calendar, github, linear, cloudflare'}). Discover exact capability names with search_capabilities first.`,
+      {
+        capability: z.string().min(1).optional(),
+        args: z.record(z.unknown()).default({}),
+        reason: z.string().max(300).optional(),
+        calls: z.array(BatchCallItemSchema).min(1).max(8).optional(),
+      },
+      async ({ capability, args, reason, calls }) => {
+        if (calls && calls.length > 0) {
+          const batchState = {
+            pendingReadApprovals: new Map<string, { requestId: string; approvalId: string; ttlSeconds: number }>(),
+            connectionLocks: new Map<string, Promise<unknown>>(),
+          };
+          const inflightReadDedup = new Map<
+            string,
+            Promise<{ isError?: boolean; content: Array<{ type: string; text: string }> }>
+          >();
+
+          const results = await Promise.all(
+            calls.map(async (c) => {
+              const matchedTool = visibleFederated.find((t) => {
+                const raw = extractRawToolName(t.name);
+                return (
+                  `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}` === c.capability ||
+                  `${t.provider}__${raw}` === c.capability ||
+                  raw === c.capability
+                );
+              });
+              const isReadCall = matchedTool?.access_mode === 'read';
+              const dedupKey = isReadCall
+                ? `${matchedTool.connection_id}:${extractRawToolName(matchedTool.name)}:${canonicalJson(c.args ?? {})}`
+                : null;
+
+              let callPromise: Promise<{ isError?: boolean; content: Array<{ type: string; text: string }> }>;
+              if (dedupKey) {
+                const existing = inflightReadDedup.get(dedupKey);
+                if (existing) {
+                  callPromise = existing;
+                } else {
+                  callPromise = resolveAndExecuteCapability(c.capability, c.args ?? {}, c.reason, batchState);
+                  inflightReadDedup.set(dedupKey, callPromise);
+                }
+              } else {
+                callPromise = resolveAndExecuteCapability(c.capability, c.args ?? {}, c.reason, batchState);
+              }
+
+              const res = await callPromise;
+              const rawText = res.content.map((item) => item.text).join('\n');
+              return {
+                capability: c.capability,
+                isError: Boolean(res.isError),
+                output: truncateOutputText(rawText, 6_000),
+              };
+            }),
+          );
+          return {
+            isError: results.every((r) => r.isError),
+            content: [{ type: 'text', text: JSON.stringify({ batch: true, results }) }],
+          };
+        }
+        if (!capability) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'INVALID_REQUEST', message: 'Provide capability or calls[]' }) }],
+          };
+        }
+        return resolveAndExecuteCapability(capability, args, reason);
+      },
+    );
+
+    if (effectiveToolMode === 'direct') {
+      const registeredNames = new Set<string>();
+      for (const t of visibleFederated) {
+        const rawName = extractRawToolName(t.name);
+        let exposedName = `${t.provider}__${rawName}`.replace(/[^A-Za-z0-9_-]/g, '_');
+        if (registeredNames.has(exposedName)) {
+          exposedName = `${t.provider}_${t.connection_id.slice(0, 4)}__${rawName}`.replace(/[^A-Za-z0-9_-]/g, '_');
+        }
+        registeredNames.add(exposedName);
+
+        const metaObj = t.metadata ?? {};
+        const toolAnnotations =
+          metaObj.annotations && typeof metaObj.annotations === 'object'
+            ? (metaObj.annotations as Record<string, unknown>)
+            : { readOnlyHint: t.access_mode === 'read', destructiveHint: t.access_mode === 'write' };
+
+        server.registerTool(
+          exposedName,
+          {
+            ...(typeof metaObj.title === 'string' ? { title: metaObj.title } : {}),
+            description: `[${t.display_name}] ${t.description ?? rawName} (${t.access_mode})`,
+            inputSchema: buildZodShapeFromSchema(t.schema_json),
+            annotations: toolAnnotations,
+            ...(metaObj._meta && typeof metaObj._meta === 'object' ? { _meta: metaObj._meta } : {}),
+          },
+          async (params: Record<string, unknown>) => {
+            const { _reason, ...rest } = params;
+            return handleFederatedToolCall(t, rest, typeof _reason === 'string' ? _reason : undefined);
+          },
+        );
+      }
+    }
+
+    // 8. Federate Upstream MCP Resources (including ui:// MCP Apps), Resource Templates, Connected App Instructions, & Directly Visible Skills
+    async function executeFederatedResourceRead(opts: {
+      connectionId: string;
+      provider: string;
+      displayName: string;
+      baseUrl: string | null;
+      credentialRefId: string | null;
+      uri: string;
+      label: string;
+    }) {
+      const dest = opts.baseUrl ? new URL(opts.baseUrl).host : opts.provider;
+      if (isAppAlwaysAsk(agent, opts.provider, opts.connectionId)) {
+        throw new Error('Resource blocked by profile: ALWAYS_ASK_REQUIRED');
+      }
+      const policyCheck = await loadPolicyAndRunCheck('mcp.read', 'mcp_resource', opts.uri, dest);
+      if (policyCheck.decision.effect !== 'allow') {
+        throw new Error(`Resource blocked by policy: ${policyCheck.decision.reasonCode}`);
+      }
+      let out: { contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> };
+      if (opts.credentialRefId) {
+        const execRes = await fetchExecutor(config, '/internal/execute/mcp-resource', {
+          method: 'POST',
+          body: {
+            workspaceId: agent.workspaceId,
+            connectionId: opts.connectionId,
+            mcpUrl: opts.baseUrl,
+            uri: opts.uri,
+            credentialRefId: opts.credentialRefId,
+            traceId,
+            allowInsecureLocal: config.allowLocalMcp,
+          },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (execRes.status === 401) {
+          await markConnectionReauthRequired(pool, agent.workspaceId, opts.connectionId);
+          throw new Error(`${opts.displayName} session expired or was revoked (HTTP 401). Reconnect in Glassgate -> Connected Apps.`);
+        }
+        if (!execRes.ok) {
+          throw new Error(`Upstream resource read failed (HTTP ${execRes.status})`);
+        }
+        out = (await execRes.json()) as typeof out;
+      } else {
+        out = await readFederatedMcpResource(
+          { id: opts.connectionId, name: opts.displayName, url: opts.baseUrl ?? '', allowInsecureLocal: config.allowLocalMcp },
+          opts.uri,
+          traceId,
+        );
+      }
+
+      const fwRes = await runMcpFirewallAfter({
+        provider: opts.provider,
+        connectionId: opts.connectionId,
+        tool: `resource:${opts.uri}`,
+        accessMode: 'read',
+        destination: dest,
+        endpointHost: extractEndpointHost(opts.baseUrl),
+        args: { uri: opts.uri },
+        toolResult: out.contents,
+      });
+      if (fwRes.effectiveOutcome === 'block' || fwRes.effectiveOutcome === 'require_approval') {
+        const reasonObj = fwRes.blockReason ?? fwRes.approvalReason;
+        throw new Error(`Resource blocked by firewall (${reasonObj?.code ?? 'BLOCKED_BY_FIREWALL'}): ${reasonObj?.message ?? 'Suspicious content'}`);
+      }
+      const finalContents =
+        fwRes.effectiveOutcome === 'allow_redacted' && Array.isArray(fwRes.sanitizedResult)
+          ? (fwRes.sanitizedResult as typeof out.contents)
+          : out.contents;
+
+      await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+        await recordAccessReceipt(client, {
+          workspaceId: agent.workspaceId,
+          agentId: agent.agentId,
+          adapter: opts.provider,
+          action: `mcp.${opts.provider}.resource_read`,
+          stage: 'delivered_to_agent',
+          plainSummary: `${agent.name} read resource ${opts.label} from ${opts.displayName}.`,
+          coverageMode: 'native_resource',
+          policyRevision: policyCheck.policyRevision,
+          destination: dest,
+          resultStatus: 'ok',
+          traceId,
+          resources: [{ resourceType: 'mcp_resource', resourceId: opts.uri, displayLabel: opts.label, accessKind: 'retrieved' }],
+        });
+      });
+      return {
+        contents: finalContents.map((c) =>
+          c.blob !== undefined
+            ? { uri: c.uri, blob: c.blob, ...(c.mimeType ? { mimeType: c.mimeType } : {}) }
+            : { uri: c.uri, text: c.text ?? '', ...(c.mimeType ? { mimeType: c.mimeType } : {}) },
+        ),
+      };
+    }
+
+    const seenResourceUris = new Set<string>();
+    for (const r of federatedResources) {
+      if (seenResourceUris.has(r.uri)) continue;
+      if (!isToolPermittedByAgent(agent, { requiredScope: 'mcp:tools', provider: r.provider, connectionId: r.connection_id, accessMode: 'read' }).allowed) {
+        continue;
+      }
+      seenResourceUris.add(r.uri);
+      const resourceKey = `${r.provider}_${r.connection_id.slice(0, 4)}_${r.name}`.replace(/[^A-Za-z0-9_-]/g, '_');
+      server.registerResource(
+        resourceKey,
+        r.uri,
+        {
+          ...(r.title ? { title: r.title } : {}),
+          description: r.description ?? `[${r.display_name}] ${r.name}`,
+          ...(r.mime_type ? { mimeType: r.mime_type } : {}),
+        },
+        async () =>
+          executeFederatedResourceRead({
+            connectionId: r.connection_id,
+            provider: r.provider,
+            displayName: r.display_name,
+            baseUrl: r.base_url,
+            credentialRefId: r.credential_ref_id,
+            uri: r.uri,
+            label: r.title ?? r.name,
+          }),
+      );
+    }
+
+    const seenTemplateNames = new Set<string>();
+    for (const c of permittedConnections) {
+      const templates = Array.isArray(c.server_metadata?.resourceTemplates)
+        ? c.server_metadata.resourceTemplates
+        : [];
+      for (const tpl of templates) {
+        if (!tpl?.uriTemplate) continue;
+        let tplName = `${c.provider}_${c.id.slice(0, 4)}_${tpl.name}`.replace(/[^A-Za-z0-9_-]/g, '_');
+        if (seenTemplateNames.has(tplName)) {
+          tplName = `${tplName}_${seenTemplateNames.size + 1}`;
+        }
+        seenTemplateNames.add(tplName);
+        try {
+          const template = new ResourceTemplate(tpl.uriTemplate, { list: undefined });
+          server.registerResource(
+            tplName,
+            template,
+            {
+              ...(tpl.title ? { title: tpl.title } : {}),
+              description: tpl.description ?? `[${c.display_name}] ${tpl.name}`,
+              ...(tpl.mimeType ? { mimeType: tpl.mimeType } : {}),
+            },
+            async (uri) =>
+              executeFederatedResourceRead({
+                connectionId: c.id,
+                provider: c.provider,
+                displayName: c.display_name,
+                baseUrl: c.base_url,
+                credentialRefId: c.credential_ref_id,
+                uri: uri.toString(),
+                label: tpl.title ?? tpl.name,
+              }),
+          );
+        } catch {
+          // Ignore malformed upstream URI template rather than breaking gateway startup
+        }
+      }
+    }
+
+    for (const item of cleanConnectionInstructions) {
+      const c = item.connection;
+      const instrUri = `glassgate://connections/${c.id}/instructions`;
+      if (seenResourceUris.has(instrUri)) continue;
+      seenResourceUris.add(instrUri);
+      const instrKey = `${c.provider}_${c.id.slice(0, 4)}_instructions`.replace(/[^A-Za-z0-9_-]/g, '_');
+      server.registerResource(
+        instrKey,
+        instrUri,
+        {
+          title: `${c.display_name} — Server Instructions`,
+          description: `Instructions provided by connected app ${c.display_name}`,
+          mimeType: 'text/markdown',
+        },
+        async () => {
+          const dest = c.base_url ? new URL(c.base_url).host : c.provider;
+          const policyCheck = await loadPolicyAndRunCheck('mcp.read', 'mcp_resource', instrUri, dest);
+          if (policyCheck.decision.effect !== 'allow') {
+            throw new Error(`Resource blocked by policy: ${policyCheck.decision.reasonCode}`);
+          }
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: c.provider,
+              action: `mcp.${c.provider}.resource_read`,
+              stage: 'delivered_to_agent',
+              plainSummary: `${agent.name} read instructions for ${c.display_name}.`,
+              coverageMode: 'native_resource',
+              policyRevision: policyCheck.policyRevision,
+              destination: dest,
+              resultStatus: 'ok',
+              traceId,
+            });
+          });
+          return {
+            contents: [{ uri: instrUri, mimeType: 'text/markdown', text: item.instructions }],
+          };
+        },
+      );
+    }
+
+    for (const s of directlyVisibleSkills) {
+      const skillUri = `glassgate://skills/${s.slug}`;
+      if (!seenResourceUris.has(skillUri)) {
+        seenResourceUris.add(skillUri);
+        const skillResKey = `skill_${s.slug}`.replace(/[^A-Za-z0-9_-]/g, '_');
+        server.registerResource(
+          skillResKey,
+          skillUri,
+          {
+            title: s.name,
+            description: s.description,
+            mimeType: 'text/markdown',
+          },
+          async () => {
+            const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'skills:read' });
+            if (!scopeCheck.allowed) {
+              throw new Error(`Skill access denied: ${scopeCheck.reasonCode}`);
+            }
+            const policyCheck = await loadPolicyAndRunCheck('skills.read', 'skill', s.slug, 'agent_mcp');
+            if (policyCheck.decision.effect !== 'allow') {
+              throw new Error(`Skill blocked by policy: ${policyCheck.decision.reasonCode}`);
+            }
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await recordAccessReceipt(client, {
+                workspaceId: agent.workspaceId,
+                agentId: agent.agentId,
+                adapter: 'skills',
+                action: 'skills.read',
+                stage: 'delivered_to_agent',
+                plainSummary: `${agent.name} read skill resource "${s.slug}" (inert instructions only).`,
+                coverageMode: 'native_resource',
+                policyRevision: policyCheck.policyRevision,
+                destination: 'agent_mcp',
+                resultStatus: 'succeeded',
+                traceId,
+              });
+            });
+            return {
+              contents: [{ uri: skillUri, mimeType: 'text/markdown', text: s.skill_markdown }],
+            };
+          },
+        );
+      }
+
+      for (const asset of s.assets) {
+        const assetUri = `glassgate://skills/${s.slug}/${encodeURI(asset.path)}`;
+        if (seenResourceUris.has(assetUri)) continue;
+        seenResourceUris.add(assetUri);
+        const assetKey = `skill_${s.slug}_${asset.path}`.replace(/[^A-Za-z0-9_-]/g, '_');
+        server.registerResource(
+          assetKey,
+          assetUri,
+          {
+            title: `${s.name} · ${asset.path}`,
+            description: `Reference asset for skill "${s.slug}"`,
+            mimeType: inferSkillAssetMimeType(asset.path),
+          },
+          async () => {
+            const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'skills:read' });
+            if (!scopeCheck.allowed) {
+              throw new Error(`Skill access denied: ${scopeCheck.reasonCode}`);
+            }
+            const policyCheck = await loadPolicyAndRunCheck('skills.read', 'skill', s.slug, 'agent_mcp');
+            if (policyCheck.decision.effect !== 'allow') {
+              throw new Error(`Skill blocked by policy: ${policyCheck.decision.reasonCode}`);
+            }
+            await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+              await recordAccessReceipt(client, {
+                workspaceId: agent.workspaceId,
+                agentId: agent.agentId,
+                adapter: 'skills',
+                action: 'skills.read',
+                stage: 'delivered_to_agent',
+                plainSummary: `${agent.name} read skill asset "${s.slug}/${asset.path}" (inert reference only).`,
+                coverageMode: 'native_resource',
+                policyRevision: policyCheck.policyRevision,
+                destination: 'agent_mcp',
+                resultStatus: 'succeeded',
+                traceId,
+              });
+            });
+            return {
+              contents: [
+                {
+                  uri: assetUri,
+                  mimeType: inferSkillAssetMimeType(asset.path),
+                  text: asset.content,
+                },
+              ],
+            };
+          },
+        );
+      }
+    }
+
+    const registeredPromptNames = new Set<string>();
+    for (const s of directlyVisibleSkills) {
+      let skillPromptName = formatSkillPromptName(s.slug);
+      if (registeredPromptNames.has(skillPromptName)) {
+        skillPromptName = `${skillPromptName}_${registeredPromptNames.size + 1}`;
+      }
+      registeredPromptNames.add(skillPromptName);
+      server.registerPrompt(
+        skillPromptName,
+        {
+          title: s.name,
+          description: `[Skill] ${s.description}`,
+        },
+        async () => {
+          const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'skills:read' });
+          if (!scopeCheck.allowed) {
+            throw new Error(`Skill access denied: ${scopeCheck.reasonCode}`);
+          }
+          const policyCheck = await loadPolicyAndRunCheck('skills.read', 'skill', s.slug, 'agent_mcp');
+          if (policyCheck.decision.effect !== 'allow') {
+            throw new Error(`Skill blocked by policy: ${policyCheck.decision.reasonCode}`);
+          }
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: 'skills',
+              action: 'skills.read',
+              stage: 'delivered_to_agent',
+              plainSummary: `${agent.name} loaded skill prompt "${s.slug}" (inert instructions only).`,
+              coverageMode: 'native_resource',
+              policyRevision: policyCheck.policyRevision,
+              destination: 'agent_mcp',
+              resultStatus: 'succeeded',
+              traceId,
+            });
+          });
+          return {
+            description: s.description,
+            messages: [
+              {
+                role: 'user' as const,
+                content: {
+                  type: 'text' as const,
+                  text: formatSkillPromptText(s),
+                },
+              },
+            ],
+          };
+        },
+      );
+    }
+
+    for (const p of federatedPrompts) {
+      if (!isToolPermittedByAgent(agent, { requiredScope: 'mcp:tools', provider: p.provider, connectionId: p.connection_id, accessMode: 'read' }).allowed) {
+        continue;
+      }
+      let exposedPrompt = `${p.provider}__${p.name}`.replace(/[^A-Za-z0-9_-]/g, '_');
+      if (registeredPromptNames.has(exposedPrompt)) {
+        exposedPrompt = `${p.provider}_${p.connection_id.slice(0, 4)}__${p.name}`.replace(/[^A-Za-z0-9_-]/g, '_');
+      }
+      registeredPromptNames.add(exposedPrompt);
+
+      const promptArgsShape: Record<string, ZodTypeAny> = {};
+      for (const a of p.arguments_json ?? []) {
+        if (!a?.name) continue;
+        let f: ZodTypeAny = z.string();
+        if (a.description) f = f.describe(a.description);
+        promptArgsShape[a.name] = a.required ? f : f.optional();
+      }
+
+      server.registerPrompt(
+        exposedPrompt,
+        {
+          ...(p.title ? { title: p.title } : {}),
+          description: `[${p.display_name}] ${p.description ?? p.name}`,
+          ...(Object.keys(promptArgsShape).length > 0 ? { argsSchema: promptArgsShape } : {}),
+        },
+        async (args: Record<string, unknown>) => {
+          const dest = p.base_url ? new URL(p.base_url).host : p.provider;
+          if (isAppAlwaysAsk(agent, p.provider, p.connection_id)) {
+            throw new Error('Prompt blocked by profile: ALWAYS_ASK_REQUIRED');
+          }
+          const policyCheck = await loadPolicyAndRunCheck('mcp.read', 'mcp_prompt', p.name, dest);
+          if (policyCheck.decision.effect !== 'allow') {
+            throw new Error(`Prompt blocked by policy: ${policyCheck.decision.reasonCode}`);
+          }
+          const stringArgs: Record<string, string> = {};
+          for (const [k, v] of Object.entries(args ?? {})) {
+            if (v !== undefined && v !== null) stringArgs[k] = String(v);
+          }
+          let out: { description?: string; messages: Array<{ role: 'user' | 'assistant'; content: Record<string, unknown> }> };
+          if (p.credential_ref_id) {
+            const execRes = await fetchExecutor(config, '/internal/execute/mcp-prompt', {
+              method: 'POST',
+              body: {
+                workspaceId: agent.workspaceId,
+                connectionId: p.connection_id,
+                mcpUrl: p.base_url,
+                promptName: p.name,
+                args: stringArgs,
+                credentialRefId: p.credential_ref_id,
+                traceId,
+                allowInsecureLocal: config.allowLocalMcp,
+              },
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (execRes.status === 401) {
+              await markConnectionReauthRequired(pool, agent.workspaceId, p.connection_id);
+              throw new Error(`${p.display_name} session expired or was revoked (HTTP 401). Reconnect in Glassgate -> Connected Apps.`);
+            }
+            if (!execRes.ok) {
+              throw new Error(`Upstream prompt fetch failed (HTTP ${execRes.status})`);
+            }
+            out = (await execRes.json()) as typeof out;
+          } else {
+            out = await getFederatedMcpPrompt(
+              { id: p.connection_id, name: p.display_name, url: p.base_url ?? '', allowInsecureLocal: config.allowLocalMcp },
+              p.name,
+              stringArgs,
+              traceId,
+            );
+          }
+          const fwRes = await runMcpFirewallAfter({
+            provider: p.provider,
+            connectionId: p.connection_id,
+            tool: `prompt:${p.name}`,
+            accessMode: 'read',
+            destination: dest,
+            endpointHost: extractEndpointHost(p.base_url),
+            args: stringArgs,
+            toolResult: out.messages,
+          });
+          if (fwRes.effectiveOutcome === 'block' || fwRes.effectiveOutcome === 'require_approval') {
+            const reasonObj = fwRes.blockReason ?? fwRes.approvalReason;
+            throw new Error(
+              `Prompt blocked by firewall (${reasonObj?.code ?? 'BLOCKED_BY_FIREWALL'}): ${reasonObj?.message ?? 'Suspicious content'}`,
+            );
+          }
+          await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
+            await recordAccessReceipt(client, {
+              workspaceId: agent.workspaceId,
+              agentId: agent.agentId,
+              adapter: p.provider,
+              action: `mcp.${p.provider}.prompt_get`,
+              stage: 'delivered_to_agent',
+              plainSummary: `${agent.name} loaded prompt "${p.title ?? p.name}" from ${p.display_name}.`,
+              coverageMode: 'native_resource',
+              policyRevision: policyCheck.policyRevision,
+              destination: dest,
+              resultStatus: 'ok',
+              traceId,
+            });
+          });
+          return {
+            ...(out.description ? { description: out.description } : {}),
+            messages: out.messages.map((m) => ({
+              role: m.role,
+              content: {
+                type: 'text' as const,
+                text: typeof m.content.text === 'string' ? m.content.text : JSON.stringify(m.content),
+              },
+            })),
+          };
+        },
+      );
+    }
+
+    return server;
+  }
+
+  function isDedicatedMcpHostRequest(req: import('fastify').FastifyRequest): boolean {
+    const reqHost = String(req.headers.host ?? '')
+      .split(':')[0]
+      ?.trim()
+      .toLowerCase();
+    if (!reqHost) return false;
+    try {
+      const mcpHost = new URL(config.mcpUrl).hostname.toLowerCase();
+      const pubHost = new URL(config.publicUrl).hostname.toLowerCase();
+      if (mcpHost !== pubHost && reqHost === mcpHost) return true;
+    } catch {
+      // ignore invalid URL
+    }
+    return reqHost.startsWith('mcp.');
+  }
+
+  function resolveMcpPublicBase(req: import('fastify').FastifyRequest): string {
+    if (isDedicatedMcpHostRequest(req)) {
+      try {
+        const mcpParsed = new URL(config.mcpUrl);
+        return `${mcpParsed.protocol}//${req.headers.host ?? mcpParsed.host}`;
+      } catch {
+        // fallback
+      }
+    }
+    return config.publicUrl;
+  }
+
+  async function handleMcpPost(
+    req: import('fastify').FastifyRequest,
+    reply: import('fastify').FastifyReply,
+    expectedWorkspaceId?: string,
+  ) {
+    const metaBase = resolveMcpPublicBase(req);
+    const resourceMetaUrl = expectedWorkspaceId
+      ? `${metaBase}/.well-known/oauth-protected-resource/w/${expectedWorkspaceId}/mcp`
+      : `${metaBase}/.well-known/oauth-protected-resource`;
+
+    const auth = await resolveAgentAuth(pool, req, expectedWorkspaceId);
+    if (!auth.ok) {
+      if (auth.status === 401) {
+        reply.header('WWW-Authenticate', `Bearer resource_metadata="${resourceMetaUrl}"`);
+      }
+      return reply.code(auth.status).send({
+        code: auth.code,
+        message: auth.message,
+        requestId: req.id,
+      });
+    }
+
+    const rawMode =
+      (req.query as { toolMode?: string } | undefined)?.toolMode ??
+      (typeof req.headers['x-glassgate-tool-mode'] === 'string' ? req.headers['x-glassgate-tool-mode'] : undefined);
+    const requestedToolMode = rawMode === 'router' || rawMode === 'direct' ? rawMode : undefined;
+
+    const server = await buildMcpServerForAgent(auth.agent, req.id, requestedToolMode, metaBase);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req.raw, reply.raw, req.body);
+    reply.hijack();
+  }
+
+  async function handleMcpGet(
+    req: import('fastify').FastifyRequest,
+    reply: import('fastify').FastifyReply,
+    expectedWorkspaceId?: string,
+  ) {
+    const metaBase = resolveMcpPublicBase(req);
+    const resourceMetaUrl = expectedWorkspaceId
+      ? `${metaBase}/.well-known/oauth-protected-resource/w/${expectedWorkspaceId}/mcp`
+      : `${metaBase}/.well-known/oauth-protected-resource`;
+
+    const auth = await resolveAgentAuth(pool, req, expectedWorkspaceId);
+    if (!auth.ok) {
+      if (auth.status === 401) {
+        reply.header('WWW-Authenticate', `Bearer resource_metadata="${resourceMetaUrl}"`);
+      }
+      return reply.code(auth.status).send({
+        code: auth.code,
+        message: auth.message,
+        requestId: req.id,
+      });
+    }
+    return reply.code(405).send({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed; use POST /mcp for Streamable HTTP requests.' },
+      id: null,
+    });
+  }
+
+  app.post('/', async (req, reply) => {
+    if (!isDedicatedMcpHostRequest(req)) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Not found', requestId: req.id });
+    }
+    return handleMcpPost(req, reply);
+  });
+
+  app.get('/', async (req, reply) => {
+    if (!isDedicatedMcpHostRequest(req)) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Not found', requestId: req.id });
+    }
+    const accept = String(req.headers.accept ?? '').toLowerCase();
+    if (!req.headers.authorization && accept.includes('text/html') && !accept.includes('text/event-stream')) {
+      return {
+        service: 'glassgate-mcp',
+        transport: 'streamable-http',
+        endpoint: config.mcpUrl,
+        cockpit: config.webOrigin,
+        oauthProtectedResource: `${resolveMcpPublicBase(req)}/.well-known/oauth-protected-resource`,
+      };
+    }
+    return handleMcpGet(req, reply);
+  });
+
+  app.delete('/', async (req, reply) => {
+    if (!isDedicatedMcpHostRequest(req)) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Not found', requestId: req.id });
+    }
+    return reply.code(200).send({ ok: true });
+  });
+
+  app.post('/mcp', async (req, reply) => handleMcpPost(req, reply));
+  app.post('/w/:workspaceId/mcp', async (req, reply) => {
+    const { workspaceId } = req.params as { workspaceId: string };
+    return handleMcpPost(req, reply, z.string().uuid().parse(workspaceId));
+  });
+
+  // Handle GET /mcp and DELETE /mcp cleanly for MCP Inspector & Streamable HTTP clients
+  app.get('/mcp', async (req, reply) => handleMcpGet(req, reply));
+  app.get('/w/:workspaceId/mcp', async (req, reply) => {
+    const { workspaceId } = req.params as { workspaceId: string };
+    return handleMcpGet(req, reply, z.string().uuid().parse(workspaceId));
+  });
+
+  app.delete('/mcp', async (_req, reply) => {
+    return reply.code(200).send({ ok: true });
+  });
+  app.delete('/w/:workspaceId/mcp', async (_req, reply) => {
+    return reply.code(200).send({ ok: true });
+  });
+}

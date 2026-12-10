@@ -1,0 +1,3871 @@
+'use client';
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Cloud,
+  Database,
+  FileText,
+  Folder,
+  GitBranch,
+  Globe,
+  Layers,
+  Loader2,
+  Mail,
+  MessageSquare,
+  Plug,
+  Plus,
+  RefreshCw,
+  Server,
+  Share2,
+  ShieldCheck,
+  Store,
+  Terminal,
+  User,
+  X,
+} from 'lucide-react';
+import { ClientSnippetModal } from '../ClientSnippetModal';
+import {
+  OAuthErrorBox,
+  OAuthFooter,
+  OAuthGlassgateTile,
+  OAuthHero,
+  OAuthIconTile,
+} from '../oauth/OAuthConnectShell';
+import { getApiBase } from '../../lib/api';
+import type { ConnectionItem, PermissionProfileItem } from '../types';
+import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
+import { Badge } from '../ui/badge';
+import { Button } from '../ui/button';
+import { Dialog, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
+import { ConfirmDialog } from '../ui/confirm-dialog';
+import { Input } from '../ui/input';
+import { Label } from '../ui/label';
+import { CopyButton, TabsList, TabsTrigger } from '../ui/primitives-extra';
+import {
+  CountPill,
+  LastSeenIndicator,
+  ResourceSearchInput,
+  RowTag,
+} from '../ui/resource-list';
+import { RowMenu } from '../ui/row-menu';
+import { Alert, Sheet } from '../ui/sheet';
+import { Skeleton } from '../ui/skeleton';
+import { Switch } from '../ui/switch';
+
+export type ConnectorProvider =
+  | 'brandcaptain'
+  | 'github'
+  | 'linear'
+  | 'gmail'
+  | 'google_calendar'
+  | 'google_drive'
+  | 'google_docs'
+  | 'outlook'
+  | 'outlook_calendar'
+  | 'onedrive'
+  | 'sap'
+  | 'notion'
+  | 'slack'
+  | 'cloudflare'
+  | 'posthog'
+  | 'context7'
+  | 'figma'
+  | 'canva'
+  | 'dropbox'
+  | 'spotify'
+  | 'higgsfield'
+  | 'miro'
+  | 'todoist'
+  | 'n8n'
+  | 'wordpress'
+  | 'gitlab'
+  | 'neon'
+  | 'railway'
+  | 'netlify'
+  | 'grafana'
+  | 'postman'
+  | 'resend'
+  | 'expo'
+  | 'deepwiki'
+  | 'asana'
+  | 'monday'
+  | 'clickup'
+  | 'airtable'
+  | 'intercom'
+  | 'calendly'
+  | 'gamma'
+  | 'fireflies'
+  | 'zapier'
+  | 'paypal'
+  | 'square'
+  | 'mixpanel'
+  | 'amplitude'
+  | 'webflow'
+  | 'sanity'
+  | 'contentful'
+  | 'attio'
+  | 'klaviyo'
+  | 'revenuecat'
+  | 'render'
+  | 'digitalocean'
+  | 'upstash'
+  | 'planetscale'
+  | 'prisma'
+  | 'polar'
+  | 'pagerduty'
+  | 'clickhouse'
+  | 'hubspot'
+  | 'exa'
+  | 'tavily'
+  | 'perplexity'
+  | 'excalidraw'
+  | 'buffer'
+  | 'ahrefs'
+  | 'jira'
+  | 'confluence'
+  | 'sentry'
+  | 'vercel'
+  | 'supabase'
+  | 'postgres'
+  | 'stripe'
+  | 'datadog'
+  | 'dbt'
+  | 'snowflake'
+  | 'bigquery'
+  | 'huggingface'
+  | 'brave_search'
+  | 'firecrawl'
+  | 'playwright'
+  | 'filesystem'
+  | 'remote_mcp';
+
+interface CatalogItem {
+  provider: ConnectorProvider;
+  name: string;
+  subtitle: string;
+  category: 'security' | 'developer' | 'data' | 'productivity' | 'custom';
+  domain?: string;
+  simpleIconSlug?: string;
+  defaultResources: string;
+  resourceLabel: string;
+  resourceHelp: string;
+  resourcePlaceholder: string;
+  fallbackIcon: React.ReactNode;
+}
+
+const CATALOG: CatalogItem[] = [
+  {
+    provider: 'brandcaptain',
+    name: 'BrandCaptain',
+    subtitle: 'Brand guidelines, assets, images & workspace approvals',
+    category: 'productivity',
+    domain: 'brandcaptain.ai',
+    defaultResources: 'Brand Workspace',
+    resourceLabel: 'Scope limit: brand workspaces (optional)',
+    resourceHelp: 'Limit AI agents to specific BrandCaptain workspaces or asset collections.',
+    resourcePlaceholder: 'default-brand',
+    fallbackIcon: <Share2 className="size-4" />,
+  },
+  {
+    provider: 'github',
+    name: 'GitHub',
+    subtitle: 'Repositories, issues, PRs & code search',
+    category: 'developer',
+    domain: 'github.com',
+    simpleIconSlug: 'github',
+    defaultResources: 'glassgate/demo-repo',
+    resourceLabel: 'Scope limit: repositories (optional)',
+    resourceHelp: 'Only allow AI agents to read or open PRs in these repositories.',
+    resourcePlaceholder: 'owner/repo, owner/other-repo',
+    fallbackIcon: <GitBranch className="size-4" />,
+  },
+  {
+    provider: 'linear',
+    name: 'Linear',
+    subtitle: 'Issues, cycles & roadmap tracking',
+    category: 'developer',
+    domain: 'linear.app',
+    simpleIconSlug: 'linear',
+    defaultResources: 'ENG, PRODUCT',
+    resourceLabel: 'Scope limit: Linear teams or projects (optional)',
+    resourceHelp: 'Restrict AI access to specific Linear team keys (e.g. ENG) so private teams stay isolated.',
+    resourcePlaceholder: 'ENG, DESIGN',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'dbt',
+    name: 'dbt Cloud / Core',
+    subtitle: 'Data models, lineage & SQL transformations',
+    category: 'data',
+    domain: 'getdbt.com',
+    defaultResources: 'analytics_prod',
+    resourceLabel: 'Scope limit: dbt projects or environments (optional)',
+    resourceHelp: 'Limit which dbt projects or target schemas your AI tools (e.g. JetDBT / Gemini) can query.',
+    resourcePlaceholder: 'analytics_prod, staging',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'snowflake',
+    name: 'Snowflake',
+    subtitle: 'Warehouse queries & schema discovery',
+    category: 'data',
+    domain: 'snowflake.com',
+    simpleIconSlug: 'snowflake',
+    defaultResources: 'ANALYTICS_DB.PUBLIC',
+    resourceLabel: 'Scope limit: databases or schemas (optional)',
+    resourceHelp: 'Restrict AI queries to approved read-only schemas.',
+    resourcePlaceholder: 'DB.SCHEMA',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'bigquery',
+    name: 'Google BigQuery',
+    subtitle: 'SQL analytics & dataset governance',
+    category: 'data',
+    domain: 'cloud.google.com',
+    simpleIconSlug: 'googlebigquery',
+    defaultResources: 'analytics_dataset',
+    resourceLabel: 'Scope limit: BigQuery datasets (optional)',
+    resourceHelp: 'Restrict which BigQuery datasets AI tools can inspect.',
+    resourcePlaceholder: 'project.dataset',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'postgres',
+    name: 'PostgreSQL',
+    subtitle: 'Read-only SQL & schema inspection',
+    category: 'data',
+    domain: 'postgresql.org',
+    simpleIconSlug: 'postgresql',
+    defaultResources: 'public',
+    resourceLabel: 'Scope limit: schemas or tables (optional)',
+    resourceHelp: 'Restrict which schemas AI tools can query through the bench.',
+    resourcePlaceholder: 'public, reporting',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'supabase',
+    name: 'Supabase',
+    subtitle: 'Postgres, Edge Functions & auth logs',
+    category: 'developer',
+    domain: 'supabase.com',
+    simpleIconSlug: 'supabase',
+    defaultResources: 'default-project',
+    resourceLabel: 'Scope limit: Supabase projects (optional)',
+    resourceHelp: 'Choose which Supabase project refs AI clients can access.',
+    resourcePlaceholder: 'proj-ref',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'figma',
+    name: 'Figma',
+    subtitle: 'Design files, tokens & components',
+    category: 'developer',
+    domain: 'figma.com',
+    simpleIconSlug: 'figma',
+    defaultResources: 'Design-System',
+    resourceLabel: 'Scope limit: Figma teams or files (optional)',
+    resourceHelp: 'Limit which Figma files or teams AI agents can read.',
+    resourcePlaceholder: 'Design-System',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'canva',
+    name: 'Canva',
+    subtitle: 'Designs, brand templates & asset exports',
+    category: 'productivity',
+    domain: 'canva.com',
+    defaultResources: 'brand-designs',
+    resourceLabel: 'Scope limit: Canva folders or brands (optional)',
+    resourceHelp: 'Limit which Canva brand kits or folders AI agents can access.',
+    resourcePlaceholder: 'Brand Kit',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'dropbox',
+    name: 'Dropbox',
+    subtitle: 'Cloud files, folders & shared links',
+    category: 'productivity',
+    domain: 'dropbox.com',
+    simpleIconSlug: 'dropbox',
+    defaultResources: 'Shared',
+    resourceLabel: 'Scope limit: Dropbox folders (optional)',
+    resourceHelp: 'Restrict AI file access to specific Dropbox folders.',
+    resourcePlaceholder: '/Projects, /Shared',
+    fallbackIcon: <Folder className="size-4" />,
+  },
+  {
+    provider: 'miro',
+    name: 'Miro',
+    subtitle: 'Whiteboards, diagrams & sticky notes',
+    category: 'productivity',
+    domain: 'miro.com',
+    simpleIconSlug: 'miro',
+    defaultResources: 'team-boards',
+    resourceLabel: 'Scope limit: Miro boards (optional)',
+    resourceHelp: 'Restrict AI agents to specific Miro board names or IDs.',
+    resourcePlaceholder: 'Architecture, Sprint-Retro',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'todoist',
+    name: 'Todoist',
+    subtitle: 'Tasks, projects, labels & reminders',
+    category: 'productivity',
+    domain: 'todoist.com',
+    simpleIconSlug: 'todoist',
+    defaultResources: 'Inbox',
+    resourceLabel: 'Scope limit: Todoist projects (optional)',
+    resourceHelp: 'Restrict AI task access to specific Todoist projects.',
+    resourcePlaceholder: 'Inbox, Work',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'spotify',
+    name: 'Spotify',
+    subtitle: 'Playback control, playlists & music library',
+    category: 'productivity',
+    domain: 'spotify.com',
+    simpleIconSlug: 'spotify',
+    defaultResources: 'playlists, playback',
+    resourceLabel: 'Scope limit: playlists (optional)',
+    resourceHelp: 'Limit which Spotify playlists AI agents can view or modify.',
+    resourcePlaceholder: 'Focus Mix, Daily',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'higgsfield',
+    name: 'Higgsfield',
+    subtitle: 'AI video & image generation workflows',
+    category: 'data',
+    domain: 'higgsfield.ai',
+    defaultResources: 'studio',
+    resourceLabel: 'Scope limit: Higgsfield projects (optional)',
+    resourceHelp: 'Control access to Higgsfield generation tools.',
+    resourcePlaceholder: 'studio',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'n8n',
+    name: 'n8n',
+    subtitle: 'Workflow automation & instance tools',
+    category: 'developer',
+    domain: 'n8n.io',
+    simpleIconSlug: 'n8n',
+    defaultResources: 'workflows',
+    resourceLabel: 'Scope limit: n8n workflows (optional)',
+    resourceHelp: 'Restrict which n8n workflows AI agents can trigger.',
+    resourcePlaceholder: 'sync-leads, daily-digest',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'wordpress',
+    name: 'WordPress',
+    subtitle: 'Posts, pages, media & site management',
+    category: 'productivity',
+    domain: 'wordpress.com',
+    simpleIconSlug: 'wordpress',
+    defaultResources: 'site-posts',
+    resourceLabel: 'Scope limit: WordPress sites (optional)',
+    resourceHelp: 'Limit AI agents to specific WordPress site domains.',
+    resourcePlaceholder: 'myblog.wordpress.com',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'jira',
+    name: 'Jira',
+    subtitle: 'Tickets, sprints & release boards',
+    category: 'developer',
+    domain: 'atlassian.com',
+    simpleIconSlug: 'jira',
+    defaultResources: 'PLATFORM, CORE',
+    resourceLabel: 'Scope limit: Jira projects (optional)',
+    resourceHelp: 'Only expose these Jira project keys to connected AI agents.',
+    resourcePlaceholder: 'PLATFORM, CORE',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'confluence',
+    name: 'Confluence',
+    subtitle: 'Engineering RFCs & runbooks',
+    category: 'productivity',
+    domain: 'atlassian.com',
+    simpleIconSlug: 'confluence',
+    defaultResources: 'ENG',
+    resourceLabel: 'Scope limit: Confluence spaces (optional)',
+    resourceHelp: 'Restrict AI reading to approved Confluence space keys.',
+    resourcePlaceholder: 'ENG, DOCS',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'sentry',
+    name: 'Sentry',
+    subtitle: 'Error traces, releases & stack diagnostics',
+    category: 'developer',
+    domain: 'sentry.io',
+    simpleIconSlug: 'sentry',
+    defaultResources: 'web-prod, api-prod',
+    resourceLabel: 'Scope limit: Sentry projects (optional)',
+    resourceHelp: 'Limit which Sentry projects AI debugging tools can inspect.',
+    resourcePlaceholder: 'web-prod, api-prod',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'datadog',
+    name: 'Datadog',
+    subtitle: 'APM traces, metrics & service monitors',
+    category: 'developer',
+    domain: 'datadoghq.com',
+    simpleIconSlug: 'datadog',
+    defaultResources: 'prod-services',
+    resourceLabel: 'Scope limit: environments or services (optional)',
+    resourceHelp: 'Limit log and metric queries to specified environments.',
+    resourcePlaceholder: 'env:prod',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'vercel',
+    name: 'Vercel',
+    subtitle: 'Deployments, logs & preview URLs',
+    category: 'developer',
+    domain: 'vercel.com',
+    simpleIconSlug: 'vercel',
+    defaultResources: 'glassgate-web',
+    resourceLabel: 'Scope limit: Vercel projects (optional)',
+    resourceHelp: 'Restrict deployments and log inspection to specific projects.',
+    resourcePlaceholder: 'my-web-app',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'cloudflare',
+    name: 'Cloudflare',
+    subtitle: 'Workers, DNS, R2, Zero Trust & Docs',
+    category: 'developer',
+    domain: 'cloudflare.com',
+    simpleIconSlug: 'cloudflare',
+    defaultResources: 'account',
+    resourceLabel: 'Scope limit: zones or accounts (optional)',
+    resourceHelp: 'Restrict DNS/Worker operations to selected Cloudflare zones.',
+    resourcePlaceholder: 'example.com',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'stripe',
+    name: 'Stripe',
+    subtitle: 'Read-only billing, invoices & subscriptions',
+    category: 'data',
+    domain: 'stripe.com',
+    simpleIconSlug: 'stripe',
+    defaultResources: 'test-mode',
+    resourceLabel: 'Scope limit: Stripe mode or account (optional)',
+    resourceHelp: 'Keep financial queries scoped to test mode or read-only views.',
+    resourcePlaceholder: 'test-mode',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'posthog',
+    name: 'PostHog',
+    subtitle: 'Product analytics, funnels & feature flags',
+    category: 'data',
+    domain: 'posthog.com',
+    simpleIconSlug: 'posthog',
+    defaultResources: 'glassgate-prod',
+    resourceLabel: 'Scope limit: PostHog projects (optional)',
+    resourceHelp: 'Choose which PostHog projects AI tools can query.',
+    resourcePlaceholder: 'my-project',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'context7',
+    name: 'Context7',
+    subtitle: 'Live framework & SDK documentation',
+    category: 'developer',
+    domain: 'context7.com',
+    defaultResources: 'public-docs',
+    resourceLabel: 'Scope limit: doc libraries (optional)',
+    resourceHelp: 'Restrict or allow public documentation lookup.',
+    resourcePlaceholder: 'public-docs',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'huggingface',
+    name: 'Hugging Face',
+    subtitle: 'Models, datasets & Spaces discovery',
+    category: 'data',
+    domain: 'huggingface.co',
+    simpleIconSlug: 'huggingface',
+    defaultResources: 'public-hub',
+    resourceLabel: 'Scope limit: orgs or repos (optional)',
+    resourceHelp: 'Limit private model/dataset access to specific orgs.',
+    resourcePlaceholder: 'my-org',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'brave_search',
+    name: 'Brave Search',
+    subtitle: 'Private web & news search',
+    category: 'data',
+    domain: 'brave.com',
+    simpleIconSlug: 'brave',
+    defaultResources: 'web-search',
+    resourceLabel: 'Scope limit: search modes (optional)',
+    resourceHelp: 'Controls web search access for connected AI tools.',
+    resourcePlaceholder: 'web-search',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'firecrawl',
+    name: 'Firecrawl',
+    subtitle: 'Clean web scraping & markdown extraction',
+    category: 'data',
+    domain: 'firecrawl.dev',
+    defaultResources: 'docs-crawl',
+    resourceLabel: 'Scope limit: allowed domains (optional)',
+    resourceHelp: 'Restrict scraping to approved domains.',
+    resourcePlaceholder: 'docs.example.com',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'playwright',
+    name: 'Playwright',
+    subtitle: 'Browser automation & UI verification',
+    category: 'developer',
+    domain: 'playwright.dev',
+    defaultResources: 'localhost, staging',
+    resourceLabel: 'Scope limit: allowed hosts (optional)',
+    resourceHelp: 'Only allow browser automation against approved hosts.',
+    resourcePlaceholder: 'localhost:3000, staging.app',
+    fallbackIcon: <Terminal className="size-4" />,
+  },
+  {
+    provider: 'filesystem',
+    name: 'Scoped Filesystem',
+    subtitle: 'Sandboxed local folder read/write',
+    category: 'security',
+    defaultResources: '~/Projects',
+    resourceLabel: 'Scope limit: allowed directories',
+    resourceHelp: 'Strict sandbox paths exposed to connected AI apps.',
+    resourcePlaceholder: '~/Projects/alpha',
+    fallbackIcon: <Folder className="size-4" />,
+  },
+  {
+    provider: 'gmail',
+    name: 'Gmail',
+    subtitle: 'Read & draft email with approval gates',
+    category: 'productivity',
+    domain: 'mail.google.com',
+    simpleIconSlug: 'gmail',
+    defaultResources: 'inbox:read, drafts:create',
+    resourceLabel: 'Scope limit: labels or folders (optional)',
+    resourceHelp: 'Only expose specific Gmail labels to AI tools.',
+    resourcePlaceholder: 'inbox, important',
+    fallbackIcon: <Mail className="size-4" />,
+  },
+  {
+    provider: 'google_calendar',
+    name: 'Google Calendar',
+    subtitle: 'View availability & schedule events',
+    category: 'productivity',
+    domain: 'calendar.google.com',
+    simpleIconSlug: 'googlecalendar',
+    defaultResources: 'primary',
+    resourceLabel: 'Scope limit: calendars (optional)',
+    resourceHelp: 'Restrict which calendars AI agents can view or schedule on.',
+    resourcePlaceholder: 'primary, work',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'google_drive',
+    name: 'Google Drive',
+    subtitle: 'Scoped folders & shared drives',
+    category: 'productivity',
+    domain: 'drive.google.com',
+    simpleIconSlug: 'googledrive',
+    defaultResources: 'Shared/Project-Docs',
+    resourceLabel: 'Scope limit: folders (optional)',
+    resourceHelp: 'Keep AI access limited to selected Drive folders.',
+    resourcePlaceholder: 'Projects/Alpha',
+    fallbackIcon: <Folder className="size-4" />,
+  },
+  {
+    provider: 'google_docs',
+    name: 'Google Docs',
+    subtitle: 'Read & draft documents safely',
+    category: 'productivity',
+    domain: 'docs.google.com',
+    simpleIconSlug: 'googledocs',
+    defaultResources: 'Project Specs',
+    resourceLabel: 'Scope limit: document folders (optional)',
+    resourceHelp: 'Only allow access to documents matching these scopes.',
+    resourcePlaceholder: 'Project Specs',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'outlook',
+    name: 'Outlook',
+    subtitle: 'Work email & inbox governance',
+    category: 'productivity',
+    domain: 'outlook.com',
+    defaultResources: 'inbox',
+    resourceLabel: 'Scope limit: mail folders (optional)',
+    resourceHelp: 'Only expose approved Outlook folders.',
+    resourcePlaceholder: 'inbox',
+    fallbackIcon: <Mail className="size-4" />,
+  },
+  {
+    provider: 'outlook_calendar',
+    name: 'Outlook Calendar',
+    subtitle: 'Meetings & work availability',
+    category: 'productivity',
+    domain: 'outlook.com',
+    defaultResources: 'primary',
+    resourceLabel: 'Scope limit: calendars (optional)',
+    resourceHelp: 'Limit which Outlook calendars AI agents can read.',
+    resourcePlaceholder: 'primary',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'onedrive',
+    name: 'OneDrive',
+    subtitle: 'Work files & shared folders',
+    category: 'productivity',
+    domain: 'office.com',
+    defaultResources: 'Work/Shared',
+    resourceLabel: 'Scope limit: folders (optional)',
+    resourceHelp: 'Restrict file access to specific OneDrive paths.',
+    resourcePlaceholder: 'Work/Shared',
+    fallbackIcon: <Folder className="size-4" />,
+  },
+  {
+    provider: 'slack',
+    name: 'Slack',
+    subtitle: 'Channels, threads & incident digests',
+    category: 'productivity',
+    domain: 'slack.com',
+    defaultResources: '#engineering, #alerts',
+    resourceLabel: 'Scope limit: Slack channels (optional)',
+    resourceHelp: 'Restrict AI reading/posting to listed Slack channels.',
+    resourcePlaceholder: '#general, #eng',
+    fallbackIcon: <MessageSquare className="size-4" />,
+  },
+  {
+    provider: 'notion',
+    name: 'Notion',
+    subtitle: 'Team wikis, docs & databases',
+    category: 'productivity',
+    domain: 'notion.so',
+    simpleIconSlug: 'notion',
+    defaultResources: 'Engineering Wiki',
+    resourceLabel: 'Scope limit: Notion pages or DBs (optional)',
+    resourceHelp: 'Only share selected Notion pages with AI tools.',
+    resourcePlaceholder: 'Engineering Wiki',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'gitlab',
+    name: 'GitLab',
+    subtitle: 'Repos, merge requests, issues & CI',
+    category: 'developer',
+    domain: 'gitlab.com',
+    simpleIconSlug: 'gitlab',
+    defaultResources: 'group/project',
+    resourceLabel: 'Scope limit: GitLab projects (optional)',
+    resourceHelp: 'Restrict AI apps to approved GitLab groups or projects.',
+    resourcePlaceholder: 'my-org/my-repo',
+    fallbackIcon: <GitBranch className="size-4" />,
+  },
+  {
+    provider: 'neon',
+    name: 'Neon',
+    subtitle: 'Serverless Postgres databases & branches',
+    category: 'developer',
+    domain: 'neon.tech',
+    defaultResources: 'main-branch',
+    resourceLabel: 'Scope limit: Neon projects (optional)',
+    resourceHelp: 'Limit AI apps to specific Neon project IDs or branches.',
+    resourcePlaceholder: 'proj-name',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'railway',
+    name: 'Railway',
+    subtitle: 'Deployments, services, variables & logs',
+    category: 'developer',
+    domain: 'railway.app',
+    simpleIconSlug: 'railway',
+    defaultResources: 'production',
+    resourceLabel: 'Scope limit: Railway environments (optional)',
+    resourceHelp: 'Restrict AI access to specific Railway projects or environments.',
+    resourcePlaceholder: 'staging, production',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'netlify',
+    name: 'Netlify',
+    subtitle: 'Sites, builds, deploys & functions',
+    category: 'developer',
+    domain: 'netlify.com',
+    simpleIconSlug: 'netlify',
+    defaultResources: 'sites',
+    resourceLabel: 'Scope limit: Netlify sites (optional)',
+    resourceHelp: 'Limit AI apps to specific Netlify sites.',
+    resourcePlaceholder: 'my-site',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'grafana',
+    name: 'Grafana',
+    subtitle: 'Dashboards, PromQL metrics & alerts',
+    category: 'developer',
+    domain: 'grafana.com',
+    simpleIconSlug: 'grafana',
+    defaultResources: 'dashboards',
+    resourceLabel: 'Scope limit: Grafana folders (optional)',
+    resourceHelp: 'Restrict queries to specific dashboards or datasources.',
+    resourcePlaceholder: 'prod-observability',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'postman',
+    name: 'Postman',
+    subtitle: 'API collections, specs & workspaces',
+    category: 'developer',
+    domain: 'postman.com',
+    simpleIconSlug: 'postman',
+    defaultResources: 'collections',
+    resourceLabel: 'Scope limit: Postman workspaces (optional)',
+    resourceHelp: 'Only expose selected Postman workspaces or collections.',
+    resourcePlaceholder: 'Team API',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'resend',
+    name: 'Resend',
+    subtitle: 'Transactional email, domains & logs',
+    category: 'developer',
+    domain: 'resend.com',
+    simpleIconSlug: 'resend',
+    defaultResources: 'domains',
+    resourceLabel: 'Scope limit: sending domains (optional)',
+    resourceHelp: 'Restrict email sending to verified domains.',
+    resourcePlaceholder: 'mail.example.com',
+    fallbackIcon: <Mail className="size-4" />,
+  },
+  {
+    provider: 'expo',
+    name: 'Expo',
+    subtitle: 'React Native EAS builds & updates',
+    category: 'developer',
+    domain: 'expo.dev',
+    simpleIconSlug: 'expo',
+    defaultResources: 'projects',
+    resourceLabel: 'Scope limit: Expo projects (optional)',
+    resourceHelp: 'Limit AI apps to specific Expo slugs.',
+    resourcePlaceholder: '@org/app',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'deepwiki',
+    name: 'DeepWiki',
+    subtitle: 'Open-source repo architecture Q&A',
+    category: 'developer',
+    domain: 'deepwiki.com',
+    defaultResources: 'public-repos',
+    resourceLabel: 'Scope limit: repositories (optional)',
+    resourceHelp: 'Controls public repository architecture lookup.',
+    resourcePlaceholder: 'owner/repo',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'asana',
+    name: 'Asana',
+    subtitle: 'Tasks, projects, portfolios & goals',
+    category: 'productivity',
+    domain: 'asana.com',
+    simpleIconSlug: 'asana',
+    defaultResources: 'workspace',
+    resourceLabel: 'Scope limit: Asana projects (optional)',
+    resourceHelp: 'Restrict AI access to specific Asana projects.',
+    resourcePlaceholder: 'Q4 Roadmap',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'monday',
+    name: 'monday.com',
+    subtitle: 'Boards, items, updates & workflows',
+    category: 'productivity',
+    domain: 'monday.com',
+    defaultResources: 'boards',
+    resourceLabel: 'Scope limit: monday boards (optional)',
+    resourceHelp: 'Restrict AI access to selected boards.',
+    resourcePlaceholder: 'Sprint Board',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'clickup',
+    name: 'ClickUp',
+    subtitle: 'Tasks, docs, spaces & comments',
+    category: 'productivity',
+    domain: 'clickup.com',
+    simpleIconSlug: 'clickup',
+    defaultResources: 'spaces',
+    resourceLabel: 'Scope limit: ClickUp spaces (optional)',
+    resourceHelp: 'Limit which ClickUp spaces AI apps can view or update.',
+    resourcePlaceholder: 'Engineering',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'airtable',
+    name: 'Airtable',
+    subtitle: 'Bases, tables, views & records',
+    category: 'data',
+    domain: 'airtable.com',
+    simpleIconSlug: 'airtable',
+    defaultResources: 'bases',
+    resourceLabel: 'Scope limit: Airtable bases (optional)',
+    resourceHelp: 'Only share selected Airtable bases.',
+    resourcePlaceholder: 'Customer CRM',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'intercom',
+    name: 'Intercom',
+    subtitle: 'Support inbox, tickets & contacts',
+    category: 'productivity',
+    domain: 'intercom.com',
+    simpleIconSlug: 'intercom',
+    defaultResources: 'inbox',
+    resourceLabel: 'Scope limit: Intercom teams (optional)',
+    resourceHelp: 'Restrict AI access to specific support teams.',
+    resourcePlaceholder: 'Support',
+    fallbackIcon: <MessageSquare className="size-4" />,
+  },
+  {
+    provider: 'calendly',
+    name: 'Calendly',
+    subtitle: 'Scheduling links, events & availability',
+    category: 'productivity',
+    domain: 'calendly.com',
+    simpleIconSlug: 'calendly',
+    defaultResources: 'events',
+    resourceLabel: 'Scope limit: event types (optional)',
+    resourceHelp: 'Restrict AI scheduling to selected event types.',
+    resourcePlaceholder: '30min Intro',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'gamma',
+    name: 'Gamma',
+    subtitle: 'AI presentations, decks & docs',
+    category: 'productivity',
+    domain: 'gamma.app',
+    defaultResources: 'decks',
+    resourceLabel: 'Scope limit: Gamma folders (optional)',
+    resourceHelp: 'Control access to Gamma presentations.',
+    resourcePlaceholder: 'Pitch Decks',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'fireflies',
+    name: 'Fireflies.ai',
+    subtitle: 'Meeting transcripts, notes & action items',
+    category: 'productivity',
+    domain: 'fireflies.ai',
+    defaultResources: 'meetings',
+    resourceLabel: 'Scope limit: meeting channels (optional)',
+    resourceHelp: 'Restrict AI transcript access to selected channels.',
+    resourcePlaceholder: 'Team Syncs',
+    fallbackIcon: <MessageSquare className="size-4" />,
+  },
+  {
+    provider: 'zapier',
+    name: 'Zapier',
+    subtitle: 'Run 7,000+ app automations',
+    category: 'productivity',
+    domain: 'zapier.com',
+    simpleIconSlug: 'zapier',
+    defaultResources: 'zaps',
+    resourceLabel: 'Scope limit: Zapier actions (optional)',
+    resourceHelp: 'Limit which enabled Zapier actions AI apps can run.',
+    resourcePlaceholder: 'approved-actions',
+    fallbackIcon: <Plug className="size-4" />,
+  },
+  {
+    provider: 'paypal',
+    name: 'PayPal',
+    subtitle: 'Invoices, orders, disputes & payouts',
+    category: 'data',
+    domain: 'paypal.com',
+    simpleIconSlug: 'paypal',
+    defaultResources: 'sandbox',
+    resourceLabel: 'Scope limit: PayPal mode (optional)',
+    resourceHelp: 'Scope queries to sandbox or approved accounts.',
+    resourcePlaceholder: 'sandbox',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'square',
+    name: 'Square',
+    subtitle: 'Payments, catalog, orders & locations',
+    category: 'data',
+    domain: 'squareup.com',
+    simpleIconSlug: 'square',
+    defaultResources: 'merchant',
+    resourceLabel: 'Scope limit: Square locations (optional)',
+    resourceHelp: 'Restrict AI access to specific merchant locations.',
+    resourcePlaceholder: 'main-store',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'mixpanel',
+    name: 'Mixpanel',
+    subtitle: 'Funnels, retention & event analytics',
+    category: 'data',
+    domain: 'mixpanel.com',
+    simpleIconSlug: 'mixpanel',
+    defaultResources: 'projects',
+    resourceLabel: 'Scope limit: Mixpanel projects (optional)',
+    resourceHelp: 'Choose which Mixpanel projects AI tools can query.',
+    resourcePlaceholder: 'prod-web',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'amplitude',
+    name: 'Amplitude',
+    subtitle: 'Behavioral cohorts, charts & metrics',
+    category: 'data',
+    domain: 'amplitude.com',
+    defaultResources: 'analytics',
+    resourceLabel: 'Scope limit: Amplitude projects (optional)',
+    resourceHelp: 'Choose which Amplitude projects AI tools can inspect.',
+    resourcePlaceholder: 'prod-app',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'webflow',
+    name: 'Webflow',
+    subtitle: 'Sites, CMS collections & publishing',
+    category: 'productivity',
+    domain: 'webflow.com',
+    simpleIconSlug: 'webflow',
+    defaultResources: 'sites',
+    resourceLabel: 'Scope limit: Webflow sites (optional)',
+    resourceHelp: 'Restrict AI edits to specific Webflow sites.',
+    resourcePlaceholder: 'marketing-site',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'sanity',
+    name: 'Sanity',
+    subtitle: 'Structured content, schemas & GROQ',
+    category: 'data',
+    domain: 'sanity.io',
+    simpleIconSlug: 'sanity',
+    defaultResources: 'datasets',
+    resourceLabel: 'Scope limit: Sanity datasets (optional)',
+    resourceHelp: 'Limit queries to specific Sanity projects or datasets.',
+    resourcePlaceholder: 'production',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'contentful',
+    name: 'Contentful',
+    subtitle: 'Headless CMS entries, models & assets',
+    category: 'data',
+    domain: 'contentful.com',
+    simpleIconSlug: 'contentful',
+    defaultResources: 'spaces',
+    resourceLabel: 'Scope limit: Contentful spaces (optional)',
+    resourceHelp: 'Restrict AI access to selected Contentful spaces.',
+    resourcePlaceholder: 'blog-space',
+    fallbackIcon: <FileText className="size-4" />,
+  },
+  {
+    provider: 'attio',
+    name: 'Attio',
+    subtitle: 'CRM objects, deals, lists & notes',
+    category: 'data',
+    domain: 'attio.com',
+    defaultResources: 'crm',
+    resourceLabel: 'Scope limit: Attio lists (optional)',
+    resourceHelp: 'Restrict CRM access to approved lists or objects.',
+    resourcePlaceholder: 'Deals, People',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'klaviyo',
+    name: 'Klaviyo',
+    subtitle: 'Campaigns, profiles, flows & segments',
+    category: 'data',
+    domain: 'klaviyo.com',
+    defaultResources: 'lists',
+    resourceLabel: 'Scope limit: Klaviyo lists (optional)',
+    resourceHelp: 'Limit AI access to selected Klaviyo lists.',
+    resourcePlaceholder: 'newsletter',
+    fallbackIcon: <Mail className="size-4" />,
+  },
+  {
+    provider: 'revenuecat',
+    name: 'RevenueCat',
+    subtitle: 'Subscriptions, products, paywalls & revenue charts',
+    category: 'developer',
+    domain: 'revenuecat.com',
+    defaultResources: 'projects',
+    resourceLabel: 'Scope limit: projects (optional)',
+    resourceHelp: 'Limit AI access to specific RevenueCat projects.',
+    resourcePlaceholder: 'my-ios-app',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'render',
+    name: 'Render',
+    subtitle: 'Web services, deploys, Postgres & runtime logs',
+    category: 'developer',
+    domain: 'render.com',
+    simpleIconSlug: 'render',
+    defaultResources: 'services',
+    resourceLabel: 'Scope limit: Render services (optional)',
+    resourceHelp: 'Restrict access to selected Render services or environments.',
+    resourcePlaceholder: 'api-prod',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'digitalocean',
+    name: 'DigitalOcean',
+    subtitle: 'Droplets, App Platform, Kubernetes & Databases',
+    category: 'developer',
+    domain: 'digitalocean.com',
+    simpleIconSlug: 'digitalocean',
+    defaultResources: 'account',
+    resourceLabel: 'Scope limit: projects or clusters (optional)',
+    resourceHelp: 'Limit infrastructure visibility to specific DigitalOcean projects.',
+    resourcePlaceholder: 'production',
+    fallbackIcon: <Cloud className="size-4" />,
+  },
+  {
+    provider: 'upstash',
+    name: 'Upstash',
+    subtitle: 'Serverless Redis, QStash, Vector & Search',
+    category: 'developer',
+    domain: 'upstash.com',
+    simpleIconSlug: 'upstash',
+    defaultResources: 'databases',
+    resourceLabel: 'Scope limit: Redis / QStash resources (optional)',
+    resourceHelp: 'Choose which Upstash databases AI agents can inspect.',
+    resourcePlaceholder: 'cache-prod',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'planetscale',
+    name: 'PlanetScale',
+    subtitle: 'Postgres & Vitess branches, schemas & Insights',
+    category: 'developer',
+    domain: 'planetscale.com',
+    simpleIconSlug: 'planetscale',
+    defaultResources: 'databases',
+    resourceLabel: 'Scope limit: databases or branches (optional)',
+    resourceHelp: 'Keep queries scoped to specific PlanetScale databases or branches.',
+    resourcePlaceholder: 'main',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'prisma',
+    name: 'Prisma',
+    subtitle: 'Prisma Postgres databases, backups & compute',
+    category: 'developer',
+    domain: 'prisma.io',
+    simpleIconSlug: 'prisma',
+    defaultResources: 'workspace',
+    resourceLabel: 'Scope limit: Prisma projects (optional)',
+    resourceHelp: 'Restrict access to selected Prisma Postgres projects.',
+    resourcePlaceholder: 'app-db',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'polar',
+    name: 'Polar',
+    subtitle: 'Developer billing, subscriptions, orders & meters',
+    category: 'data',
+    domain: 'polar.sh',
+    defaultResources: 'organization',
+    resourceLabel: 'Scope limit: Polar organization (optional)',
+    resourceHelp: 'Limit billing access to a specific Polar organization.',
+    resourcePlaceholder: 'my-org',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'pagerduty',
+    name: 'PagerDuty',
+    subtitle: 'Incidents, on-call schedules & escalation policies',
+    category: 'developer',
+    domain: 'pagerduty.com',
+    simpleIconSlug: 'pagerduty',
+    defaultResources: 'incidents',
+    resourceLabel: 'Scope limit: teams or services (optional)',
+    resourceHelp: 'Restrict incident triage to specific PagerDuty teams.',
+    resourcePlaceholder: 'platform-oncall',
+    fallbackIcon: <Server className="size-4" />,
+  },
+  {
+    provider: 'clickhouse',
+    name: 'ClickHouse',
+    subtitle: 'Cloud analytics databases & fast SQL queries',
+    category: 'data',
+    domain: 'clickhouse.com',
+    simpleIconSlug: 'clickhouse',
+    defaultResources: 'services',
+    resourceLabel: 'Scope limit: ClickHouse services (optional)',
+    resourceHelp: 'Choose which ClickHouse Cloud services AI can query.',
+    resourcePlaceholder: 'analytics-prod',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'hubspot',
+    name: 'HubSpot',
+    subtitle: 'CRM contacts, deals, tickets & conversations',
+    category: 'productivity',
+    domain: 'hubspot.com',
+    simpleIconSlug: 'hubspot',
+    defaultResources: 'crm',
+    resourceLabel: 'Scope limit: CRM objects (optional)',
+    resourceHelp: 'Restrict which HubSpot pipelines or objects AI can access.',
+    resourcePlaceholder: 'deals, contacts',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'exa',
+    name: 'Exa',
+    subtitle: 'Neural web, code & company search',
+    category: 'data',
+    domain: 'exa.ai',
+    defaultResources: 'search',
+    resourceLabel: 'Scope limit: search modes (optional)',
+    resourceHelp: 'Controls Exa web and code search access.',
+    resourcePlaceholder: 'web, code',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'tavily',
+    name: 'Tavily',
+    subtitle: 'Real-time AI web search & page extraction',
+    category: 'data',
+    domain: 'tavily.com',
+    defaultResources: 'search',
+    resourceLabel: 'Scope limit: search modes (optional)',
+    resourceHelp: 'Controls Tavily web search and content extraction.',
+    resourcePlaceholder: 'search, extract',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'perplexity',
+    name: 'Perplexity',
+    subtitle: 'Deep web research & cited answers',
+    category: 'data',
+    domain: 'perplexity.ai',
+    simpleIconSlug: 'perplexity',
+    defaultResources: 'research',
+    resourceLabel: 'Scope limit: search modes (optional)',
+    resourceHelp: 'Controls Perplexity research queries from AI apps.',
+    resourcePlaceholder: 'research',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'excalidraw',
+    name: 'Excalidraw',
+    subtitle: 'Architecture diagrams & visual sketches',
+    category: 'productivity',
+    domain: 'excalidraw.com',
+    simpleIconSlug: 'excalidraw',
+    defaultResources: 'diagrams',
+    resourceLabel: 'Scope limit: diagram boards (optional)',
+    resourceHelp: 'Controls diagram generation and editing.',
+    resourcePlaceholder: 'diagrams',
+    fallbackIcon: <Layers className="size-4" />,
+  },
+  {
+    provider: 'buffer',
+    name: 'Buffer',
+    subtitle: 'Social publishing queues, drafts & analytics',
+    category: 'productivity',
+    domain: 'buffer.com',
+    simpleIconSlug: 'buffer',
+    defaultResources: 'channels',
+    resourceLabel: 'Scope limit: social channels (optional)',
+    resourceHelp: 'Choose which Buffer social channels AI can draft or schedule for.',
+    resourcePlaceholder: 'drafts',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'ahrefs',
+    name: 'Ahrefs',
+    subtitle: 'Backlinks, keyword research & SEO site audits',
+    category: 'data',
+    domain: 'ahrefs.com',
+    defaultResources: 'projects',
+    resourceLabel: 'Scope limit: SEO projects (optional)',
+    resourceHelp: 'Restrict Ahrefs queries to specific domains.',
+    resourcePlaceholder: 'example.com',
+    fallbackIcon: <Globe className="size-4" />,
+  },
+  {
+    provider: 'sap',
+    name: 'SAP',
+    subtitle: 'SAP S/4HANA, Datasphere & Business tools',
+    category: 'data',
+    domain: 'sap.com',
+    simpleIconSlug: 'sap',
+    defaultResources: 'S4HANA, Datasphere',
+    resourceLabel: 'Allowed SAP systems or modules (optional)',
+    resourceHelp: 'Limit AI agents to specific SAP tenants, modules, or BTP services.',
+    resourcePlaceholder: 'S4HANA, Datasphere',
+    fallbackIcon: <Database className="size-4" />,
+  },
+  {
+    provider: 'remote_mcp',
+    name: 'Custom App',
+    subtitle: 'Connect any custom web tool or app URL',
+    category: 'custom',
+    defaultResources: 'default',
+    resourceLabel: 'Allowed tags or groups (optional)',
+    resourceHelp: 'Optional label to limit which actions from this tool are shared.',
+    resourcePlaceholder: 'tools:read',
+    fallbackIcon: <Plug className="size-4" />,
+  },
+];
+
+const DIRECT_MCP_PROVIDERS = new Set([
+  'brandcaptain',
+  'linear',
+  'notion',
+  'posthog',
+  'sentry',
+  'jira',
+  'confluence',
+  'supabase',
+  'stripe',
+  'cloudflare',
+  'context7',
+  'figma',
+  'vercel',
+  'canva',
+  'dropbox',
+  'miro',
+  'todoist',
+  'higgsfield',
+  'huggingface',
+  'wordpress',
+  'gitlab',
+  'neon',
+  'railway',
+  'netlify',
+  'grafana',
+  'postman',
+  'resend',
+  'expo',
+  'deepwiki',
+  'asana',
+  'monday',
+  'clickup',
+  'airtable',
+  'intercom',
+  'calendly',
+  'gamma',
+  'fireflies',
+  'zapier',
+  'paypal',
+  'square',
+  'mixpanel',
+  'amplitude',
+  'webflow',
+  'sanity',
+  'contentful',
+  'attio',
+  'klaviyo',
+  'revenuecat',
+  'render',
+  'digitalocean',
+  'upstash',
+  'planetscale',
+  'prisma',
+  'polar',
+  'pagerduty',
+  'clickhouse',
+  'hubspot',
+  'exa',
+  'tavily',
+  'perplexity',
+  'excalidraw',
+  'buffer',
+  'ahrefs',
+]);
+
+const OAUTH_APP_PROVIDERS = new Set([
+  'github',
+  'slack',
+  'gmail',
+  'google_calendar',
+  'google_drive',
+  'google_docs',
+  'outlook',
+  'outlook_calendar',
+  'onedrive',
+  'spotify',
+]);
+
+function resolveConnectedBrand(c: ConnectionItem, meta?: CatalogItem): {
+  domain?: string;
+  simpleIconSlug?: string;
+  iconUrl?: string;
+} {
+  return resolveConnectionBrand(c, meta);
+}
+
+function getConnectionAccountInfo(conn: ConnectionItem): {
+  email: string | null;
+  handle: string | null;
+  accountName: string | null;
+  identityLabel: string | null;
+  authMethodLabel: string;
+} {
+  const meta = conn.server_metadata;
+  const rawEmail = typeof meta?.accountEmail === 'string' ? meta.accountEmail.trim() : '';
+  const fallbackDisplayEmail =
+    !rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(conn.display_name.trim())
+      ? conn.display_name.trim()
+      : '';
+  const email = rawEmail || fallbackDisplayEmail || null;
+  const rawHandle = typeof meta?.accountHandle === 'string' ? meta.accountHandle.trim() : '';
+  const handle = rawHandle ? `@${rawHandle.replace(/^@/, '')}` : null;
+  const accountName =
+    typeof meta?.accountName === 'string' && meta.accountName.trim()
+      ? meta.accountName.trim()
+      : null;
+  const identityLabel = email ?? handle ?? accountName ?? null;
+  const authMethodLabel =
+    conn.credential_kind === 'oauth_token'
+      ? 'OAuth'
+      : conn.credential_kind === 'encrypted_secret'
+        ? 'API key / token'
+        : 'Direct connection';
+  return { email, handle, accountName, identityLabel, authMethodLabel };
+}
+
+const ACTION_TITLE_CASE_MAP: Record<string, string> = {
+  gmail: 'Gmail',
+  github: 'GitHub',
+  gitlab: 'GitLab',
+  slack: 'Slack',
+  linear: 'Linear',
+  notion: 'Notion',
+  jira: 'Jira',
+  figma: 'Figma',
+  drive: 'Drive',
+  docs: 'Docs',
+  outlook: 'Outlook',
+  onedrive: 'OneDrive',
+  spotify: 'Spotify',
+  stripe: 'Stripe',
+  vercel: 'Vercel',
+  supabase: 'Supabase',
+  postgres: 'Postgres',
+  oauth: 'OAuth',
+  id: 'ID',
+  ids: 'IDs',
+  url: 'URL',
+  urls: 'URLs',
+  api: 'API',
+  pr: 'PR',
+  prs: 'PRs',
+  sql: 'SQL',
+  mcp: 'MCP',
+  html: 'HTML',
+  json: 'JSON',
+  csv: 'CSV',
+  pdf: 'PDF',
+  dns: 'DNS',
+  ssh: 'SSH',
+  ui: 'UI',
+  ai: 'AI',
+  crm: 'CRM',
+  db: 'DB',
+};
+
+function getRawToolName(storedName: string): string {
+  const idx = storedName.indexOf(':');
+  return idx > 0 ? storedName.slice(idx + 1) : storedName;
+}
+
+function formatActionTitle(storedName: string, metaTitle?: unknown): string {
+  if (typeof metaTitle === 'string' && metaTitle.trim()) {
+    return metaTitle.trim();
+  }
+  const raw = getRawToolName(storedName);
+  const spaced = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!spaced) return raw;
+  return spaced
+    .split(' ')
+    .map((word, index) => {
+      const lower = word.toLowerCase();
+      const mapped = ACTION_TITLE_CASE_MAP[lower];
+      if (mapped) return mapped;
+      if (index === 0) return lower.charAt(0).toUpperCase() + lower.slice(1);
+      return lower;
+    })
+    .join(' ');
+}
+
+function renderInlineCode(text: string): React.ReactNode {
+  const parts = text.split(/(`[^`]+`)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) => {
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="rounded border border-border/80 bg-muted/70 px-1 py-0.5 font-mono text-[11px] text-foreground"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+type ProfileAppMode = 'off' | 'read' | 'write' | 'ask' | 'allow';
+
+function getProfileAppMode(
+  scopes: string[],
+  provider: string,
+  basePreset: 'read-only' | 'balanced' | 'custom',
+  connectionId: string,
+): ProfileAppMode {
+  if (!scopes.includes('mcp:tools')) return 'off';
+  if (scopes.includes(`conn:${connectionId}:off`)) return 'off';
+  if (scopes.includes(`conn:${connectionId}:read`)) return 'read';
+  if (scopes.includes(`conn:${connectionId}:allow`)) return basePreset === 'read-only' ? 'read' : 'allow';
+  if (scopes.includes(`conn:${connectionId}:ask`)) return basePreset === 'read-only' ? 'read' : 'ask';
+  if (scopes.includes(`conn:${connectionId}:write`)) return basePreset === 'read-only' ? 'read' : 'write';
+  if (scopes.includes(`app:${provider}:off`)) return 'off';
+  if (scopes.includes(`app:${provider}:read`) || basePreset === 'read-only') return 'read';
+  if (scopes.includes(`app:${provider}:allow`)) return 'allow';
+  if (scopes.includes(`app:${provider}:ask`)) return 'ask';
+  return 'write';
+}
+
+function profileModeLabel(mode: ProfileAppMode): string {
+  if (mode === 'off') return 'Off';
+  if (mode === 'read') return 'Read';
+  if (mode === 'write') return 'Ask writes';
+  if (mode === 'ask') return 'Ask all';
+  return 'Allow';
+}
+
+type ConnectionDetailTool = {
+  id: string;
+  name: string;
+  description: string | null;
+  access_mode: string;
+  access_mode_override?: string | null;
+  approved_by_owner?: boolean;
+  metadata?: Record<string, unknown>;
+};
+
+export function ConnectionsView({
+  workspaceId,
+  workspaceSlug,
+  connections,
+  profiles = [],
+  safetyCeiling = 'none',
+  onOpenProfiles,
+  onUpdateProfile,
+  oauthCallbackUrl,
+  catalogMeta,
+  initialConnectProvider = null,
+  onConsumeInitialConnectProvider,
+  onCreate,
+  onRevoke,
+  onDiscoverMcp,
+  onDiscoverSnapshot,
+  onStartOAuth,
+  onListTools,
+  onListCatalog,
+  onUpdateTool,
+  onUpdateConnection,
+  onSyncTools,
+}: {
+  workspaceId?: string;
+  workspaceSlug?: string;
+  connections: ConnectionItem[];
+  profiles?: PermissionProfileItem[];
+  safetyCeiling?: 'none' | 'ask_writes' | 'read_only';
+  onOpenProfiles?: () => void;
+  onUpdateProfile?: (
+    id: string,
+    input: {
+      basePreset?: 'read-only' | 'balanced' | 'custom';
+      allowedScopes?: string[];
+    },
+  ) => Promise<void>;
+  oauthCallbackUrl?: string;
+  initialConnectProvider?: ConnectorProvider | null;
+  onConsumeInitialConnectProvider?: () => void;
+  catalogMeta?: Array<{
+    provider: string;
+    authMode: string;
+    defaultMcpUrl?: string;
+    oauthConfigured?: boolean;
+    oauthSource?: 'env' | 'workspace' | null;
+    oauthSetupUrl?: string;
+    oauthGroup?: string;
+  }>;
+  onCreate: (input: {
+    provider: ConnectorProvider;
+    displayName: string;
+    baseUrl?: string;
+    secretValue?: string;
+    allowedResources: string[];
+  }) => Promise<{ connectionId?: string } | void>;
+  onRevoke: (id: string) => Promise<void>;
+  onDiscoverMcp?: (input: {
+    id: string;
+    name: string;
+    url: string;
+  }) => Promise<Array<{ name: string; description?: string }>>;
+  onDiscoverSnapshot?: (input: {
+    id: string;
+    name: string;
+    url: string;
+  }) => Promise<{
+    tools: Array<{ name: string; description?: string }>;
+    resources?: Array<{ uri: string; name: string; title?: string; mimeType?: string }>;
+    prompts?: Array<{ name: string; title?: string; description?: string }>;
+    serverInfo?: { serverName?: string; title?: string; version?: string; iconUrl?: string };
+  }>;
+  onStartOAuth?: (input: {
+    provider: string;
+    connectionId?: string;
+    displayName?: string;
+    mcpUrl?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }) => Promise<{
+    requiresAuth?: boolean;
+    authorizeUrl?: string;
+    connected?: boolean;
+    reconnected?: boolean;
+    connectionId?: string;
+    toolsCount?: number;
+  }>;
+  onListTools?: (connectionId: string) => Promise<ConnectionDetailTool[]>;
+  onListCatalog?: (connectionId: string) => Promise<{
+    tools: ConnectionDetailTool[];
+    resources: Array<{ id: string; uri: string; name: string; title: string | null; description: string | null; mime_type: string | null }>;
+    prompts: Array<{ id: string; name: string; title: string | null; description: string | null }>;
+  }>;
+  onUpdateTool?: (
+    connectionId: string,
+    toolId: string,
+    input: { accessMode?: 'read' | 'write' | null; enabled?: boolean },
+  ) => Promise<{ id: string; access_mode: string; access_mode_override?: string | null; approved_by_owner?: boolean }>;
+  onUpdateConnection?: (
+    connectionId: string,
+    input: { displayName?: string; allowedResources?: string[]; secretValue?: string },
+  ) => Promise<void>;
+  onSyncTools?: (
+    connectionId: string,
+  ) => Promise<{ toolsCount: number; tools: Array<{ name: string; description?: string }> }>;
+}) {
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState<
+    'all' | 'connected' | 'developer' | 'data' | 'productivity' | 'security' | 'custom'
+  >('all');
+  const [showAllCatalog, setShowAllCatalog] = useState(false);
+  const [modalItem, setModalItem] = useState<CatalogItem | null>(null);
+  const [distributeTarget, setDistributeTarget] = useState<string | null>(null);
+  const [toolsSheet, setToolsSheet] = useState<{
+    title: string;
+    tools: Array<{ id: string; name: string; description: string | null; access_mode: string }>;
+  } | null>(null);
+  const [detailsConn, setDetailsConn] = useState<ConnectionItem | null>(null);
+  const [detailsTools, setDetailsTools] = useState<ConnectionDetailTool[]>([]);
+  const [detailsResources, setDetailsResources] = useState<Array<{ id: string; uri: string; name: string; title: string | null; description: string | null; mime_type: string | null }>>([]);
+  const [detailsPrompts, setDetailsPrompts] = useState<Array<{ id: string; name: string; title: string | null; description: string | null }>>([]);
+  const [loadingDetailsTools, setLoadingDetailsTools] = useState(false);
+  const [syncingTools, setSyncingTools] = useState(false);
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editResources, setEditResources] = useState('');
+  const [savingDetails, setSavingDetails] = useState(false);
+  const [detailsMsg, setDetailsMsg] = useState<string | null>(null);
+  const [showAccountSettings, setShowAccountSettings] = useState(false);
+  const [showTechDetails, setShowTechDetails] = useState(false);
+  const [toolSearch, setToolSearch] = useState('');
+  const [expandedToolId, setExpandedToolId] = useState<string | null>(null);
+  const [editingToolTypeId, setEditingToolTypeId] = useState<string | null>(null);
+  const [updatingToolId, setUpdatingToolId] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectError, setReconnectError] = useState<string | null>(null);
+  const [reconnectAuthUrl, setReconnectAuthUrl] = useState<string | null>(null);
+  const [showSecretReconnect, setShowSecretReconnect] = useState(false);
+  const [reconnectSecretInput, setReconnectSecretInput] = useState('');
+  const [showMoreConnectOptions, setShowMoreConnectOptions] = useState(false);
+  const [confirmRevokeConn, setConfirmRevokeConn] = useState<ConnectionItem | null>(null);
+  const [profileGrantTarget, setProfileGrantTarget] = useState<{
+    id: string;
+    provider: string;
+    displayName: string;
+    isNewConnection: boolean;
+  } | null>(null);
+  const [profileGrantModes, setProfileGrantModes] = useState<Record<string, ProfileAppMode>>({});
+  const [savingProfileGrants, setSavingProfileGrants] = useState(false);
+  const [profileGrantError, setProfileGrantError] = useState<string | null>(null);
+
+  const [displayName, setDisplayName] = useState('');
+  const [resourceInput, setResourceInput] = useState('');
+  const [baseUrlInput, setBaseUrlInput] = useState('');
+  const [secretTokenInput, setSecretTokenInput] = useState('');
+  const [oauthClientId, setOauthClientId] = useState('');
+  const [oauthClientSecret, setOauthClientSecret] = useState('');
+  const [showOauthAppInputs, setShowOauthAppInputs] = useState(false);
+  const [connectTab, setConnectTab] = useState<'oauth' | 'token'>('oauth');
+  const [pendingAuthorizeUrl, setPendingAuthorizeUrl] = useState<string | null>(null);
+  const [discoveredTools, setDiscoveredTools] = useState<Array<{ name: string; description?: string }> | null>(null);
+  const [discoveredMeta, setDiscoveredMeta] = useState<{
+    resourcesCount: number;
+    promptsCount: number;
+    hasUiApps: boolean;
+    serverTitle?: string;
+    iconUrl?: string;
+  } | null>(null);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [startingOAuth, setStartingOAuth] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const resolvedCallbackUrl =
+    oauthCallbackUrl || `${getApiBase().replace(/\/+$/, '')}/v1/connections/oauth/callback`;
+
+  const activeByProvider = useMemo(() => {
+    const map = new Map<string, ConnectionItem[]>();
+    for (const c of connections) {
+      if (c.status !== 'active') continue;
+      const list = map.get(c.provider) ?? [];
+      list.push(c);
+      map.set(c.provider, list);
+    }
+    return map;
+  }, [connections]);
+
+  const filteredCatalog = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return CATALOG.filter((item) => {
+      const isConnected = activeByProvider.has(item.provider);
+      if (category === 'connected' && !isConnected) return false;
+      if (category !== 'all' && category !== 'connected' && item.category !== category) return false;
+      if (!q) return true;
+      return item.name.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q);
+    });
+  }, [search, category, activeByProvider]);
+
+  function openConnectModal(item: CatalogItem, suggestedSuffix?: string) {
+    setModalItem(item);
+    const existingCount = (activeByProvider.get(item.provider) ?? []).length;
+    setDisplayName(
+      suggestedSuffix
+        ? `${item.name} (${suggestedSuffix})`
+        : existingCount > 0
+          ? `${item.name} (${existingCount + 1})`
+          : item.name,
+    );
+    const meta = catalogMeta?.find((m) => m.provider === item.provider);
+    const effectiveAuthMode =
+      meta?.authMode ??
+      (DIRECT_MCP_PROVIDERS.has(item.provider)
+        ? 'oauth_mcp'
+        : OAUTH_APP_PROVIDERS.has(item.provider)
+          ? 'oauth_app'
+          : 'remote_mcp');
+    setResourceInput('');
+    setBaseUrlInput(meta?.defaultMcpUrl ?? '');
+    setSecretTokenInput('');
+    setOauthClientId('');
+    setOauthClientSecret('');
+    setPendingAuthorizeUrl(null);
+    setShowOauthAppInputs(effectiveAuthMode === 'oauth_app' && !meta?.oauthConfigured);
+    setConnectTab('oauth');
+    setShowMoreConnectOptions(false);
+    setDiscoveredTools(null);
+    setDiscoveredMeta(null);
+    setDiscoverError(null);
+    setOauthError(null);
+  }
+
+  useEffect(() => {
+    if (!initialConnectProvider) return;
+    const item = CATALOG.find((c) => c.provider === initialConnectProvider);
+    if (item) {
+      openConnectModal(item);
+    }
+    onConsumeInitialConnectProvider?.();
+  }, [initialConnectProvider, onConsumeInitialConnectProvider]);
+
+  async function refreshDetailsCatalog(connId: string) {
+    if (!onListCatalog && !onListTools) return;
+    setLoadingDetailsTools(true);
+    try {
+      if (onListCatalog) {
+        const cat = await onListCatalog(connId);
+        setDetailsTools(cat.tools ?? []);
+        setDetailsResources(cat.resources ?? []);
+        setDetailsPrompts(cat.prompts ?? []);
+      } else if (onListTools) {
+        const tools = await onListTools(connId);
+        setDetailsTools(tools);
+      }
+    } catch {
+      setDetailsTools([]);
+    } finally {
+      setLoadingDetailsTools(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!detailsConn) return;
+    const latest = connections.find((c) => c.id === detailsConn.id);
+    if (!latest) return;
+    setDetailsConn(latest);
+  }, [connections, detailsConn?.id]);
+
+  function openProfileGrantModal(
+    target: { id: string; provider: string; displayName: string },
+    isNewConnection: boolean,
+  ) {
+    const initial: Record<string, ProfileAppMode> = {};
+    for (const p of profiles) {
+      initial[p.id] = isNewConnection
+        ? 'off'
+        : getProfileAppMode(p.allowed_scopes ?? [], target.provider, p.base_preset, target.id);
+    }
+    setProfileGrantModes(initial);
+    setProfileGrantError(null);
+    setProfileGrantTarget({ ...target, isNewConnection });
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const connId = detailsConn?.id ?? null;
+    const onMsg = (ev: MessageEvent) => {
+      if (
+        ev.data &&
+        typeof ev.data === 'object' &&
+        (ev.data as { type?: string; ok?: boolean; connectionId?: string }).type === 'glassgate:oauth_connected'
+      ) {
+        const d = ev.data as {
+          ok?: boolean;
+          message?: string;
+          connectionId?: string;
+          provider?: string;
+          displayName?: string;
+          reconnected?: boolean;
+        };
+        if (connId) {
+          if (d.ok) {
+            setReconnectAuthUrl(null);
+            setReconnectError(null);
+            if (d.message) setDetailsMsg(d.message);
+            void refreshDetailsCatalog(connId);
+          } else if (d.message) {
+            setReconnectError(d.message);
+          }
+          return;
+        }
+        if (d.ok && !d.reconnected && d.connectionId) {
+          openProfileGrantModal(
+            {
+              id: d.connectionId,
+              provider: d.provider ?? '',
+              displayName: d.displayName ?? d.provider ?? 'Connected App',
+            },
+            true,
+          );
+        }
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [detailsConn?.id, profiles]);
+
+  async function openDetailsSheet(conn: ConnectionItem) {
+    setDetailsConn(conn);
+    setEditDisplayName(conn.display_name);
+    setEditResources(conn.allowed_resources.join(', '));
+    setDetailsMsg(null);
+    setReconnectError(null);
+    setReconnectAuthUrl(null);
+    setShowSecretReconnect(false);
+    setReconnectSecretInput('');
+    setShowAccountSettings(false);
+    setShowTechDetails(false);
+    setToolSearch('');
+    setExpandedToolId(null);
+    setEditingToolTypeId(null);
+    setDetailsTools([]);
+    setDetailsResources([]);
+    setDetailsPrompts([]);
+    await refreshDetailsCatalog(conn.id);
+  }
+
+  const activeConnections = useMemo(
+    () => connections.filter((c) => c.status === 'active'),
+    [connections],
+  );
+
+  const displayedCatalog = useMemo(() => {
+    if (showAllCatalog || search.trim() || category !== 'all') return filteredCatalog;
+    return filteredCatalog.slice(0, 8);
+  }, [filteredCatalog, showAllCatalog, search, category]);
+
+  return (
+    <section className="flex flex-col gap-6">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">Connected Apps</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Connect your apps once and control what each agent can access.
+          </p>
+        </div>
+        <Button
+          variant="default"
+          size="default"
+          className="h-9 shrink-0 self-start sm:self-auto"
+          onClick={() => openConnectModal(CATALOG.find((c) => c.provider === 'remote_mcp')!)}
+        >
+          <Plug className="size-4" />
+          Add custom app
+        </Button>
+      </div>
+
+      {/* Connected Accounts Table */}
+      {activeConnections.length > 0 && (
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center gap-2">
+            <CountPill
+              filtered={activeConnections.length}
+              total={activeConnections.length}
+              singular="connected app"
+              plural="connected apps"
+            />
+          </div>
+
+          <div className="w-full">
+            <div className="hidden md:grid md:grid-cols-[minmax(200px,1.8fr)_120px_minmax(140px,1.2fr)_120px_40px] items-center gap-4 border-b border-border py-2.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+              <div>App</div>
+              <div>Actions</div>
+              <div>Scope</div>
+              <div>Status</div>
+              <div className="text-right">
+                <span className="sr-only">Manage</span>
+              </div>
+            </div>
+
+            <div className="divide-y divide-border/70 border-t border-border md:border-t-0">
+              {activeConnections.map((c) => {
+                const meta = CATALOG.find((m) => m.provider.toLowerCase() === c.provider.toLowerCase());
+                const resolvedBrand = resolveConnectedBrand(c, meta);
+                const isLocalToolless = c.provider === 'filesystem';
+                const needsReconnect = Boolean(
+                  c.upstream_revocation_status && c.upstream_revocation_status !== 'not_revoked',
+                );
+                const hasWarning = needsReconnect || (!isLocalToolless && (c.tool_count ?? 0) === 0);
+                const scopeText =
+                  c.allowed_resources.length > 0 && !c.allowed_resources[0]?.startsWith('http')
+                    ? c.allowed_resources.join(', ')
+                    : null;
+                const enabledProfiles = profiles.filter(
+                  (p) => getProfileAppMode(p.allowed_scopes ?? [], c.provider, p.base_preset, c.id) !== 'off',
+                );
+                const needsProfileAssignment =
+                  profiles.length > 0 && enabledProfiles.length === 0 && Boolean(onUpdateProfile);
+
+                return (
+                  <div
+                    key={c.id}
+                    className="relative grid grid-cols-1 gap-2 py-3.5 transition-colors hover:bg-muted/35 md:grid-cols-[minmax(200px,1.8fr)_120px_minmax(140px,1.2fr)_120px_40px] md:items-center md:gap-4"
+                  >
+                    <div className="flex items-start gap-3 min-w-0 pr-10 md:pr-0">
+                      <button
+                        type="button"
+                        onClick={() => openDetailsSheet(c)}
+                        className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-white/95 dark:bg-muted/60 p-1.5 cursor-pointer"
+                        aria-label={`Manage ${c.display_name}`}
+                      >
+                        <BrandIcon
+                          name={c.display_name}
+                          domain={resolvedBrand.domain}
+                          simpleIconSlug={resolvedBrand.simpleIconSlug}
+                          iconUrl={resolvedBrand.iconUrl}
+                          fallbackIcon={meta?.fallbackIcon ?? <Plug className="size-4" />}
+                          className="size-4"
+                        />
+                      </button>
+                      <div className="min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() => openDetailsSheet(c)}
+                          className="block max-w-full text-left cursor-pointer"
+                        >
+                          <div className="text-sm font-semibold text-foreground truncate hover:underline">
+                            {c.display_name}
+                          </div>
+                          <div className="text-xs text-muted-foreground truncate">
+                            {(() => {
+                              const accInfo = getConnectionAccountInfo(c);
+                              const providerLabel = meta?.name ?? c.provider;
+                              return accInfo.identityLabel && accInfo.identityLabel !== c.display_name
+                                ? `${providerLabel} · ${accInfo.identityLabel}`
+                                : providerLabel;
+                            })()}
+                          </div>
+                        </button>
+                        {(needsReconnect || hasWarning || needsProfileAssignment) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            {needsReconnect ? (
+                              <RowTag tone="warning">Session expired · Reconnect</RowTag>
+                            ) : hasWarning ? (
+                              <RowTag tone="warning">No actions synced</RowTag>
+                            ) : null}
+                            {needsProfileAssignment && (
+                              <>
+                                <RowTag tone="warning">Not in any profile</RowTag>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openProfileGrantModal(
+                                      { id: c.id, provider: c.provider, displayName: c.display_name },
+                                      false,
+                                    )
+                                  }
+                                  className="text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                                >
+                                  Add to profile
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pl-11 md:contents">
+                      <div className="text-xs text-foreground tabular-nums">
+                        {typeof c.tool_count === 'number' && c.tool_count > 0
+                          ? `${c.tool_count} ${c.tool_count === 1 ? 'action' : 'actions'}`
+                          : isLocalToolless
+                            ? 'Local'
+                            : '0 actions'}
+                      </div>
+
+                      <div className="min-w-0 text-xs text-muted-foreground truncate" title={scopeText ?? 'Full access'}>
+                        {scopeText ?? 'All resources'}
+                      </div>
+
+                      <div>
+                        <LastSeenIndicator
+                          state={hasWarning ? 'warning' : 'connected'}
+                          label={needsReconnect ? 'Needs reconnect' : hasWarning ? 'Needs sync' : 'Connected'}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="absolute right-0 top-3.5 md:static md:flex md:justify-end">
+                      <RowMenu
+                        ariaLabel={`Actions for ${c.display_name}`}
+                        className="border-transparent bg-transparent hover:border-border hover:bg-muted"
+                        items={[
+                          {
+                            label: 'Manage app',
+                            icon: <Store />,
+                            onSelect: () => void openDetailsSheet(c),
+                          },
+                          ...(onUpdateProfile && profiles.length > 0
+                            ? [
+                                {
+                                  label: 'Profile access',
+                                  icon: <ShieldCheck />,
+                                  onSelect: () =>
+                                    openProfileGrantModal(
+                                      { id: c.id, provider: c.provider, displayName: c.display_name },
+                                      false,
+                                    ),
+                                },
+                              ]
+                            : []),
+                          ...(onSyncTools && !isLocalToolless
+                            ? [
+                                {
+                                  label: 'Re-sync actions',
+                                  icon: <RefreshCw />,
+                                  onSelect: () => void onSyncTools(c.id),
+                                },
+                              ]
+                            : []),
+                          {
+                            label: 'Disconnect',
+                            icon: <Plug />,
+                            destructive: true,
+                            separatorBefore: true,
+                            onSelect: () => setConfirmRevokeConn(c),
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Integrations Directory */}
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+          <ResourceSearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="Search Slack, Notion, Gmail, Figma, GitHub..."
+            ariaLabel="Search integrations"
+            className="sm:max-w-md"
+          />
+
+          <TabsList className="self-start sm:self-auto">
+            <TabsTrigger active={category === 'all'} onClick={() => setCategory('all')}>
+              All ({CATALOG.length})
+            </TabsTrigger>
+            <TabsTrigger active={category === 'connected'} onClick={() => setCategory('connected')}>
+              Connected ({activeByProvider.size})
+            </TabsTrigger>
+            <TabsTrigger active={category === 'developer'} onClick={() => setCategory('developer')}>
+              Developer
+            </TabsTrigger>
+            <TabsTrigger active={category === 'data'} onClick={() => setCategory('data')}>
+              Data &amp; AI
+            </TabsTrigger>
+            <TabsTrigger active={category === 'productivity'} onClick={() => setCategory('productivity')}>
+              Productivity
+            </TabsTrigger>
+          </TabsList>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <CountPill
+            filtered={filteredCatalog.length}
+            total={CATALOG.length}
+            singular="integration"
+            plural="integrations"
+            isFiltered={Boolean(search.trim() || category !== 'all')}
+          />
+        </div>
+
+        <div className="border-t border-border">
+          <div className="grid grid-cols-1 md:grid-cols-2">
+            {displayedCatalog.map((item, idx) => {
+              const activeList = activeByProvider.get(item.provider) ?? [];
+              const connected = activeList.length > 0;
+              return (
+                <div
+                  key={item.provider}
+                  className={`flex items-center justify-between gap-3 py-3.5 transition-colors hover:bg-muted/35 border-b border-border/70 ${
+                    idx % 2 === 0 ? 'md:pr-5 md:border-r md:border-border/70' : 'md:pl-5'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-white/95 dark:bg-muted/60 text-foreground p-1.5">
+                      <BrandIcon
+                        name={item.name}
+                        domain={item.domain}
+                        simpleIconSlug={item.simpleIconSlug}
+                        fallbackIcon={item.fallbackIcon}
+                        className="size-4"
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-medium truncate">{item.name}</span>
+                        {connected && <RowTag tone="neutral">Connected</RowTag>}
+                      </div>
+                      <div className="text-xs text-muted-foreground truncate">{item.subtitle}</div>
+                      {connected && (activeList.length > 1 || activeList[0]?.display_name !== item.name) && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {activeList.map((conn) => (
+                            <RowTag
+                              key={conn.id}
+                              tone="neutral"
+                              onClick={() => openDetailsSheet(conn)}
+                            >
+                              <span className="truncate max-w-[130px]">{conn.display_name}</span>
+                              {typeof conn.tool_count === 'number' && conn.tool_count > 0 && (
+                                <span className="opacity-70">· {conn.tool_count}</span>
+                              )}
+                            </RowTag>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {connected ? (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            const first = activeList[0];
+                            if (first) openDetailsSheet(first);
+                          }}
+                          className="h-7 px-2.5 text-xs"
+                        >
+                          Manage
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openConnectModal(item)}
+                          className="h-7 px-2.5 text-xs"
+                        >
+                          Add
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => openConnectModal(item)}
+                        className="h-7 px-3 text-xs"
+                      >
+                        Connect
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {!search.trim() && category === 'all' && filteredCatalog.length > 8 && (
+            <div className="flex items-center justify-center py-3">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-xs text-muted-foreground"
+                onClick={() => setShowAllCatalog((v) => !v)}
+              >
+                {showAllCatalog ? 'Show fewer apps' : `Browse all ${filteredCatalog.length} integrations`}
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Connected accounts are shown cleanly at the top */}
+
+      {/* Connect App Modal — minimal Glassgate OAuth design with 1-click flow & collapsible options */}
+      <Dialog
+        open={Boolean(modalItem)}
+        className="max-w-[464px] rounded-[24px] p-0 max-h-[90dvh] overflow-y-auto"
+        onOpenChange={(v) => {
+          if (!v) setModalItem(null);
+        }}
+      >
+        {modalItem && (() => {
+          const serverMeta = catalogMeta?.find((m) => m.provider === modalItem.provider);
+          const effectiveAuthMode =
+            serverMeta?.authMode ??
+            (DIRECT_MCP_PROVIDERS.has(modalItem.provider)
+              ? 'oauth_mcp'
+              : OAUTH_APP_PROVIDERS.has(modalItem.provider)
+                ? 'oauth_app'
+                : 'remote_mcp');
+          const isDirectOAuth = effectiveAuthMode === 'oauth_mcp';
+          const isOAuthApp = effectiveAuthMode === 'oauth_app';
+          const isCustomUrlProvider = !isDirectOAuth && !isOAuthApp;
+          const needsManualUrl = isCustomUrlProvider;
+          const defaultProviderUrl = serverMeta?.defaultMcpUrl ?? '';
+          const urlPlaceholder =
+            modalItem.provider === 'n8n'
+              ? 'https://your-instance.app.n8n.cloud/mcp-server/http'
+              : modalItem.provider === 'wordpress'
+                ? 'https://yoursite.com/wp-json/mcp/mcp-adapter-default-server'
+                : 'https://mcp.example.com/mcp';
+          const needsOneTimeOAuthSetup = isOAuthApp && !serverMeta?.oauthConfigured;
+          const isOpenPublicMcp =
+            modalItem.provider === 'context7' ||
+            modalItem.provider === 'deepwiki';
+
+          async function triggerOAuthConnect() {
+            if (!onStartOAuth || !modalItem) return;
+            setStartingOAuth(true);
+            setOauthError(null);
+            setPendingAuthorizeUrl(null);
+            const mightOpenPopup = !isOpenPublicMcp;
+            const chosenDisplayName = displayName.trim() || modalItem.name;
+            const popupUrl = `/oauth/connect?provider=${encodeURIComponent(modalItem.provider)}&name=${encodeURIComponent(chosenDisplayName)}&state=connecting`;
+            const popup = mightOpenPopup
+              ? window.open(popupUrl, 'glassgate_oauth', 'width=480,height=660')
+              : null;
+            try {
+              const customMcpUrl = needsManualUrl
+                ? baseUrlInput.trim()
+                : baseUrlInput.trim() && baseUrlInput.trim() !== defaultProviderUrl
+                  ? baseUrlInput.trim()
+                  : undefined;
+              const res = await onStartOAuth({
+                provider: modalItem.provider,
+                displayName: chosenDisplayName,
+                mcpUrl: customMcpUrl,
+                clientId: oauthClientId.trim() || undefined,
+                clientSecret: oauthClientSecret.trim() || undefined,
+              });
+              if (res.requiresAuth && res.authorizeUrl) {
+                if (popup && !popup.closed) {
+                  popup.location.href = res.authorizeUrl;
+                  popup.focus();
+                  setModalItem(null);
+                } else {
+                  setPendingAuthorizeUrl(res.authorizeUrl);
+                }
+              } else if (res.connected) {
+                popup?.close();
+                setModalItem(null);
+                if (!res.reconnected && res.connectionId) {
+                  openProfileGrantModal(
+                    {
+                      id: res.connectionId,
+                      provider: modalItem.provider,
+                      displayName: chosenDisplayName,
+                    },
+                    true,
+                  );
+                }
+              } else {
+                popup?.close();
+              }
+            } catch (err) {
+              popup?.close();
+              setOauthError(err instanceof Error ? err.message : 'Sign-in failed');
+              setShowOauthAppInputs(true);
+            } finally {
+              setStartingOAuth(false);
+            }
+          }
+
+          const isRemoteMcp = modalItem.provider === 'remote_mcp';
+          const shortName = isRemoteMcp ? 'Custom App' : modalItem.name;
+
+          const showFormSubmit =
+            (needsOneTimeOAuthSetup && connectTab === 'token') ||
+            (!needsOneTimeOAuthSetup &&
+              (Boolean(secretTokenInput.trim()) || (needsManualUrl && Boolean(baseUrlInput.trim()))));
+
+          const showOAuthAction =
+            Boolean(onStartOAuth) &&
+            (!needsOneTimeOAuthSetup || connectTab === 'oauth');
+
+          return (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setSaving(true);
+                setOauthError(null);
+                try {
+                  const chosenName = displayName.trim() || shortName;
+                  const chosenUrl = baseUrlInput.trim() || defaultProviderUrl || undefined;
+                  const created = await onCreate({
+                    provider: modalItem.provider,
+                    displayName: chosenName,
+                    baseUrl: chosenUrl,
+                    secretValue: secretTokenInput.trim() || undefined,
+                    allowedResources: resourceInput
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  });
+                  setModalItem(null);
+                  if (created && typeof created === 'object' && created.connectionId) {
+                    openProfileGrantModal(
+                      {
+                        id: created.connectionId,
+                        provider: modalItem.provider,
+                        displayName: chosenName,
+                      },
+                      true,
+                    );
+                  }
+                } catch (err) {
+                  setOauthError(err instanceof Error ? err.message : 'Unable to connect app');
+                } finally {
+                  setSaving(false);
+                }
+              }}
+              className="flex flex-col"
+            >
+              <OAuthHero
+                compact
+                leftTile={<OAuthGlassgateTile size="md" />}
+                rightTile={
+                  <OAuthIconTile size="md">
+                    <BrandIcon
+                      name={shortName}
+                      domain={modalItem.domain}
+                      simpleIconSlug={modalItem.simpleIconSlug}
+                      fallbackIcon={modalItem.fallbackIcon}
+                      className="size-6"
+                    />
+                  </OAuthIconTile>
+                }
+                status={startingOAuth || saving ? 'connecting' : oauthError ? 'error' : 'idle'}
+                title={
+                  startingOAuth
+                    ? isRemoteMcp
+                      ? 'Connecting...'
+                      : `Connecting ${shortName}`
+                    : isRemoteMcp
+                      ? 'Connect custom app'
+                      : `Connect ${shortName}`
+                }
+                subtitle={
+                  startingOAuth
+                    ? isRemoteMcp
+                      ? 'Taking you to authenticate...'
+                      : `Taking you to ${shortName} to authenticate...`
+                    : isRemoteMcp
+                        ? 'Enter an app URL to connect.'
+                        : needsManualUrl
+                          ? `Enter your ${shortName} URL to connect.`
+                          : needsOneTimeOAuthSetup
+                            ? `Link a ${shortName} OAuth app once, or paste a token.`
+                            : isOpenPublicMcp
+                              ? `One-click connection to ${shortName}.`
+                              : `Sign in once to use ${shortName} with your agents.`
+                }
+              />
+
+              <div className="px-6 pb-5 flex flex-col gap-3.5">
+                {needsManualUrl && (
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="conn-url" className="text-xs text-muted-foreground">
+                      Server URL
+                    </Label>
+                    <div className="flex gap-2">
+                      <Input
+                        id="conn-url"
+                        type="url"
+                        value={baseUrlInput}
+                        onChange={(e) => setBaseUrlInput(e.target.value)}
+                        placeholder={urlPlaceholder}
+                        className="h-9 rounded-xl font-mono text-xs flex-1"
+                      />
+                      {(onDiscoverSnapshot || onDiscoverMcp) && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-9 rounded-xl px-3"
+                          disabled={discovering || !baseUrlInput.trim()}
+                          onClick={async () => {
+                            setDiscovering(true);
+                            setDiscoverError(null);
+                            try {
+                              const input = {
+                                id: displayName.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-') || 'custom-app',
+                                name: displayName.trim() || 'Custom App',
+                                url: baseUrlInput.trim(),
+                              };
+                              if (onDiscoverSnapshot) {
+                                const snap = await onDiscoverSnapshot(input);
+                                setDiscoveredTools(snap.tools ?? []);
+                                const resList = snap.resources ?? [];
+                                const promptList = snap.prompts ?? [];
+                                const srvTitle = snap.serverInfo?.title ?? snap.serverInfo?.serverName;
+                                setDiscoveredMeta({
+                                  resourcesCount: resList.length,
+                                  promptsCount: promptList.length,
+                                  hasUiApps: resList.some((r) => r.uri.startsWith('ui://')),
+                                  serverTitle: srvTitle,
+                                  iconUrl: snap.serverInfo?.iconUrl,
+                                });
+                                if (
+                                  srvTitle &&
+                                  (!displayName.trim() ||
+                                    displayName === 'Custom App' ||
+                                    displayName.startsWith('Custom App (') ||
+                                    displayName === 'Custom App / Server' ||
+                                    displayName.startsWith('Custom App / Server ('))
+                                ) {
+                                  setDisplayName(srvTitle);
+                                }
+                              } else if (onDiscoverMcp) {
+                                const tools = await onDiscoverMcp(input);
+                                setDiscoveredTools(tools);
+                                setDiscoveredMeta(null);
+                              }
+                            } catch (err) {
+                              setDiscoverError(err instanceof Error ? err.message : 'Check failed');
+                              setDiscoveredTools(null);
+                              setDiscoveredMeta(null);
+                            } finally {
+                              setDiscovering(false);
+                            }
+                          }}
+                        >
+                          {discovering ? 'Checking...' : 'Check'}
+                        </Button>
+                      )}
+                    </div>
+                    {discoverError && <OAuthErrorBox>{discoverError}</OAuthErrorBox>}
+                    {discoveredTools && (
+                      <div className="rounded-xl border border-border/80 bg-muted/35 p-3 text-xs flex flex-col gap-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                          <span>
+                            {discoveredMeta?.serverTitle ? `${discoveredMeta.serverTitle} · ` : ''}
+                            {discoveredTools.length} actions found
+                          </span>
+                          {discoveredMeta?.hasUiApps && (
+                            <Badge variant="secondary" className="text-[10px]">
+                              Interactive UI
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                          {discoveredTools.map((t) => (
+                            <Badge key={t.name} variant="outline" className="text-[11px]">
+                              {t.name}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {needsOneTimeOAuthSetup && onStartOAuth && (
+                  <TabsList className="grid w-full grid-cols-2 rounded-xl">
+                    <TabsTrigger
+                      type="button"
+                      active={connectTab === 'oauth'}
+                      onClick={() => setConnectTab('oauth')}
+                    >
+                      Sign in with App
+                    </TabsTrigger>
+                    <TabsTrigger
+                      type="button"
+                      active={connectTab === 'token'}
+                      onClick={() => setConnectTab('token')}
+                    >
+                      Paste Token
+                    </TabsTrigger>
+                  </TabsList>
+                )}
+
+                {showOAuthAction && needsOneTimeOAuthSetup && (
+                  <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-muted/25 p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        1. Create or open your {modalItem.name} app
+                      </span>
+                      {serverMeta?.oauthSetupUrl && (
+                        <a
+                          href={serverMeta.oauthSetupUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs font-medium text-primary hover:underline shrink-0"
+                        >
+                          Open Console ↗
+                        </a>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-background px-2.5 py-1.5">
+                      <span className="text-[11px] text-muted-foreground shrink-0">Redirect</span>
+                      <code className="flex-1 truncate font-mono text-[11px] text-foreground select-all">
+                        {resolvedCallbackUrl}
+                      </code>
+                      <CopyButton value={resolvedCallbackUrl} label="Copy" />
+                    </div>
+
+                    {serverMeta?.oauthGroup === 'microsoft' && (
+                      <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                        <li>
+                          In Azure / Entra ID, pick <strong className="text-foreground">Accounts in any organizational directory and personal Microsoft accounts</strong>, set Redirect URI type to <strong className="text-foreground">Web</strong>, paste the Redirect URL above, and click <strong className="text-foreground">Register</strong>.
+                        </li>
+                        <li>
+                          On the app&apos;s <strong className="text-foreground">Overview</strong> page, copy <strong className="text-foreground">Application (client) ID</strong> → paste into <strong className="text-foreground">Client ID</strong> below.
+                        </li>
+                        <li>
+                          Open <strong className="text-foreground">Manage → Certificates &amp; secrets → Client secrets → New client secret</strong>, then copy the <strong className="text-foreground">Value</strong> column <em>(not Secret ID)</em> → paste into <strong className="text-foreground">Client Secret</strong> below.
+                        </li>
+                      </ol>
+                    )}
+
+                    {serverMeta?.oauthGroup === 'google' && (
+                      <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                        <li>
+                          In Google Cloud, create an OAuth <strong className="text-foreground">Web application</strong> client and add the Redirect URL above under <strong className="text-foreground">Authorized redirect URIs</strong>.
+                        </li>
+                        <li>
+                          Copy the generated <strong className="text-foreground">Client ID</strong> and <strong className="text-foreground">Client Secret</strong> below.
+                        </li>
+                      </ol>
+                    )}
+
+                    {modalItem.provider === 'github' && (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Set <strong className="text-foreground">Authorization callback URL</strong> to the Redirect URL above, register the OAuth App, then generate a <strong className="text-foreground">Client Secret</strong> and paste both below.
+                      </p>
+                    )}
+
+                    {modalItem.provider === 'slack' && (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Add the Redirect URL above under <strong className="text-foreground">OAuth &amp; Permissions</strong>, then copy <strong className="text-foreground">Client ID</strong> and <strong className="text-foreground">Client Secret</strong> from <strong className="text-foreground">Basic Information</strong>.
+                      </p>
+                    )}
+
+                    <div className="flex flex-col gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        {serverMeta?.oauthGroup === 'microsoft' ? '2. Paste Application (client) ID & Secret Value' : '2. Paste app credentials'}
+                      </span>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <Input
+                          value={oauthClientId}
+                          onChange={(e) => setOauthClientId(e.target.value)}
+                          placeholder={
+                            serverMeta?.oauthGroup === 'microsoft'
+                              ? 'Application (client) ID'
+                              : 'Client ID'
+                          }
+                          className="h-9 rounded-xl text-xs font-mono"
+                        />
+                        <Input
+                          type="password"
+                          value={oauthClientSecret}
+                          onChange={(e) => setOauthClientSecret(e.target.value)}
+                          placeholder={
+                            modalItem.provider === 'spotify'
+                              ? 'Client Secret (optional)'
+                              : serverMeta?.oauthGroup === 'microsoft'
+                                ? 'Client Secret Value (not Secret ID)'
+                                : 'Client Secret (if required)'
+                          }
+                          className="h-9 rounded-xl text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-muted-foreground text-center">
+                      {serverMeta?.oauthGroup === 'google'
+                        ? 'Saved once — Gmail, Calendar, Drive & Docs become 1-click.'
+                        : serverMeta?.oauthGroup === 'microsoft'
+                          ? 'Saved once — Outlook, Calendar & OneDrive become 1-click.'
+                          : `Saved once — future ${modalItem.name} sign-ins become 1-click.`}
+                    </p>
+                  </div>
+                )}
+
+                {showOAuthAction && !needsOneTimeOAuthSetup && showOauthAppInputs && (
+                  <div className="flex flex-col gap-2 rounded-2xl border border-border/80 bg-muted/25 p-3.5">
+                    <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-background px-2.5 py-1.5">
+                      <span className="text-[11px] text-muted-foreground shrink-0">Redirect</span>
+                      <code className="flex-1 truncate font-mono text-[11px] select-all">
+                        {resolvedCallbackUrl}
+                      </code>
+                      <CopyButton value={resolvedCallbackUrl} label="Copy" />
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <Input
+                        value={oauthClientId}
+                        onChange={(e) => setOauthClientId(e.target.value)}
+                        placeholder="Client ID"
+                        className="h-8 rounded-lg text-xs font-mono"
+                      />
+                      <Input
+                        type="password"
+                        value={oauthClientSecret}
+                        onChange={(e) => setOauthClientSecret(e.target.value)}
+                        placeholder="Client Secret (optional)"
+                        className="h-8 rounded-lg text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {pendingAuthorizeUrl && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs">
+                    <span className="text-muted-foreground">Popup blocked by browser.</span>
+                    <a
+                      href={pendingAuthorizeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setModalItem(null)}
+                      className="font-medium text-primary underline shrink-0"
+                    >
+                      Open {modalItem.name} Sign-in
+                    </a>
+                  </div>
+                )}
+
+                {oauthError && <OAuthErrorBox>{oauthError}</OAuthErrorBox>}
+
+                {needsOneTimeOAuthSetup && connectTab === 'token' && (
+                  <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-muted/20 p-3.5">
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="conn-token" className="text-xs">Access token</Label>
+                      <Input
+                        id="conn-token"
+                        type="password"
+                        value={secretTokenInput}
+                        onChange={(e) => setSecretTokenInput(e.target.value)}
+                        placeholder={`Paste your ${modalItem.name} token`}
+                        className="h-9 rounded-xl font-mono text-xs"
+                        autoFocus
+                      />
+                      <p className="text-[11px] text-muted-foreground">
+                        Stored encrypted and only sent to {modalItem.name}.
+                      </p>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="conn-name" className="text-xs">Account label (optional)</Label>
+                      <Input
+                        id="conn-name"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder={modalItem.name}
+                        className="h-9 rounded-xl text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!needsOneTimeOAuthSetup && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowMoreConnectOptions((v) => !v)}
+                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                    >
+                      <span>
+                        {needsManualUrl ? 'Token or account label' : 'Options (label, token, scope)'}
+                      </span>
+                      {showMoreConnectOptions ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                    </button>
+
+                    {isOAuthApp && serverMeta?.oauthConfigured && !showOauthAppInputs && (
+                      <button
+                        type="button"
+                        onClick={() => setShowOauthAppInputs(true)}
+                        className="text-[11px] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                      >
+                        Switch OAuth app
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!needsOneTimeOAuthSetup && showMoreConnectOptions && (
+                  <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-muted/20 p-3.5">
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="conn-name" className="text-xs">Account label</Label>
+                      <Input
+                        id="conn-name"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder={modalItem.name}
+                        className="h-9 rounded-xl text-xs"
+                      />
+                    </div>
+
+                    {modalItem.provider === 'wordpress' && (
+                      <div className="flex flex-col gap-1.5">
+                        <Label htmlFor="conn-wp-url" className="text-xs">Server URL (for self-hosted WordPress)</Label>
+                        <Input
+                          id="conn-wp-url"
+                          type="url"
+                          value={baseUrlInput}
+                          onChange={(e) => setBaseUrlInput(e.target.value)}
+                          placeholder={urlPlaceholder}
+                          className="h-9 rounded-xl font-mono text-xs"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="conn-token" className="text-xs">Access token (optional)</Label>
+                      <Input
+                        id="conn-token"
+                        type="password"
+                        value={secretTokenInput}
+                        onChange={(e) => setSecretTokenInput(e.target.value)}
+                        placeholder="Paste API key or personal access token"
+                        className="h-9 rounded-xl font-mono text-xs"
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="conn-res" className="text-xs">
+                        Scope limit (optional)
+                      </Label>
+                      <Input
+                        id="conn-res"
+                        value={resourceInput}
+                        onChange={(e) => setResourceInput(e.target.value)}
+                        placeholder={modalItem.resourcePlaceholder}
+                        className="h-9 rounded-xl text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <OAuthFooter>
+                {showOAuthAction && (
+                  <Button
+                    type="button"
+                    className="h-11 w-full rounded-xl font-medium"
+                    disabled={
+                      startingOAuth ||
+                      (needsOneTimeOAuthSetup && !oauthClientId.trim()) ||
+                      (!needsOneTimeOAuthSetup && needsManualUrl && !baseUrlInput.trim())
+                    }
+                    onClick={() => void triggerOAuthConnect()}
+                  >
+                    {startingOAuth ? (
+                      <>
+                        <Loader2 className="animate-spin" />
+                        Connecting...
+                      </>
+                    ) : needsOneTimeOAuthSetup ? (
+                      `Save & Continue with ${shortName}`
+                    ) : isRemoteMcp ? (
+                      'Continue'
+                    ) : isOpenPublicMcp ? (
+                      `Connect ${shortName}`
+                    ) : (
+                      `Continue with ${shortName}`
+                    )}
+                  </Button>
+                )}
+
+                {showFormSubmit && (
+                  <Button
+                    type="submit"
+                    variant={showOAuthAction ? 'outline' : 'default'}
+                    className="h-10 w-full rounded-xl font-medium"
+                    disabled={
+                      saving ||
+                      (needsOneTimeOAuthSetup && connectTab === 'token' && !secretTokenInput.trim())
+                    }
+                  >
+                    {saving ? (
+                      <>
+                        <Loader2 className="animate-spin" />
+                        Connecting...
+                      </>
+                    ) : secretTokenInput.trim() ? (
+                      isRemoteMcp ? 'Connect with token' : `Connect ${shortName} with token`
+                    ) : (
+                      'Connect directly'
+                    )}
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="h-9 w-full rounded-xl text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setModalItem(null)}
+                >
+                  Cancel
+                </Button>
+              </OAuthFooter>
+            </form>
+          );
+        })()}
+      </Dialog>
+
+      {/* Distribute / Connect AI Tools Sheet */}
+      <ClientSnippetModal
+        open={Boolean(distributeTarget)}
+        onClose={() => setDistributeTarget(null)}
+        agentName={distributeTarget ?? 'Glassgate Connect'}
+        workspaceId={workspaceId}
+      />
+
+      {(() => {
+        const detailsCatalogItem = detailsConn
+          ? CATALOG.find((m) => m.provider.toLowerCase() === detailsConn.provider.toLowerCase())
+          : undefined;
+        const detailsResolvedBrand = detailsConn
+          ? resolveConnectedBrand(detailsConn, detailsCatalogItem)
+          : undefined;
+        const detailsAccountInfo = detailsConn
+          ? getConnectionAccountInfo(detailsConn)
+          : undefined;
+        const detailsProviderName = detailsConn
+          ? (detailsCatalogItem?.name ?? detailsConn.provider)
+          : '';
+        const detailsNeedsReconnect = Boolean(
+          detailsConn?.upstream_revocation_status &&
+            detailsConn.upstream_revocation_status !== 'not_revoked',
+        );
+        const detailsStatusText = detailsConn
+          ? detailsNeedsReconnect
+            ? 'Needs reconnect'
+            : detailsConn.status === 'active'
+              ? 'Connected'
+              : detailsConn.status
+          : '';
+
+        return (
+          <Sheet
+            open={Boolean(detailsConn)}
+            onOpenChange={(v) => {
+              if (!v) setDetailsConn(null);
+            }}
+            headerLeading={
+              detailsConn && detailsResolvedBrand ? (
+                <div className="flex size-9 items-center justify-center rounded-xl border border-border/70 bg-white/95 dark:bg-muted/60 p-1.5">
+                  <BrandIcon
+                    name={detailsConn.display_name}
+                    domain={detailsResolvedBrand.domain}
+                    simpleIconSlug={detailsResolvedBrand.simpleIconSlug}
+                    iconUrl={detailsResolvedBrand.iconUrl}
+                    fallbackIcon={detailsCatalogItem?.fallbackIcon ?? <Plug className="size-4" />}
+                    className="size-5"
+                  />
+                </div>
+              ) : undefined
+            }
+            title={detailsConn ? detailsConn.display_name : 'Manage Account'}
+            description={
+              detailsConn
+                ? [
+                    detailsProviderName,
+                    detailsAccountInfo?.identityLabel &&
+                    detailsAccountInfo.identityLabel !== detailsConn.display_name
+                      ? detailsAccountInfo.identityLabel
+                      : null,
+                    detailsStatusText,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : undefined
+            }
+            footer={
+              detailsConn ? (
+                <div className="flex items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const name = detailsConn.display_name;
+                      setDetailsConn(null);
+                      setDistributeTarget(name);
+                    }}
+                  >
+                    Use in AI agent
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => setConfirmRevokeConn(detailsConn)}
+                  >
+                    Disconnect
+                  </Button>
+                </div>
+              ) : undefined
+            }
+          >
+            {detailsConn && (() => {
+              const sameProviderAccounts = connections.filter(
+                (c) => c.provider === detailsConn.provider && c.status === 'active',
+              );
+              const unsortedAccounts =
+                sameProviderAccounts.length > 0 ? sameProviderAccounts : [detailsConn];
+              const connectedAccountsList = [...unsortedAccounts].sort((a, b) =>
+                a.id === detailsConn.id ? -1 : b.id === detailsConn.id ? 1 : 0,
+              );
+              const filteredTools = detailsTools.filter((t) => {
+                const q = toolSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  t.name.toLowerCase().includes(q) ||
+                  (t.description ?? '').toLowerCase().includes(q)
+                );
+              });
+              return (
+                <div className="flex flex-col gap-5">
+                  {(() => {
+                    const providerMeta = catalogMeta?.find((m) => m.provider === detailsConn.provider);
+                    const supportsOAuthReconnect =
+                      Boolean(onStartOAuth) &&
+                      (detailsConn.credential_kind === 'oauth_token' ||
+                        providerMeta?.authMode === 'oauth_mcp' ||
+                        providerMeta?.authMode === 'oauth_app' ||
+                        Boolean(detailsConn.base_url));
+                    const supportsSecretReconnect =
+                      Boolean(onUpdateConnection) && detailsConn.provider !== 'oauth_only';
+
+                    async function handleOAuthReconnect() {
+                      if (!onStartOAuth || !detailsConn) return;
+                      setReconnecting(true);
+                      setReconnectError(null);
+                      setReconnectAuthUrl(null);
+                      setDetailsMsg(null);
+                      const reconnectPopupUrl = `/oauth/connect?provider=${encodeURIComponent(detailsConn.provider)}&name=${encodeURIComponent(detailsConn.display_name)}&state=connecting`;
+                      const popup = window.open(reconnectPopupUrl, 'glassgate_oauth', 'width=480,height=660');
+                      try {
+                        const res = await onStartOAuth({
+                          provider: detailsConn.provider,
+                          connectionId: detailsConn.id,
+                          displayName: detailsConn.display_name,
+                          mcpUrl: detailsConn.base_url ?? undefined,
+                        });
+                        if (res.requiresAuth && res.authorizeUrl) {
+                          if (popup && !popup.closed) {
+                            popup.location.href = res.authorizeUrl;
+                            popup.focus();
+                          } else {
+                            setReconnectAuthUrl(res.authorizeUrl);
+                          }
+                        } else if (res.connected) {
+                          popup?.close();
+                          setDetailsMsg(`Reconnected (${res.toolsCount ?? 0} actions).`);
+                          await refreshDetailsCatalog(detailsConn.id);
+                        } else {
+                          popup?.close();
+                        }
+                      } catch (err) {
+                        popup?.close();
+                        setReconnectError(err instanceof Error ? err.message : 'Reconnect failed');
+                      } finally {
+                        setReconnecting(false);
+                      }
+                    }
+
+                    return (
+                      <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/20 p-3.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`size-2 rounded-full shrink-0 ${
+                                  detailsConn.status === 'active' && !detailsNeedsReconnect
+                                    ? 'bg-emerald-500'
+                                    : 'bg-amber-500'
+                                }`}
+                              />
+                              <span className="font-medium text-foreground truncate">
+                                {detailsNeedsReconnect
+                                  ? 'Needs reconnect'
+                                  : detailsConn.status === 'active'
+                                    ? 'Connected'
+                                    : detailsConn.status}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground min-w-0">
+                              {detailsNeedsReconnect ? (
+                                <span className="truncate">
+                                  Upstream session expired or was revoked — click Reconnect
+                                </span>
+                              ) : detailsAccountInfo?.email ? (
+                                <>
+                                  <Mail className="size-3 shrink-0 text-muted-foreground/80" />
+                                  <span className="truncate text-foreground/80 font-medium">
+                                    {detailsAccountInfo.email}
+                                  </span>
+                                  <span className="shrink-0">· {detailsAccountInfo.authMethodLabel}</span>
+                                </>
+                              ) : detailsAccountInfo?.identityLabel ? (
+                                <>
+                                  <User className="size-3 shrink-0 text-muted-foreground/80" />
+                                  <span className="truncate text-foreground/80 font-medium">
+                                    {detailsAccountInfo.identityLabel}
+                                  </span>
+                                  <span className="shrink-0">· {detailsAccountInfo.authMethodLabel}</span>
+                                </>
+                              ) : (
+                                <span className="truncate">
+                                  {detailsConn.credential_kind === 'oauth_token'
+                                    ? 'Signed in with OAuth'
+                                    : detailsConn.credential_kind === 'encrypted_secret'
+                                      ? 'API key / token'
+                                      : 'Direct connection'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {(supportsOAuthReconnect || supportsSecretReconnect) && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-7 gap-1 px-2.5 text-[11px]"
+                                disabled={reconnecting}
+                                onClick={() => {
+                                  if (supportsOAuthReconnect && detailsConn.credential_kind !== 'encrypted_secret') {
+                                    void handleOAuthReconnect();
+                                  } else {
+                                    setReconnectSecretInput('');
+                                    setShowSecretReconnect((v) => !v);
+                                    setReconnectError(null);
+                                  }
+                                }}
+                              >
+                                <RefreshCw className={`size-3 ${reconnecting ? 'animate-spin' : ''}`} />
+                                {reconnecting ? 'Reconnecting...' : 'Reconnect'}
+                              </Button>
+                            )}
+                            {onUpdateConnection && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-[11px] text-muted-foreground"
+                                onClick={() => setShowAccountSettings((v) => !v)}
+                              >
+                                {showAccountSettings ? 'Close' : 'Edit'}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                    {showSecretReconnect && onUpdateConnection && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!reconnectSecretInput.trim()) return;
+                          setReconnecting(true);
+                          setReconnectError(null);
+                          setDetailsMsg(null);
+                          try {
+                            await onUpdateConnection(detailsConn.id, {
+                              secretValue: reconnectSecretInput.trim(),
+                            });
+                            setShowSecretReconnect(false);
+                            setReconnectSecretInput('');
+                            setDetailsMsg('Credentials updated and reconnected.');
+                            await refreshDetailsCatalog(detailsConn.id);
+                          } catch (err) {
+                            setReconnectError(err instanceof Error ? err.message : 'Reconnect failed');
+                          } finally {
+                            setReconnecting(false);
+                          }
+                        }}
+                        className="flex flex-col gap-2 rounded-lg border border-border bg-background p-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <Label htmlFor="det-reconnect-secret" className="text-[11px] font-medium">
+                            New access token or API key
+                          </Label>
+                          {supportsOAuthReconnect && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowSecretReconnect(false);
+                                void handleOAuthReconnect();
+                              }}
+                              className="text-[11px] text-primary hover:underline cursor-pointer"
+                            >
+                              Sign in with OAuth instead
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            id="det-reconnect-secret"
+                            type="password"
+                            value={reconnectSecretInput}
+                            onChange={(e) => setReconnectSecretInput(e.target.value)}
+                            placeholder={`Paste new ${detailsCatalogItem?.name ?? detailsConn.provider} token`}
+                            className="h-8 flex-1 font-mono text-xs"
+                          />
+                          <Button type="submit" size="sm" className="h-8 text-xs" disabled={reconnecting || !reconnectSecretInput.trim()}>
+                            {reconnecting ? 'Saving...' : 'Save'}
+                          </Button>
+                        </div>
+                      </form>
+                    )}
+                    {reconnectAuthUrl && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-2">
+                        <span>Popup blocked by browser.</span>
+                        <a
+                          href={reconnectAuthUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium text-primary underline shrink-0"
+                        >
+                          Open {detailsCatalogItem?.name ?? detailsConn.provider} Sign-in
+                        </a>
+                      </div>
+                    )}
+                    {reconnectError && (
+                      <Alert variant="destructive" className="py-1.5 text-xs">
+                        {reconnectError}
+                      </Alert>
+                    )}
+                    {detailsMsg && (
+                      <div className="text-[11px] text-emerald-600 dark:text-emerald-400">{detailsMsg}</div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {profiles.length > 0 && (() => {
+                const enabledProfiles = profiles
+                  .map((p) => ({
+                    profile: p,
+                    mode: getProfileAppMode(p.allowed_scopes ?? [], detailsConn.provider, p.base_preset, detailsConn.id),
+                  }))
+                  .filter((x) => x.mode !== 'off');
+
+                return (
+                  <div className="flex flex-col gap-2 rounded-xl border border-border bg-background p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">Profile access</span>
+                      {onUpdateProfile && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={enabledProfiles.length === 0 ? 'default' : 'outline'}
+                          className="h-7 px-2.5 text-[11px]"
+                          onClick={() =>
+                            openProfileGrantModal(
+                              {
+                                id: detailsConn.id,
+                                provider: detailsConn.provider,
+                                displayName: detailsConn.display_name,
+                              },
+                              false,
+                            )
+                          }
+                        >
+                          {enabledProfiles.length === 0 ? 'Add to profile' : 'Edit access'}
+                        </Button>
+                      )}
+                    </div>
+                    {enabledProfiles.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground">
+                        Off in all profiles — AI agents cannot access {detailsConn.display_name} yet.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {enabledProfiles.map(({ profile: p, mode }) => (
+                          <RowTag key={p.id} tone="neutral">
+                            {p.name} · {profileModeLabel(mode)}
+                          </RowTag>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {onUpdateConnection && showAccountSettings && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setSavingDetails(true);
+                    setDetailsMsg(null);
+                    try {
+                      const nextResources = editResources
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      await onUpdateConnection(detailsConn.id, {
+                        displayName: editDisplayName.trim() || detailsConn.display_name,
+                        allowedResources: nextResources,
+                      });
+                      setDetailsConn({
+                        ...detailsConn,
+                        display_name: editDisplayName.trim() || detailsConn.display_name,
+                        allowed_resources: nextResources,
+                      });
+                      setShowAccountSettings(false);
+                      setDetailsMsg('Saved changes.');
+                    } catch (err) {
+                      setDetailsMsg(err instanceof Error ? err.message : 'Save failed');
+                    } finally {
+                      setSavingDetails(false);
+                    }
+                  }}
+                  className="flex flex-col gap-3 rounded-xl border border-border bg-background p-3.5"
+                >
+                  <div className="flex flex-col gap-1">
+                    <Label htmlFor="det-name" className="text-xs">Account name</Label>
+                    <Input
+                      id="det-name"
+                      value={editDisplayName}
+                      onChange={(e) => setEditDisplayName(e.target.value)}
+                      placeholder="e.g. Linear (Work)"
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <Label htmlFor="det-res" className="text-xs">Limit to specific items (optional)</Label>
+                    <Input
+                      id="det-res"
+                      value={editResources}
+                      onChange={(e) => setEditResources(e.target.value)}
+                      placeholder={detailsCatalogItem?.resourcePlaceholder ?? 'Leave blank for full access'}
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setShowAccountSettings(false)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm" disabled={savingDetails}>
+                      {savingDetails ? 'Saving...' : 'Save'}
+                    </Button>
+                  </div>
+                </form>
+              )}
+
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-foreground">
+                      Actions ({detailsTools.length || detailsConn.tool_count || 0})
+                    </h3>
+                    <p className="text-[11px] text-muted-foreground">
+                      Turn off actions you never want agents to use. Manage approval rules in Profiles.
+                    </p>
+                  </div>
+                  {onSyncTools && detailsConn.base_url && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground"
+                      disabled={syncingTools}
+                      onClick={async () => {
+                        setSyncingTools(true);
+                        setReconnectError(null);
+                        try {
+                          await onSyncTools(detailsConn.id);
+                          if (onListCatalog) {
+                            const cat = await onListCatalog(detailsConn.id);
+                            setDetailsTools(cat.tools ?? []);
+                            setDetailsResources(cat.resources ?? []);
+                            setDetailsPrompts(cat.prompts ?? []);
+                          } else if (onListTools) {
+                            const refreshed = await onListTools(detailsConn.id);
+                            setDetailsTools(refreshed);
+                          }
+                          setDetailsMsg('Actions refreshed.');
+                        } catch (err) {
+                          setReconnectError(err instanceof Error ? err.message : 'Refresh failed');
+                        } finally {
+                          setSyncingTools(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw className={`size-3 ${syncingTools ? 'animate-spin' : ''}`} />
+                      {syncingTools ? 'Syncing' : 'Sync'}
+                    </Button>
+                  )}
+                </div>
+
+                {detailsTools.length > 5 && (
+                  <Input
+                    value={toolSearch}
+                    onChange={(e) => setToolSearch(e.target.value)}
+                    placeholder="Search actions..."
+                    className="h-8 text-xs"
+                  />
+                )}
+
+                {loadingDetailsTools ? (
+                  <div
+                    role="status"
+                    aria-label="Loading actions"
+                    className="divide-y divide-border rounded-xl border border-border overflow-hidden"
+                  >
+                    <span className="sr-only">Loading actions...</span>
+                    {['w-32', 'w-40', 'w-28', 'w-36'].map((widthClass, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-3 px-3 py-2.5 bg-background">
+                        <div className="flex flex-col gap-1.5 min-w-0 flex-1">
+                          <Skeleton className={`h-3.5 ${widthClass}`} />
+                          <Skeleton className="h-2.5 w-48 max-w-full" />
+                        </div>
+                        <Skeleton className="h-5 w-9 rounded-full shrink-0" />
+                      </div>
+                    ))}
+                  </div>
+                ) : filteredTools.length === 0 ? (
+                  <p className="py-2 text-xs text-muted-foreground">
+                    {detailsTools.length === 0 ? 'No actions loaded yet.' : 'No matching actions.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-border rounded-xl border border-border overflow-hidden max-h-[420px] overflow-y-auto">
+                    {filteredTools.map((t) => {
+                      const cleanName = t.name
+                        .replace(/^[^:]+:/, '')
+                        .replace(/_/g, ' ')
+                        .replace(/\b\w/g, (ch) => ch.toUpperCase());
+                      const isEnabled = t.approved_by_owner !== false;
+                      const isExpanded = expandedToolId === t.id;
+                      return (
+                        <div
+                          key={t.id}
+                          className={`flex items-start justify-between gap-3 px-3 py-2.5 transition-colors ${
+                            !isEnabled ? 'bg-muted/20 opacity-60' : 'bg-background'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setExpandedToolId(isExpanded ? null : t.id)}
+                            className="flex-1 min-w-0 text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-medium text-foreground truncate">{cleanName}</span>
+                              <span className="text-[10px] text-muted-foreground shrink-0">
+                                {t.access_mode === 'read' ? 'Read' : 'Write'}
+                              </span>
+                            </div>
+                            {t.description && (
+                              <p className={`mt-0.5 text-[11px] text-muted-foreground ${isExpanded ? '' : 'line-clamp-1'}`}>
+                                {t.description}
+                              </p>
+                            )}
+                          </button>
+                          {onUpdateTool && (
+                            <Switch
+                              aria-label={`Enable ${cleanName}`}
+                              checked={isEnabled}
+                              disabled={updatingToolId === t.id}
+                              onCheckedChange={async (checked) => {
+                                setUpdatingToolId(t.id);
+                                try {
+                                  const updated = await onUpdateTool(detailsConn.id, t.id, { enabled: checked });
+                                  setDetailsTools((prev) =>
+                                    prev.map((item) => (item.id === t.id ? { ...item, ...updated } : item)),
+                                  );
+                                } finally {
+                                  setUpdatingToolId(null);
+                                }
+                              }}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {(detailsResources.length > 0 || detailsPrompts.length > 0) && (
+                <div className="flex flex-col gap-2 border-t border-border pt-3">
+                  {detailsResources.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs font-semibold">
+                        Resources &amp; App Views ({detailsResources.length})
+                      </span>
+                      <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                        {detailsResources.map((r) => (
+                          <Badge key={r.id} variant={r.uri.startsWith('ui://') ? 'secondary' : 'outline'} className="text-[11px]">
+                            {r.uri.startsWith('ui://') ? `UI: ${r.title ?? r.name}` : r.title ?? r.name}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {detailsPrompts.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs font-semibold">Prompts ({detailsPrompts.length})</span>
+                      <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                        {detailsPrompts.map((p) => (
+                          <Badge key={p.id} variant="outline" className="text-[11px]">
+                            {p.title ?? p.name}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="border-t border-border pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowTechDetails((v) => !v)}
+                  className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <span>Technical details</span>
+                  {showTechDetails ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                </button>
+                {showTechDetails && (
+                  <div className="mt-2.5 flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 p-3 font-mono text-[11px] text-muted-foreground">
+                    <div>provider: {detailsConn.provider}</div>
+                    {detailsAccountInfo?.email && <div>account_email: {detailsAccountInfo.email}</div>}
+                    {detailsAccountInfo?.handle && <div>account_handle: {detailsAccountInfo.handle}</div>}
+                    {detailsConn.created_at && <div>connected: {new Date(detailsConn.created_at).toLocaleDateString()}</div>}
+                    {Array.isArray(detailsConn.allowed_hosts) && detailsConn.allowed_hosts.length > 0 && (
+                      <div>token_lock: {detailsConn.allowed_hosts.join(', ')}</div>
+                    )}
+                    <div>
+                      access_limit:{' '}
+                      {detailsConn.allowed_resources.length > 0 && !detailsConn.allowed_resources[0]?.startsWith('http')
+                        ? detailsConn.allowed_resources.join(', ')
+                        : 'full account'}
+                    </div>
+                    {detailsConn.base_url && <div className="break-all">endpoint: {detailsConn.base_url}</div>}
+                    {detailsConn.alias && <div>vault_alias: {detailsConn.alias}</div>}
+                    <div>scopes: {detailsConn.allowed_scopes.join(', ') || 'default'}</div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2.5 border-t border-border pt-4" data-testid="connected-accounts-section">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-semibold text-foreground">
+                      {connectedAccountsList.length === 1 ? 'Connected account' : 'Connected accounts'}
+                    </h3>
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[10px] font-medium text-muted-foreground tabular-nums">
+                      {connectedAccountsList.length}
+                    </span>
+                  </div>
+                  {connectedAccountsList.length > 1 && (
+                    <span className="text-[11px] text-muted-foreground">Select to switch</span>
+                  )}
+                </div>
+
+                <div className="overflow-hidden rounded-xl border border-border bg-card">
+                  <div className="divide-y divide-border max-h-[240px] overflow-y-auto">
+                  {connectedAccountsList.map((acc) => {
+                    const isCurrent = acc.id === detailsConn.id;
+                    const accInfo = getConnectionAccountInfo(acc);
+                    const accBrand = resolveConnectedBrand(acc, detailsCatalogItem);
+                    const accNeedsReconnect = Boolean(
+                      acc.upstream_revocation_status && acc.upstream_revocation_status !== 'not_revoked',
+                    );
+                    const secondaryIdentity = accInfo.email ?? accInfo.handle ?? accInfo.accountName;
+                    const rowContent = (
+                      <>
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <div className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-white/95 dark:bg-muted/60 p-1.5">
+                            <BrandIcon
+                              name={acc.display_name}
+                              domain={accBrand.domain}
+                              simpleIconSlug={accBrand.simpleIconSlug}
+                              iconUrl={accBrand.iconUrl}
+                              fallbackIcon={detailsCatalogItem?.fallbackIcon ?? <Plug className="size-3.5" />}
+                              className="size-4"
+                            />
+                            <span
+                              aria-hidden="true"
+                              className={`absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-card ${
+                                acc.status === 'active' && !accNeedsReconnect
+                                  ? 'bg-emerald-500'
+                                  : 'bg-amber-500'
+                              }`}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-xs font-medium text-foreground truncate">
+                                {acc.display_name}
+                              </span>
+                              {isCurrent && (
+                                <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-medium shrink-0">
+                                  {connectedAccountsList.length > 1 ? 'Viewing' : 'Connected'}
+                                </Badge>
+                              )}
+                              {accNeedsReconnect && (
+                                <Badge
+                                  variant="outline"
+                                  className="h-4 border-amber-500/40 px-1.5 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0"
+                                >
+                                  Needs reconnect
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground min-w-0">
+                              {accInfo.email ? (
+                                <>
+                                  <Mail className="size-3 shrink-0 text-muted-foreground/80" />
+                                  <span className="truncate">{accInfo.email}</span>
+                                  <span className="shrink-0">· {accInfo.authMethodLabel}</span>
+                                </>
+                              ) : secondaryIdentity ? (
+                                <>
+                                  <User className="size-3 shrink-0 text-muted-foreground/80" />
+                                  <span className="truncate">{secondaryIdentity}</span>
+                                  <span className="shrink-0">· {accInfo.authMethodLabel}</span>
+                                </>
+                              ) : (
+                                <span className="truncate">
+                                  {accInfo.authMethodLabel === 'OAuth'
+                                    ? 'Signed in with OAuth'
+                                    : accInfo.authMethodLabel}
+                                  {acc.created_at
+                                    ? ` · Added ${new Date(acc.created_at).toLocaleDateString()}`
+                                    : ''}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {typeof acc.tool_count === 'number' && acc.tool_count > 0 && (
+                            <span className="text-[11px] text-muted-foreground tabular-nums">
+                              {acc.tool_count} {acc.tool_count === 1 ? 'action' : 'actions'}
+                            </span>
+                          )}
+                          {isCurrent ? (
+                            <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <ChevronRight className="size-3.5 text-muted-foreground" />
+                          )}
+                        </div>
+                      </>
+                    );
+
+                    return isCurrent ? (
+                      <div
+                        key={acc.id}
+                        className="flex items-center justify-between gap-3 bg-muted/25 px-3.5 py-2.5"
+                      >
+                        {rowContent}
+                      </div>
+                    ) : (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        onClick={() => void openDetailsSheet(acc)}
+                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40 cursor-pointer"
+                      >
+                        {rowContent}
+                      </button>
+                    );
+                  })}
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="add-another-account-btn"
+                    onClick={() => {
+                      const targetCatalog =
+                        detailsCatalogItem ?? CATALOG.find((m) => m.provider === 'remote_mcp')!;
+                      setDetailsConn(null);
+                      openConnectModal(targetCatalog);
+                    }}
+                    className="flex w-full items-center justify-between gap-3 border-t border-border bg-muted/15 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/45 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-dashed border-border bg-background text-muted-foreground">
+                        <Plus className="size-3.5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-foreground">Add another account</div>
+                        <div className="text-[11px] text-muted-foreground truncate">
+                          Link another {detailsProviderName} account
+                        </div>
+                      </div>
+                    </div>
+                    <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+          </Sheet>
+        );
+      })()}
+
+      <Sheet
+        open={Boolean(toolsSheet)}
+        onOpenChange={(v) => {
+          if (!v) setToolsSheet(null);
+        }}
+        title={toolsSheet ? `Tools · ${toolsSheet.title}` : 'Discovered Tools'}
+        description="Automatically available through Glassgate Connect."
+      >
+        {toolsSheet && (
+          <div className="flex flex-col gap-2">
+            {toolsSheet.tools.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No actions loaded for this connector yet. Check the app URL or sign in to load its actions.
+              </p>
+            ) : (
+              toolsSheet.tools.map((t) => (
+                <div key={t.id} className="rounded-lg border border-border p-3 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold">{t.name.replace(/^[^:]+:/, '')}</span>
+                    <Badge variant={t.access_mode === 'read' ? 'secondary' : 'outline'}>{t.access_mode}</Badge>
+                  </div>
+                  {t.description && <p className="text-xs text-muted-foreground">{t.description}</p>}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </Sheet>
+      <ConfirmDialog
+        open={Boolean(confirmRevokeConn)}
+        onOpenChange={(v) => {
+          if (!v) setConfirmRevokeConn(null);
+        }}
+        title={confirmRevokeConn ? `Disconnect ${confirmRevokeConn.display_name}?` : 'Disconnect app?'}
+        description="Your AI agents will immediately stop accessing this account and any saved tokens will be revoked. You can reconnect anytime."
+        confirmLabel="Disconnect"
+        busyLabel="Disconnecting..."
+        onConfirm={async () => {
+          if (!confirmRevokeConn) return;
+          const id = confirmRevokeConn.id;
+          if (detailsConn?.id === id) setDetailsConn(null);
+          await onRevoke(id);
+        }}
+      />
+
+      {/* Post-connection / CTA: Grant Profile Access Dialog (rendered after Sheets so it stacks above Manage drawer) */}
+      <Dialog
+        open={Boolean(profileGrantTarget)}
+        closeOnBackdropClick={false}
+        className="max-w-2xl max-h-[90vh] flex flex-col p-0 overflow-hidden"
+        onOpenChange={(v) => {
+          if (!v && !savingProfileGrants) {
+            setProfileGrantTarget(null);
+          }
+        }}
+      >
+        {profileGrantTarget && (
+          <>
+            <div className="border-b border-border px-5 py-4 pr-12 shrink-0">
+              <DialogHeader className="pb-0">
+                <DialogTitle>
+                  {profileGrantTarget.isNewConnection
+                    ? `Connected ${profileGrantTarget.displayName}`
+                    : `Profile access · ${profileGrantTarget.displayName}`}
+                </DialogTitle>
+                <DialogDescription>
+                  {profileGrantTarget.isNewConnection
+                    ? 'Choose which profiles can use this app. Everything starts Off by default.'
+                    : 'Choose which profiles can access this app and what they are allowed to do.'}
+                </DialogDescription>
+              </DialogHeader>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-4">
+              <div className="rounded-xl border border-border bg-muted/30 px-3.5 py-2.5 text-xs text-muted-foreground flex items-start gap-2.5">
+                <ShieldCheck className="size-4 shrink-0 text-primary mt-0.5" />
+                <span>
+                  For security, newly connected apps stay <strong className="text-foreground">Off</strong> across all profiles until you explicitly allow them.
+                </span>
+              </div>
+
+              {profiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground flex flex-col items-center gap-2.5">
+                  <span>No profiles exist yet.</span>
+                  {onOpenProfiles && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setProfileGrantTarget(null);
+                        onOpenProfiles();
+                      }}
+                    >
+                      Open Profiles
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-border divide-y divide-border">
+                  {profiles.map((p) => {
+                    const mode =
+                      profileGrantModes[p.id] ??
+                      getProfileAppMode(
+                        p.allowed_scopes ?? [],
+                        profileGrantTarget.provider,
+                        p.base_preset,
+                        profileGrantTarget.id,
+                      );
+                    const isOn = mode !== 'off';
+                    const isReadOnlyProfile = p.base_preset === 'read-only' || safetyCeiling === 'read_only';
+                    const defaultOnMode: ProfileAppMode = isReadOnlyProfile ? 'read' : 'write';
+
+                    const allowedModes: ReadonlyArray<readonly [ProfileAppMode, string, string]> = isReadOnlyProfile
+                      ? [['read', 'Read', 'View only — reads run automatically; changes are blocked']]
+                      : safetyCeiling === 'ask_writes'
+                        ? [
+                            ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
+                            ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
+                            ['ask', 'Ask all', 'Always ask for approval before every read or write'],
+                          ]
+                        : [
+                            ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
+                            ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
+                            ['ask', 'Ask all', 'Always ask for approval before every read or write'],
+                            ['allow', 'Allow', 'Reads and writes run automatically without asking'],
+                          ];
+
+                    return (
+                      <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-foreground truncate">{p.name}</span>
+                            <RowTag tone={p.base_preset === 'custom' ? 'accent' : 'neutral'} className="shrink-0 whitespace-nowrap">
+                              {p.base_preset === 'read-only'
+                                ? 'Read only'
+                                : p.base_preset === 'balanced'
+                                  ? 'Ask first'
+                                  : 'Custom'}
+                            </RowTag>
+                          </div>
+                          {p.description && (
+                            <p className="mt-0.5 text-[11px] text-muted-foreground truncate">{p.description}</p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          {isOn ? (
+                            <TabsList>
+                              {allowedModes.map(([m, label, title]) => (
+                                <TabsTrigger
+                                  key={m}
+                                  type="button"
+                                  active={mode === m}
+                                  title={title}
+                                  onClick={() =>
+                                    setProfileGrantModes((prev) => ({
+                                      ...prev,
+                                      [p.id]: m,
+                                    }))
+                                  }
+                                  className="px-2 py-0.5 text-[11px]"
+                                >
+                                  {label}
+                                </TabsTrigger>
+                              ))}
+                            </TabsList>
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">Off</span>
+                          )}
+                          <Switch
+                            checked={isOn}
+                            aria-label={`Allow ${profileGrantTarget.displayName} in ${p.name}`}
+                            onCheckedChange={(checked) =>
+                              setProfileGrantModes((prev) => ({
+                                ...prev,
+                                [p.id]: checked ? defaultOnMode : 'off',
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {profileGrantError && (
+                <Alert variant="destructive" className="py-2 text-xs flex items-start gap-2">
+                  <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                  <span>{profileGrantError}</span>
+                </Alert>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 border-t border-border bg-muted/20 px-5 py-3.5 shrink-0">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={savingProfileGrants}
+                onClick={() => setProfileGrantTarget(null)}
+              >
+                {profileGrantTarget.isNewConnection ? 'Keep off for now' : 'Cancel'}
+              </Button>
+              {profiles.length > 0 && onUpdateProfile && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingProfileGrants}
+                  onClick={async () => {
+                    if (!profileGrantTarget) return;
+                    setSavingProfileGrants(true);
+                    setProfileGrantError(null);
+                    try {
+                      const sameProviderCount = activeConnections.filter(
+                        (c) => c.provider === profileGrantTarget.provider,
+                      ).length;
+                      for (const p of profiles) {
+                        const initialMode = profileGrantTarget.isNewConnection
+                          ? 'off'
+                          : getProfileAppMode(
+                              p.allowed_scopes ?? [],
+                              profileGrantTarget.provider,
+                              p.base_preset,
+                              profileGrantTarget.id,
+                            );
+                        const nextMode = profileGrantModes[p.id] ?? initialMode;
+                        if (nextMode === initialMode) continue;
+
+                        const cleaned = (p.allowed_scopes ?? []).filter((s) => {
+                          if (s.startsWith(`conn:${profileGrantTarget.id}:`)) return false;
+                          if (sameProviderCount <= 1 && s.startsWith(`app:${profileGrantTarget.provider}:`)) return false;
+                          if (safetyCeiling === 'read_only' && (s === 'memory:propose' || s === 'memory:write')) return false;
+                          return true;
+                        });
+                        if (nextMode !== 'off' && !cleaned.includes('mcp:tools')) {
+                          cleaned.push('mcp:tools');
+                        }
+                        const nextScopes = [...cleaned, `conn:${profileGrantTarget.id}:${nextMode}`];
+                        let nextPreset: 'read-only' | 'balanced' | 'custom' = p.base_preset;
+                        if (p.base_preset === 'read-only') {
+                          nextPreset = nextMode === 'off' || nextMode === 'read' ? 'read-only' : 'custom';
+                        } else if (p.base_preset === 'balanced') {
+                          nextPreset = nextMode === 'off' || nextMode === 'write' ? 'balanced' : 'custom';
+                        }
+                        await onUpdateProfile(p.id, {
+                          basePreset: nextPreset,
+                          allowedScopes: nextScopes,
+                        });
+                      }
+                      setProfileGrantTarget(null);
+                    } catch (err) {
+                      setProfileGrantError(err instanceof Error ? err.message : 'Failed to update profiles');
+                    } finally {
+                      setSavingProfileGrants(false);
+                    }
+                  }}
+                >
+                  {savingProfileGrants ? 'Saving…' : 'Save access'}
+                </Button>
+              )}
+            </div>
+          </>
+        )}
+      </Dialog>
+    </section>
+  );
+}

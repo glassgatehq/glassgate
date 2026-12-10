@@ -1,0 +1,159 @@
+import { describe, it, expect } from 'vitest';
+import {
+  APPROVAL_TTL_DEFAULTS,
+  EXECUTION_GRANT_TTL_SECONDS,
+  computeExecutionGrantExpiresAt,
+  determineGrantPolicy,
+  resolveApprovalTtlSeconds,
+} from '../src/index.js';
+
+describe('Approval TTL resolution & grant expiry decoupling', () => {
+  it('assigns 24h TTL to async writes, access requests, and tool trust reviews', () => {
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.linear.create_issue',
+        resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_issue' },
+      }),
+    ).toBe(APPROVAL_TTL_DEFAULTS.write_mutation);
+    expect(APPROVAL_TTL_DEFAULTS.write_mutation).toBe(86_400);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'github.issue.create',
+      }),
+    ).toBe(86_400);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'memory.propose',
+        resultSummary: { kind: 'builtin_tool', toolName: 'memory_propose' },
+      }),
+    ).toBe(86_400);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'profile.access.request',
+        resultSummary: { kind: 'access_request', accessLevel: 'ask_writes' },
+      }),
+    ).toBe(86_400);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'profile.access.request',
+        resultSummary: { kind: 'access_request', accessLevel: 'read' },
+      }),
+    ).toBe(86_400);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.tool.trust',
+        resultSummary: { kind: 'mcp_tool_trust' },
+      }),
+    ).toBe(86_400);
+  });
+
+  it('assigns 1h TTL to gated reads (MCP reads, memory reads, repo reads, skills)', () => {
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.read',
+      }),
+    ).toBe(APPROVAL_TTL_DEFAULTS.gated_read);
+    expect(APPROVAL_TTL_DEFAULTS.gated_read).toBe(3_600);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.gmail.list_messages',
+        resultSummary: { kind: 'federated_mcp', accessMode: 'read', toolName: 'list_messages' },
+      }),
+    ).toBe(3_600);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'memory.search',
+        resultSummary: { kind: 'builtin_tool', toolName: 'memory_search' },
+      }),
+    ).toBe(3_600);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'github.repo.read',
+      }),
+    ).toBe(3_600);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'skills.read',
+      }),
+    ).toBe(3_600);
+  });
+
+  it('enforces tighten-only TTL caps for firewall-flagged requests (30m) and git signing (5m)', () => {
+    // Even if the underlying write policy rule sets 86400s, a firewall escalation caps at 1800s.
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.gmail.send_email',
+        trustedFacts: { firewallAlert: { code: 'TAINT_ESCALATION', message: 'External taint' } },
+        resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'send_email' },
+        ruleTtlSeconds: 86_400,
+      }),
+    ).toBe(APPROVAL_TTL_DEFAULTS.firewall_flagged);
+    expect(APPROVAL_TTL_DEFAULTS.firewall_flagged).toBe(1_800);
+
+    // Shorter custom rule TTL still wins (tighten-only).
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.gmail.send_email',
+        trustedFacts: { firewallAlert: { code: 'TAINT_ESCALATION', message: 'External taint' } },
+        ruleTtlSeconds: 180,
+      }),
+    ).toBe(180);
+  });
+
+  it('upgrades legacy 300s starter write rules to 24h while preserving custom policy rule TTLs', () => {
+    for (const ruleId of ['ws-bal-mcp-w', 'rule-mcp-write', 'rule-github-issue-create', 'agt-123-bal-mcp-w', 'agt-123-bal-gh-w']) {
+      expect(
+        resolveApprovalTtlSeconds({
+          action: 'mcp.linear.create_issue',
+          resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_issue' },
+          ruleTtlSeconds: 300,
+          matchedRuleId: ruleId,
+        }),
+      ).toBe(86_400);
+    }
+
+    // Explicit custom policy rules keep their configured TTL.
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.linear.create_issue',
+        resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_issue' },
+        ruleTtlSeconds: 300,
+        matchedRuleId: 'custom-strict-write-rule',
+      }),
+    ).toBe(300);
+
+    expect(
+      resolveApprovalTtlSeconds({
+        action: 'mcp.linear.create_issue',
+        resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_issue' },
+        ruleTtlSeconds: 7_200,
+        matchedRuleId: 'ws-bal-mcp-w',
+      }),
+    ).toBe(7_200);
+  });
+
+  it('clamps extreme TTL values into [30s, 86400s] and classifies generic mcp.read as gated_read', () => {
+    expect(resolveApprovalTtlSeconds({ action: 'mcp.write', ruleTtlSeconds: 5 })).toBe(30);
+    expect(resolveApprovalTtlSeconds({ action: 'mcp.write', ruleTtlSeconds: 999_999 })).toBe(86_400);
+
+    const readPolicy = determineGrantPolicy({ action: 'mcp.read' });
+    expect(readPolicy.category).toBe('gated_read');
+    expect(readPolicy.recoverableWhenExpired).toBe(true);
+  });
+
+  it('decouples single-use execution grant expiry to a short fixed window from approval time', () => {
+    const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+    const grantExpiry = computeExecutionGrantExpiresAt(nowMs);
+    expect(EXECUTION_GRANT_TTL_SECONDS).toBe(120);
+    expect(Date.parse(grantExpiry) - nowMs).toBe(120_000);
+  });
+});

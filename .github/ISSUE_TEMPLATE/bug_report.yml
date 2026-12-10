@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a reproducible bug in Glassgate (do NOT report security vulnerabilities here)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security notice:** If this issue involves a security vulnerability, credential leak, or authorization bypass, **stop** and report it privately via `Security -> Report a vulnerability` (see `SECURITY.md`).
+        **Privacy notice:** Never paste real API keys, tokens, `.env` files, cookies, private memory, or personal/customer logs below.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Control API / MCP Gateway (apps/api)
+        - Isolated Executor (apps/executor)
+        - Outbox Worker / APNs (apps/worker)
+        - Web Cockpit (apps/web)
+        - Semantic Tool Firewall (packages/firewall / apps/firewall)
+        - Go Private Node / Git Signer / CLI (node/)
+        - iOS / macOS Companion (apps/ios / apps/macos)
+        - Docker Compose / Self-Hosting (compose.yaml / infra/)
+        - Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Glassgate version or commit SHA
+      placeholder: "e.g. v0.1.0 or commit hash"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, deployment method (Docker Compose / Kubernetes / local dev), Node/Postgres version, AI client
+      placeholder: "e.g. Ubuntu 24.04, Docker Compose, Claude Desktop"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps using synthetic data to reproduce the issue.
+      placeholder: |
+        1. Configure Space with ...
+        2. Connect MCP client ...
+        3. Invoke ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      placeholder: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or error output (optional)
+      description: Strip all tokens, cookies, personal emails, and internal hostnames before pasting.
+      render: text

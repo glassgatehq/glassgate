@@ -1,0 +1,63 @@
+# Zero-downtime Traefik edge proxy override for Docker Compose + `docker rollout`.
+# Do NOT combine with `--profile standalone-tls` (Caddy and Traefik both bind :80/:443).
+# Usage:
+#   docker compose -f compose.yaml -f compose.ghcr.yaml -f compose.traefik.yaml ...
+
+volumes:
+  traefik_letsencrypt:
+
+networks:
+  public_edge:
+    name: ${GLASSGATE_DOCKER_PUBLIC_NET:-glassgate_public_edge}
+
+services:
+  traefik:
+    image: traefik:v3.2
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=${GLASSGATE_DOCKER_PUBLIC_NET:-glassgate_public_edge}"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      - "--entrypoints.websecure.address=:443"
+      - "--certificatesresolvers.letsencrypt.acme.httpchallenge=true"
+      - "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web"
+      - "--certificatesresolvers.letsencrypt.acme.email=${GLASSGATE_ACME_EMAIL:-admin@example.com}"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik_letsencrypt:/letsencrypt
+    networks:
+      - public_edge
+    security_opt:
+      - no-new-privileges:true
+
+  api:
+    ports: !reset []
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.glassgate-api.rule=Host(`${GLASSGATE_API_DOMAIN:-api.localhost}`) || Host(`${GLASSGATE_MCP_DOMAIN:-mcp.localhost}`)"
+      - "traefik.http.routers.glassgate-api.entrypoints=websecure"
+      - "traefik.http.routers.glassgate-api.tls.certresolver=letsencrypt"
+      - "traefik.http.services.glassgate-api.loadbalancer.server.port=4000"
+      - "traefik.http.services.glassgate-api.loadbalancer.healthcheck.path=/readyz"
+      - "traefik.http.services.glassgate-api.loadbalancer.healthcheck.interval=5s"
+      - "traefik.http.services.glassgate-api.loadbalancer.healthcheck.timeout=3s"
+      - "traefik.http.services.glassgate-api.loadbalancer.responseforwarding.flushinterval=100ms"
+
+  web:
+    ports: !reset []
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.glassgate-web.rule=Host(`${GLASSGATE_WEB_DOMAIN:-localhost}`)"
+      - "traefik.http.routers.glassgate-web.entrypoints=websecure"
+      - "traefik.http.routers.glassgate-web.tls.certresolver=letsencrypt"
+      - "traefik.http.services.glassgate-web.loadbalancer.server.port=3000"
+      - "traefik.http.services.glassgate-web.loadbalancer.healthcheck.path=/api/runtime-config"
+      - "traefik.http.services.glassgate-web.loadbalancer.healthcheck.interval=5s"
+      - "traefik.http.services.glassgate-web.loadbalancer.healthcheck.timeout=3s"

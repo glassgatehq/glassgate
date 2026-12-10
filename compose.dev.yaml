@@ -1,0 +1,19 @@
+# Development Compose override: exposes PostgreSQL and Firewall on loopback
+# so native `pnpm dev` / `make dev` processes get instant hot reload while
+# sharing the exact same Postgres 17 + ONNX sidecar topology as compose.yaml.
+# Usage: docker compose --env-file .env.docker.local -f compose.yaml -f compose.dev.yaml up -d postgres
+
+services:
+  postgres:
+    networks:
+      - internal_mesh
+      - public_edge
+    ports:
+      - "127.0.0.1:${GLASSGATE_DB_HOST_PORT:-5435}:5432"
+
+  firewall:
+    networks:
+      - internal_mesh
+      - public_edge
+    ports:
+      - "127.0.0.1:${GLASSGATE_FIREWALL_HOST_PORT:-8091}:8090"

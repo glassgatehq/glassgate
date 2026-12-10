@@ -1,0 +1,28 @@
+# Override file to pull prebuilt GHCR images instead of building on the target host.
+# Defaults to ghcr.io/glassgatehq; override GLASSGATE_IMAGE_REGISTRY in .env for forks.
+# Usage:
+#   bash scripts/init-env.sh
+#   docker compose -f compose.yaml -f compose.ghcr.yaml up -d
+# Or with standalone Caddy TLS:
+#   docker compose -f compose.yaml -f compose.ghcr.yaml --profile standalone-tls up -d
+# Or with Traefik zero-downtime rollout:
+#   ./infra/deploy/deploy-zero-downtime.sh
+
+services:
+  migrate:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-migrate:${GLASSGATE_IMAGE_TAG:-latest}
+
+  executor:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-executor:${GLASSGATE_IMAGE_TAG:-latest}
+
+  api:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-api:${GLASSGATE_IMAGE_TAG:-latest}
+
+  worker:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-worker:${GLASSGATE_IMAGE_TAG:-latest}
+
+  web:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-web:${GLASSGATE_IMAGE_TAG:-latest}
+
+  firewall:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-firewall:${GLASSGATE_IMAGE_TAG:-latest}

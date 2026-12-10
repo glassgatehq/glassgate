@@ -1,0 +1,201 @@
+openapi: 3.1.0
+info:
+  title: Glassgate Control Plane API
+  version: 0.1.0
+  description: OpenAPI specification for Glassgate v0.1 alpha control plane, approvals, signing, memory, skills, and MCP endpoints.
+servers:
+  - url: http://localhost:4000
+    description: Local development
+paths:
+  /healthz:
+    get:
+      summary: Liveness check (no secrets)
+      responses:
+        "200":
+          description: Service alive
+  /readyz:
+    get:
+      summary: Readiness check including PostgreSQL connectivity
+      responses:
+        "200":
+          description: Service ready
+  /v1/agents:
+    get:
+      summary: List registered agents in workspace
+      responses:
+        "200":
+          description: Agent list
+    post:
+      summary: Register a scoped agent identity
+      responses:
+        "201":
+          description: Agent registered with OAuth client credentials
+  /v1/agents/{id}/revoke:
+    post:
+      summary: Revoke agent sessions and pending grants
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Agent revoked
+  /v1/connections:
+    get:
+      summary: List connections (metadata only, never secret values)
+      responses:
+        "200":
+          description: Connection list
+    post:
+      summary: Create connection and credential reference
+      responses:
+        "201":
+          description: Connection created
+  /v1/connections/{id}/revoke:
+    post:
+      summary: Revoke connection and report upstream status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Connection revoked
+  /v1/policies/{id}:
+    get:
+      summary: Get versioned policy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Policy version
+    put:
+      summary: Create new immutable policy revision (owner auth required)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Policy updated
+  /v1/policies/evaluate:
+    post:
+      summary: Dry-run policy evaluation without data access
+      responses:
+        "200":
+          description: Deterministic policy decision
+  /v1/approvals:
+    get:
+      summary: Filter pending and historical approval requests
+      responses:
+        "200":
+          description: Approval list
+  /v1/approvals/{id}/challenge:
+    post:
+      summary: Fetch one-time canonical signing challenge for approval
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Approval challenge payload
+  /v1/approvals/{id}/approve:
+    post:
+      summary: Submit cryptographic approval proof and expected revision
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Approved and single-use grant minted
+  /v1/approvals/{id}/deny:
+    post:
+      summary: Deny pending approval request
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Denied
+  /v1/activity:
+    get:
+      summary: Cursor-paginated metadata-first access receipts
+      responses:
+        "200":
+          description: Activity receipts
+  /v1/events:
+    get:
+      summary: SSE stream with persisted replay cursor
+      responses:
+        "200":
+          description: text/event-stream
+  /v1/memory/search:
+    post:
+      summary: Scoped full-text memory search (SQL pre-filtered)
+      responses:
+        "200":
+          description: Matching memories and access receipt
+  /v1/memory:
+    post:
+      summary: Propose or write memory per policy
+      responses:
+        "201":
+          description: Memory created
+  /v1/skills:
+    get:
+      summary: List versioned portable skills
+      responses:
+        "200":
+          description: Skill list
+    post:
+      summary: Upload/import inert SKILL.md and reference files
+      responses:
+        "201":
+          description: Skill created
+  /v1/security/lockdown:
+    post:
+      summary: Idempotent monotonic security epoch lockdown
+      responses:
+        "200":
+          description: Lockdown active
+  /v1/security/restore:
+    post:
+      summary: Step-up owner-verified security restore
+      responses:
+        "200":
+          description: Restored (revoked agents stay revoked)
+  /v1/devices/enroll:
+    post:
+      summary: Single-use device pairing and P-256 public key registration
+      responses:
+        "201":
+          description: Device enrolled
+  /v1/devices/{id}/revoke:
+    post:
+      summary: Revoke device trust
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Device revoked
+  /mcp:
+    post:
+      summary: Remote Streamable HTTP MCP endpoint
+      responses:
+        "200":
+          description: MCP JSON-RPC response

@@ -1,0 +1,33 @@
+name: Feature Request
+description: Propose a new capability or improvement aligned with Glassgate's principles
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or safety gap are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the desired UX, API, or self-hosting experience.
+    validations:
+      required: true
+
+  - type: textarea
+    id: security_considerations
+    attributes:
+      label: Security & privacy considerations
+      description: Does this touch credentials, policy precedence, approvals, RLS, or outbound network calls?
+      placeholder: Optional — note any trust boundaries or least-privilege constraints to consider.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Any workarounds or alternative designs you evaluated.

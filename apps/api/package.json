@@ -1,0 +1,44 @@
+{
+  "name": "@glassgate/api",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@glassgate/approvals": "workspace:*",
+    "@glassgate/auth": "workspace:*",
+    "@glassgate/contracts": "workspace:*",
+    "@glassgate/credentials": "workspace:*",
+    "@glassgate/database": "workspace:*",
+    "@glassgate/firewall": "workspace:*",
+    "@glassgate/integrations": "workspace:*",
+    "@glassgate/memory": "workspace:*",
+    "@glassgate/policy": "workspace:*",
+    "@glassgate/skills": "workspace:*",
+    "@glassgate/telemetry": "workspace:*",
+    "@fastify/cookie": "11.1.5",
+    "@fastify/cors": "11.4.3",
+    "@fastify/rate-limit": "11.3.0",
+    "@fastify/websocket": "11.3.8",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "fastify": "5.12.8",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "4.1.2"
+  }
+}

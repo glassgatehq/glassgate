@@ -1,0 +1,53 @@
+{
+  "name": "glassgate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Independent open-source control plane for AI clients and agents: shared connectivity, portable memory, scoped permissions, approvals, firewall, and instant revocation.",
+  "author": "Markus Haug",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/glassgatehq/glassgate.git"
+  },
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "dev:firewall": "python3 -m uvicorn server:app --app-dir apps/firewall --host 127.0.0.1 --port 8090",
+    "test": "turbo run test",
+    "test:security": "vitest run --fileParallelism=false tests/security",
+    "test:integration": "vitest run --fileParallelism=false tests/integration",
+    "typecheck": "turbo run typecheck",
+    "lint": "turbo run lint",
+    "db:migrate": "pnpm --filter @glassgate/database migrate",
+    "db:seed": "pnpm --filter @glassgate/database seed",
+    "macos:bundle": "bash apps/macos/bundle.sh",
+    "check:docs": "node scripts/check-docs-links.mjs",
+    "check:hygiene": "node scripts/check-repo-hygiene.mjs",
+    "release:bump": "node scripts/bump-version.mjs",
+    "release:check": "node scripts/bump-version.mjs --check"
+  },
+  "devDependencies": {
+    "@glassgate/approvals": "workspace:*",
+    "@glassgate/auth": "workspace:*",
+    "@glassgate/contracts": "workspace:*",
+    "@glassgate/credentials": "workspace:*",
+    "@glassgate/database": "workspace:*",
+    "@glassgate/firewall": "workspace:*",
+    "@glassgate/integrations": "workspace:*",
+    "@glassgate/memory": "workspace:*",
+    "@glassgate/policy": "workspace:*",
+    "@glassgate/skills": "workspace:*",
+    "@glassgate/telemetry": "workspace:*",
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.15.3",
+    "pg": "8.23.1",
+    "turbo": "2.11.13",
+    "typescript": "5.9.3",
+    "vitest": "4.1.2"
+  }
+}

@@ -1,0 +1,456 @@
+export type CockpitScope = 'global' | 'workspace';
+
+export type NavTab =
+  | 'overview'
+  | 'approvals'
+  | 'activity'
+  | 'agents'
+  | 'profiles'
+  | 'firewall'
+  | 'connections'
+  | 'memory'
+  | 'skills'
+  | 'devices'
+  | 'people'
+  | 'profile'
+  | 'settings';
+
+export interface FlaggedToolFinding {
+  severity?: string;
+  code?: string;
+  detail?: string;
+}
+
+export interface FlaggedToolItem {
+  id: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  name: string;
+  description?: string | null;
+  provider: string;
+  connection_name?: string | null;
+  firewall_status: string;
+  firewall_findings?: FlaggedToolFinding[] | null;
+}
+
+export interface Workspace {
+  id: string;
+  slug: string;
+  name: string;
+  profile?: 'personal' | 'work' | 'sandbox';
+  safety_ceiling?: 'none' | 'ask_writes' | 'read_only';
+  policy_proposals_enabled?: boolean;
+  suspended: boolean;
+  retention_days: number;
+  role?: string;
+}
+
+export interface WorkspaceOverviewSummary extends Workspace {
+  activeConnections: Array<{
+    id: string;
+    provider: string;
+    display_name: string;
+    tool_count?: number;
+  }>;
+  connectionsCount: number;
+  profilesCount: number;
+  pendingApprovalsCount: number;
+  memoriesCount: number;
+  skillsCount: number;
+  devicesCount: number;
+  membersCount: number;
+  standaloneAgentsCount: number;
+}
+
+export interface WorkspaceMember {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: 'owner' | 'approver' | 'member' | string;
+  created_at?: string;
+}
+
+export interface WorkspaceInvite {
+  id: string;
+  invited_email: string | null;
+  label: string | null;
+  role: 'owner' | 'approver' | 'member' | string;
+  require_email_match: boolean;
+  has_verification_code: boolean;
+  expires_at: string;
+  consumed_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface PasskeySummary {
+  id: string;
+  label: string;
+  transports: string[];
+  createdAt: string;
+}
+
+export interface SecurityState {
+  securityEpoch: number;
+  lockedDown: boolean;
+  reason: string | null;
+}
+
+export type MemoryVaultAccess = 'read' | 'propose' | 'write';
+
+export interface MemoryVaultRoute {
+  vaultId: string;
+  access: MemoryVaultAccess;
+}
+
+export interface MemoryRoutingRule {
+  mode: 'all' | 'selected' | 'none';
+  vaults: MemoryVaultRoute[];
+  defaultWriteVaultId?: string | null;
+}
+
+export interface MemoryVaultItem {
+  id: string;
+  workspace_id: string;
+  slug: string;
+  name: string;
+  description: string;
+  stateless: boolean;
+  is_default: boolean;
+  memory_count: number;
+  pending_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type GrantMode =
+  | 'once'
+  | 'lease_15m'
+  | 'lease_1h'
+  | 'agent_always'
+  | 'profile_always'
+  | 'tool_always';
+
+export interface AgentPermissionRuleItem {
+  id: string;
+  workspace_id?: string;
+  agent_id: string;
+  target_kind: 'connection' | 'tool' | 'memory_vault';
+  target_id: string;
+  access_mode: 'read' | 'propose' | 'write';
+  effect: 'allow' | 'deny';
+  duration_kind: 'lease' | 'persistent';
+  security_epoch: number | string;
+  source_approval_id?: string | null;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_at: string;
+}
+
+export interface ApprovalGrantPolicy {
+  category:
+    | 'gated_read'
+    | 'access_request_read'
+    | 'access_request_write'
+    | 'write_mutation'
+    | 'firewall_flagged'
+    | 'diagnostic';
+  permittedGrantModes: GrantMode[];
+  defaultGrantMode: GrantMode;
+  recoverableWhenExpired: boolean;
+  targetKind: 'connection' | 'tool' | 'memory_vault';
+  defaultTargetId: string;
+  accessMode: 'read' | 'propose' | 'write';
+  provider?: string;
+  connectionId?: string;
+  toolName?: string;
+}
+
+export interface AgentItem {
+  id: string;
+  name: string;
+  client_type: string;
+  attribution_confidence: string;
+  preset: string;
+  profile_id?: string | null;
+  profile_name?: string | null;
+  memory_routing?: MemoryRoutingRule | null;
+  allow_access_requests?: boolean;
+  status: string;
+  allowed_scopes: string[];
+  permission_rules?: AgentPermissionRuleItem[];
+  binding_enabled?: boolean | null;
+  last_seen_at: string | null;
+  expiry_disabled?: boolean;
+  expires_at?: string | null;
+  created_at?: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  workspace_slug?: string;
+}
+
+export interface HarnessBindingItem {
+  id: string;
+  workspace_id: string;
+  workspace_name: string;
+  harness_id: string;
+  agent_id: string;
+  profile_id: string | null;
+  profile_name: string | null;
+  preset: 'read-only' | 'balanced' | 'custom';
+  allowed_scopes: string[];
+  memory_routing?: MemoryRoutingRule | null;
+  allow_access_requests?: boolean;
+  permission_rules?: AgentPermissionRuleItem[];
+  enabled: boolean;
+}
+
+export interface HarnessItem {
+  id: string;
+  name: string;
+  client_type: string;
+  routing_mode: 'follow_user' | 'pinned' | 'hard_pinned';
+  active_workspace_id: string | null;
+  effective_workspace_id: string | null;
+  effective_workspace_name: string | null;
+  effective_binding: HarnessBindingItem | null;
+  context_epoch: number;
+  status: string;
+  last_seen_at: string | null;
+  expiry_disabled?: boolean;
+  expires_at?: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  bindings: HarnessBindingItem[];
+}
+
+export interface ConnectionItem {
+  id: string;
+  provider: string;
+  display_name: string;
+  status: string;
+  base_url?: string | null;
+  allowed_scopes: string[];
+  allowed_resources: string[];
+  upstream_revocation_status: string;
+  credential_ref_id?: string | null;
+  credential_kind: string | null;
+  alias: string | null;
+  allowed_hosts?: string[];
+  tool_count?: number;
+  resource_count?: number;
+  prompt_count?: number;
+  server_metadata?: {
+    serverName?: string;
+    title?: string;
+    version?: string;
+    websiteUrl?: string;
+    iconUrl?: string;
+    accountEmail?: string;
+    accountName?: string;
+    accountHandle?: string;
+  };
+  created_at?: string;
+}
+
+export interface WorkspaceToolItem {
+  id: string;
+  connection_id: string;
+  name: string;
+  raw_name: string;
+  description: string | null;
+  access_mode: 'read' | 'write';
+  provider: string;
+  connection_name: string;
+  metadata?: {
+    title?: string;
+    annotations?: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  };
+}
+
+export interface ApprovalItem {
+  id: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  workspace_slug?: string;
+  invocation_id: string;
+  subject_id?: string;
+  agent_name?: string | null;
+  agent_client_type?: string | null;
+  profile_id?: string | null;
+  profile_name?: string | null;
+  profile_agents_count?: number;
+  action: string;
+  resource_summary: string;
+  destination: string;
+  key_fingerprint: string | null;
+  operation_digest: string;
+  policy_revision: number;
+  security_epoch: number;
+  status: string;
+  grant_mode?: GrantMode;
+  grant_scope?: string | null;
+  grant_policy?: ApprovalGrantPolicy;
+  trusted_facts: Record<string, unknown>;
+  agent_reported_reason: string | null;
+  expires_at: string;
+  decided_at?: string | null;
+  created_at: string;
+}
+
+export interface ReceiptItem {
+  id: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  workspace_slug?: string;
+  agent_id?: string | null;
+  agent_name?: string | null;
+  agent_client_type?: string | null;
+  agent_profile_id?: string | null;
+  agent_profile_name?: string | null;
+  agent_preset?: string | null;
+  adapter: string;
+  action: string;
+  stage: string;
+  plain_summary: string;
+  agent_reported_reason: string | null;
+  coverage_mode: string;
+  policy_revision: number;
+  destination: string;
+  result_status: string;
+  trace_id: string;
+  created_at: string;
+  resources: Array<{
+    resourceType: string;
+    resourceId: string;
+    displayLabel: string;
+    accessKind: string;
+  }>;
+  firewall_meta?: {
+    stage: string;
+    outcome: string;
+    provider: string;
+    model: string;
+    hook_id: string | null;
+    score: number | null;
+    latency_ms: number;
+    tokens_evaluated: number;
+    zdr: boolean;
+  };
+}
+
+export interface MemoryItem {
+  id: string;
+  vault_id?: string | null;
+  vault_name?: string | null;
+  scope: string;
+  category: string;
+  classification: string;
+  trust_status: string;
+  source_origin: string;
+  source_ref?: string | null;
+  title: string;
+  content: string;
+  entities?: string[];
+  pinned?: boolean;
+  recall_count?: number;
+  last_recalled_at?: string | null;
+  supersedes_id?: string | null;
+  event_date?: string | null;
+  revision: number;
+  contains_secret_warning: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MemoryEntitySummary {
+  entity: string;
+  count: number;
+  categories: string[];
+  memoryIds: string[];
+}
+
+export interface SkillItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  current_version_hash: string;
+  assigned_agent_ids?: string[];
+  skill_markdown: string;
+  updated_at?: string;
+}
+
+export interface PermissionProfileItem {
+  id: string;
+  workspace_id: string;
+  name: string;
+  description: string;
+  base_preset: 'read-only' | 'balanced' | 'custom';
+  allowed_scopes: string[];
+  memory_routing?: MemoryRoutingRule | null;
+  allow_access_requests?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface DeviceItem {
+  id: string;
+  user_device_id?: string | null;
+  name: string;
+  platform: string;
+  status: string;
+  capabilities?: string[];
+  fingerprint: string | null;
+  purpose: string | null;
+  algorithm: string | null;
+  has_push?: boolean;
+  last_seen_at: string | null;
+}
+
+export interface UserDeviceBindingItem {
+  id: string;
+  workspace_id: string;
+  workspace_name: string;
+  user_device_id: string;
+  device_id: string;
+  enabled: boolean;
+  device_status: string;
+  has_push: boolean;
+}
+
+export interface UserDeviceItem {
+  id: string;
+  name: string;
+  platform: 'ios' | 'macos' | string;
+  status: 'active' | 'revoked' | string;
+  assign_mode: 'all_spaces' | 'selected';
+  capabilities: string[];
+  purpose: string;
+  algorithm: string;
+  fingerprint: string;
+  has_push: boolean;
+  apns_environment: string | null;
+  last_seen_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  bindings: UserDeviceBindingItem[];
+}
+
+export interface PolicyRule {
+  id: string;
+  action: string;
+  effect: 'allow' | 'require_approval' | 'deny';
+  description?: string;
+  subject?: { anyAgent?: boolean; agentIds?: string[] };
+  constraints?: Record<string, unknown>;
+}
+
+export interface PolicyRecord {
+  id: string;
+  name: string;
+  current_revision: number;
+  rules: PolicyRule[];
+  created_at: string;
+}

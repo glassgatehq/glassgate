@@ -1,0 +1,42 @@
+name: Connector or MCP Client Request
+description: Request support for an upstream app connector or AI MCP client
+title: "[Connector]: "
+labels: ["enhancement", "integrations"]
+body:
+  - type: input
+    id: service_name
+    attributes:
+      label: Service or AI client name
+      placeholder: "e.g. Jira, GitLab, Raycast AI"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: integration_kind
+    attributes:
+      label: Integration type
+      options:
+        - Official remote OAuth MCP server
+        - REST API connector (OAuth 2.0 / API token)
+        - AI MCP client setup / compatibility
+        - Credential provider
+    validations:
+      required: true
+
+  - type: textarea
+    id: auth_and_docs
+    attributes:
+      label: Official protocol / OAuth documentation links
+      description: Link to the vendor's official MCP endpoint or OAuth documentation (do not paste private credentials).
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_cases
+    attributes:
+      label: Key read and approval-gated write actions
+      placeholder: |
+        Read: list issues, inspect status
+        Write (Ask First): create issue, post comment
+    validations:
+      required: true

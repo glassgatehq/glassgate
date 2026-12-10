@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/glassgatehq/glassgate/security/advisories/new
+    about: Never open a public issue for security vulnerabilities. Use Private Vulnerability Reporting instead.
+  - name: Community Q&A & Self-Hosting Help
+    url: https://github.com/glassgatehq/glassgate/discussions
+    about: Ask questions, share deployment tips, or discuss ideas in GitHub Discussions.

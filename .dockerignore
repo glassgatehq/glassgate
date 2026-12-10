@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+**/node_modules
+**/.next
+**/dist
+.turbo
+apps/ios
+apps/macos
+node
+tests
+docs
+*.log
+*.p8
+*.pem

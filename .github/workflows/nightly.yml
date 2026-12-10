@@ -1,0 +1,231 @@
+name: Nightly Build
+
+on:
+  schedule:
+    # Daily at 03:00 UTC; skips automatically if main has no new commits since the last nightly tag
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force a nightly build even if main has not changed"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  check-changes:
+    name: Check for New Commits on main
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.diff.outputs.should_run }}
+      date_stamp: ${{ steps.diff.outputs.date_stamp }}
+      short_sha: ${{ steps.diff.outputs.short_sha }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Compare main HEAD against existing nightly tag
+        id: diff
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          NIGHTLY_SHA="$(git ls-remote origin refs/tags/nightly | awk '{print $1}' || true)"
+          DATE_STAMP="$(date -u +%Y%m%d)"
+          echo "date_stamp=${DATE_STAMP}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${HEAD_SHA::7}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ inputs.force }}" == "true" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${HEAD_SHA}" == "${NIGHTLY_SHA}" ]]; then
+            echo "No new commits on main since last nightly (${HEAD_SHA::7}); skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commits detected (${NIGHTLY_SHA:-none} -> ${HEAD_SHA::7}); running nightly build."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-images:
+    name: Nightly Image (${{ matrix.service }})
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: migrate
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: migrate
+            cache_scope: node
+          - service: executor
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: executor
+            cache_scope: node
+          - service: api
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: api
+            cache_scope: node
+          - service: worker
+            context: .
+            dockerfile: infra/docker/Dockerfile.node
+            target: worker
+            cache_scope: node
+          - service: web
+            context: .
+            dockerfile: infra/docker/Dockerfile.web
+            target: runner
+            cache_scope: web
+          - service: firewall
+            context: ./apps/firewall
+            dockerfile: apps/firewall/Dockerfile
+            target: ""
+            cache_scope: firewall
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract nightly metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/glassgate-${{ matrix.service }}
+          tags: |
+            type=raw,value=nightly
+            type=raw,value=nightly-${{ needs.check-changes.outputs.date_stamp }}
+          labels: |
+            org.opencontainers.image.title=glassgate-${{ matrix.service }}
+            org.opencontainers.image.description=Glassgate nightly build (${{ matrix.service }})
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build and push nightly image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GLASSGATE_VERSION=nightly-${{ needs.check-changes.outputs.date_stamp }}
+            GLASSGATE_COMMIT_SHA=${{ needs.check-changes.outputs.short_sha }}
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
+
+  build-macos-nightly:
+    name: Nightly macOS App (Universal DMG + ZIP)
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Run macOS Swift tests
+        run: cd apps/macos && swift test
+
+      - name: Package universal nightly macOS app (ad-hoc signed; formal signing stays isolated to v* releases)
+        env:
+          GLASSGATE_VERSION: nightly-${{ needs.check-changes.outputs.date_stamp }}
+          GLASSGATE_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          bash apps/macos/bundle.sh --universal --dmg --zip --skip-lsregister --sign -
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-nightly
+          path: |
+            apps/macos/dist/Glassgate-*.dmg
+            apps/macos/dist/Glassgate-*.zip
+
+  publish-nightly:
+    name: Update Rolling Nightly Release
+    needs: [check-changes, build-images, build-macos-nightly]
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble nightly artifacts & release notes
+        env:
+          DATE_STAMP: ${{ needs.check-changes.outputs.date_stamp }}
+          SHORT_SHA: ${{ needs.check-changes.outputs.short_sha }}
+          RELEASE_OWNER: ${{ github.repository_owner }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p dist-nightly
+          cp artifacts/macos-nightly/Glassgate-* dist-nightly/
+          (cd dist-nightly && sha256sum Glassgate-* > SHA256SUMS.txt)
+          cat > dist-nightly/RELEASE_NOTES.md <<EOF
+          Rolling nightly build from \`main\` (\`${SHORT_SHA}\`, ${DATE_STAMP}).
+
+          > **Warning:** Nightly builds contain unreleased changes from \`main\` and are intended for development and testing only. Production self-hosters should track stable releases (\`:latest\` or a pinned \`vX.Y.Z\` tag).
+
+          ### Docker Compose (Nightly Images)
+
+          \`\`\`bash
+          GLASSGATE_IMAGE_TAG=nightly docker compose pull && GLASSGATE_IMAGE_TAG=nightly docker compose up -d
+          \`\`\`
+
+          Images: \`ghcr.io/${RELEASE_OWNER}/glassgate-*:nightly\` (\`nightly-${DATE_STAMP}\`, \`linux/amd64\` + \`linux/arm64\`).
+
+          ### macOS Menu Bar Companion (Nightly)
+
+          Verify checksums before opening:
+
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+      - name: Move rolling nightly Git tag to main HEAD
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f nightly HEAD
+          git push -f origin refs/tags/nightly
+
+      - name: Publish rolling nightly GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: "Glassgate Nightly (${{ needs.check-changes.outputs.date_stamp }} · ${{ needs.check-changes.outputs.short_sha }})"
+          body_path: dist-nightly/RELEASE_NOTES.md
+          prerelease: true
+          make_latest: false
+          files: |
+            dist-nightly/Glassgate-*
+            dist-nightly/SHA256SUMS.txt

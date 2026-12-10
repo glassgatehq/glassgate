@@ -1,0 +1,40 @@
+# Source-build override for contributors building images locally instead of pulling from GHCR.
+# Usage:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+#   # or: make docker-build
+
+services:
+  migrate:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.node
+      target: migrate
+
+  executor:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.node
+      target: executor
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.node
+      target: api
+
+  worker:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.node
+      target: worker
+
+  web:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.web
+      args:
+        NEXT_PUBLIC_API_URL: ${GLASSGATE_PUBLIC_URL:-http://localhost:4000}
+
+  firewall:
+    build:
+      context: ./apps/firewall

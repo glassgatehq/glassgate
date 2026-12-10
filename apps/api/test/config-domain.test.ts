@@ -1,0 +1,78 @@
+import { describe, expect, it } from 'vitest';
+import { loadConfig, normalizeDomain } from '../src/config.js';
+
+describe('GLASSGATE_DOMAIN single-variable configuration', () => {
+  const savedKeys = [
+    'GLASSGATE_DOMAIN',
+    'GLASSGATE_PUBLIC_URL',
+    'GLASSGATE_WEB_ORIGIN',
+    'GLASSGATE_MCP_URL',
+    'GLASSGATE_RP_ID',
+    'NODE_ENV',
+  ] as const;
+
+  function withEnv(vars: Partial<Record<(typeof savedKeys)[number], string | undefined>>, fn: () => void) {
+    const prev: Record<string, string | undefined> = {};
+    for (const k of savedKeys) {
+      prev[k] = process.env[k];
+      if (k in vars) {
+        if (vars[k] === undefined) delete process.env[k];
+        else process.env[k] = vars[k];
+      }
+    }
+    try {
+      fn();
+    } finally {
+      for (const k of savedKeys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k];
+      }
+    }
+  }
+
+  it('normalizes scheme, trailing paths, and casing', () => {
+    expect(normalizeDomain('https://Glassgate.Example.com/mcp')).toBe('glassgate.example.com');
+    expect(normalizeDomain('  glassgate.example.com  ')).toBe('glassgate.example.com');
+    expect(normalizeDomain('')).toBeUndefined();
+  });
+
+  it('derives publicUrl, webOrigin, mcpUrl, and rpId from GLASSGATE_DOMAIN alone', () => {
+    withEnv(
+      {
+        NODE_ENV: 'test',
+        GLASSGATE_DOMAIN: 'glassgate.example.com',
+        GLASSGATE_PUBLIC_URL: '',
+        GLASSGATE_WEB_ORIGIN: '',
+        GLASSGATE_MCP_URL: '',
+        GLASSGATE_RP_ID: '',
+      },
+      () => {
+        const cfg = loadConfig();
+        expect(cfg.publicUrl).toBe('https://glassgate.example.com');
+        expect(cfg.webOrigin).toBe('https://glassgate.example.com');
+        expect(cfg.mcpUrl).toBe('https://glassgate.example.com/mcp');
+        expect(cfg.rpId).toBe('glassgate.example.com');
+      },
+    );
+  });
+
+  it('lets explicit GLASSGATE_PUBLIC_URL and GLASSGATE_WEB_ORIGIN override GLASSGATE_DOMAIN', () => {
+    withEnv(
+      {
+        NODE_ENV: 'test',
+        GLASSGATE_DOMAIN: 'glassgate.example.com',
+        GLASSGATE_PUBLIC_URL: 'https://api.glassgate.example.com',
+        GLASSGATE_WEB_ORIGIN: 'https://app.glassgate.example.com',
+        GLASSGATE_MCP_URL: 'https://mcp.glassgate.example.com',
+        GLASSGATE_RP_ID: '',
+      },
+      () => {
+        const cfg = loadConfig();
+        expect(cfg.publicUrl).toBe('https://api.glassgate.example.com');
+        expect(cfg.webOrigin).toBe('https://app.glassgate.example.com');
+        expect(cfg.mcpUrl).toBe('https://mcp.glassgate.example.com');
+        expect(cfg.rpId).toBe('app.glassgate.example.com');
+      },
+    );
+  });
+});
