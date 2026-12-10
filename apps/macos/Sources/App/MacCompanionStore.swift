@@ -101,18 +101,26 @@ final class MacCompanionStore: ObservableObject {
     private let deviceIDBox = MacDeviceIDBox("mac-default")
     private var notificationsRequested = false
 
-    private lazy var pinnedDelegate: GlassgatePinnedSessionDelegate = {
-        let store = pinStore
-        let box = deviceIDBox
-        return GlassgatePinnedSessionDelegate(
-            pinStore: store,
-            profileIDProvider: { box.get() },
-            onMismatch: { [weak self] mismatch in
-                Task { @MainActor [weak self] in
-                    self?.tlsPinMismatch = mismatch
+    private nonisolated static func makePinnedDelegate(
+        pinStore: MacGlassgatePinStore,
+        deviceIDBox: MacDeviceIDBox,
+        onMismatchMain: @escaping @MainActor (MacTlsPinMismatchInfo) -> Void
+    ) -> GlassgatePinnedSessionDelegate {
+        GlassgatePinnedSessionDelegate(
+            pinStore: pinStore,
+            profileIDProvider: { deviceIDBox.get() },
+            onMismatch: { mismatch in
+                Task { @MainActor in
+                    onMismatchMain(mismatch)
                 }
             }
         )
+    }
+
+    private lazy var pinnedDelegate: GlassgatePinnedSessionDelegate = {
+        Self.makePinnedDelegate(pinStore: pinStore, deviceIDBox: deviceIDBox) { [weak self] mismatch in
+            self?.tlsPinMismatch = mismatch
+        }
     }()
 
     private lazy var apiSession: URLSession = {
@@ -387,10 +395,9 @@ final class MacCompanionStore: ObservableObject {
     private func requestNotificationAuthorizationIfBundled() {
         guard !notificationsRequested, Bundle.main.bundleIdentifier != nil else { return }
         notificationsRequested = true
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
-            Task { @MainActor [weak self] in
-                self?.notificationsAuthorized = granted
-            }
+        Task { [weak self] in
+            let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            self?.notificationsAuthorized = granted
         }
     }
 

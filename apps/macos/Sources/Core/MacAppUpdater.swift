@@ -760,6 +760,17 @@ public final class MacAppUpdater: ObservableObject {
         }
     }
 
+    private nonisolated static func makeDownloadDelegate(
+        extraAllowedHosts: Set<String>,
+        onProgressMain: @escaping @MainActor (Double) -> Void
+    ) -> MacUpdateDownloadDelegate {
+        MacUpdateDownloadDelegate(extraAllowedHosts: extraAllowedHosts) { progress in
+            Task { @MainActor in
+                onProgressMain(progress)
+            }
+        }
+    }
+
     public func installUpdate(_ release: MacReleaseInfo) async {
         guard !isBusy else { return }
 
@@ -804,12 +815,10 @@ public final class MacAppUpdater: ObservableObject {
                 }
             }
 
-            let delegate = MacUpdateDownloadDelegate(extraAllowedHosts: extraAllowedHosts) { [weak self] progress in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if case .downloading(let rel, _) = self.state {
-                        self.state = .downloading(rel, progress: progress)
-                    }
+            let delegate = Self.makeDownloadDelegate(extraAllowedHosts: extraAllowedHosts) { [weak self] progress in
+                guard let self else { return }
+                if case .downloading(let rel, _) = self.state {
+                    self.state = .downloading(rel, progress: progress)
                 }
             }
             let dlSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
