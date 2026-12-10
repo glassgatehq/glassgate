@@ -1,4 +1,4 @@
-FROM node:22-alpine AS base
+FROM node:25-alpine AS base
 # Node's default 250 ms per-address connect attempt fails every request on links with ~300 ms RTT
 # when IPv6 is unroutable (registry installs at build time, connector/OAuth/APNs calls at runtime).
 ENV NODE_OPTIONS=--network-family-autoselection-attempt-timeout=1000
