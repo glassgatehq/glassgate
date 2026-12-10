@@ -1,6 +1,6 @@
 {
   "name": "glassgate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Independent open-source control plane for AI clients and agents: shared connectivity, portable memory, scoped permissions, approvals, firewall, and instant revocation.",
   "author": "Markus Haug",

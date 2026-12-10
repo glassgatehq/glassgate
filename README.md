@@ -37,7 +37,7 @@
   <a href="#documentation-index">Docs</a>
 </p>
 
-> **Status:** `v0.1.0` — Working self-hostable alpha. 100% open source under `AGPL-3.0-only`. Not yet independently security-audited for public multi-tenant SaaS. See [`SECURITY.md`](./SECURITY.md) and [`THREAT_MODEL.md`](./THREAT_MODEL.md) for verified controls and honest boundaries.
+> **Status:** `v0.1.1` — Working self-hostable alpha. 100% open source under `AGPL-3.0-only`. Not yet independently security-audited for public multi-tenant SaaS. See [`SECURITY.md`](./SECURITY.md) and [`THREAT_MODEL.md`](./THREAT_MODEL.md) for verified controls and honest boundaries.
 
 <p align="center">
   <picture>
