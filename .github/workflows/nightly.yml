@@ -28,6 +28,7 @@ jobs:
       should_run: ${{ steps.diff.outputs.should_run }}
       date_stamp: ${{ steps.diff.outputs.date_stamp }}
       short_sha: ${{ steps.diff.outputs.short_sha }}
+      full_sha: ${{ steps.diff.outputs.full_sha }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v7
@@ -43,6 +44,7 @@ jobs:
           DATE_STAMP="$(date -u +%Y%m%d)"
           echo "date_stamp=${DATE_STAMP}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${HEAD_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
 
           if [[ "${{ inputs.force }}" == "true" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
@@ -55,14 +57,14 @@ jobs:
           fi
 
   build-images:
-    name: Nightly Image (${{ matrix.service }})
+    name: Nightly Image (${{ matrix.service_cfg.service }} · ${{ matrix.arch_cfg.arch }})
     needs: check-changes
     if: needs.check-changes.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch_cfg.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        service_cfg:
           - service: migrate
             context: .
             dockerfile: infra/docker/Dockerfile.node
@@ -93,12 +95,28 @@ jobs:
             dockerfile: apps/firewall/Dockerfile
             target: ""
             cache_scope: firewall
+        arch_cfg:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
 
-      - uses: docker/setup-qemu-action@v4
+      - name: Resolve image repository
+        id: repo
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          SERVICE_NAME: ${{ matrix.service_cfg.service }}
+        run: |
+          set -euo pipefail
+          OWNER_LC="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "image_repo=ghcr.io/${OWNER_LC}/glassgate-${SERVICE_NAME}" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -107,35 +125,111 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract nightly metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/glassgate-${{ matrix.service }}
-          tags: |
-            type=raw,value=nightly
-            type=raw,value=nightly-${{ needs.check-changes.outputs.date_stamp }}
-          labels: |
-            org.opencontainers.image.title=glassgate-${{ matrix.service }}
-            org.opencontainers.image.description=Glassgate nightly build (${{ matrix.service }})
-            org.opencontainers.image.licenses=AGPL-3.0-only
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-
-      - name: Build and push nightly image
+      - name: Build and push nightly image by digest (native runner, no QEMU)
+        id: build
         uses: docker/build-push-action@v7
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          target: ${{ matrix.target }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          context: ${{ matrix.service_cfg.context }}
+          file: ${{ matrix.service_cfg.dockerfile }}
+          target: ${{ matrix.service_cfg.target }}
+          platforms: ${{ matrix.arch_cfg.platform }}
+          labels: |
+            org.opencontainers.image.title=glassgate-${{ matrix.service_cfg.service }}
+            org.opencontainers.image.description=Glassgate nightly build (${{ matrix.service_cfg.service }})
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.check-changes.outputs.full_sha }}
+            org.opencontainers.image.version=nightly-${{ needs.check-changes.outputs.date_stamp }}
           build-args: |
             GLASSGATE_VERSION=nightly-${{ needs.check-changes.outputs.date_stamp }}
             GLASSGATE_COMMIT_SHA=${{ needs.check-changes.outputs.short_sha }}
-          cache-from: type=gha,scope=${{ matrix.cache_scope }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
+          outputs: type=image,name=${{ steps.repo.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.service_cfg.cache_scope }}-${{ matrix.arch_cfg.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service_cfg.cache_scope }}-${{ matrix.arch_cfg.arch }}
+
+      - name: Export nightly image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          SERVICE_NAME: ${{ matrix.service_cfg.service }}
+          ARCH_NAME: ${{ matrix.arch_cfg.arch }}
+        run: |
+          set -euo pipefail
+          test -n "${IMAGE_DIGEST}"
+          mkdir -p /tmp/digests
+          printf '%s\n' "${IMAGE_DIGEST}" > "/tmp/digests/${SERVICE_NAME}-${ARCH_NAME}.digest"
+
+      - name: Upload nightly digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-digest-${{ matrix.service_cfg.service }}-${{ matrix.arch_cfg.arch }}
+          path: /tmp/digests/${{ matrix.service_cfg.service }}-${{ matrix.arch_cfg.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-nightly-manifests:
+    name: Publish Nightly Multi-Arch Manifests (Atomic)
+    needs: [check-changes, build-images]
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all nightly platform digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: nightly-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and verify nightly multi-arch manifests
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL: ${{ github.repository }}
+          DATE_STAMP: ${{ needs.check-changes.outputs.date_stamp }}
+          FULL_SHA: ${{ needs.check-changes.outputs.full_sha }}
+        run: |
+          set -euo pipefail
+          SERVICES=(migrate executor api worker web firewall)
+          OWNER_LC="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          for svc in "${SERVICES[@]}"; do
+            for arch in amd64 arm64; do
+              digest_file="/tmp/digests/${svc}-${arch}.digest"
+              if [[ ! -s "${digest_file}" ]]; then
+                echo "Missing digest file: ${digest_file}" >&2
+                exit 1
+              fi
+            done
+          done
+
+          for svc in "${SERVICES[@]}"; do
+            IMAGE_REPO="ghcr.io/${OWNER_LC}/glassgate-${svc}"
+            AMD64_DIGEST="$(tr -d '[:space:]' < "/tmp/digests/${svc}-amd64.digest")"
+            ARM64_DIGEST="$(tr -d '[:space:]' < "/tmp/digests/${svc}-arm64.digest")"
+
+            docker buildx imagetools create \
+              -t "${IMAGE_REPO}:nightly" \
+              -t "${IMAGE_REPO}:nightly-${DATE_STAMP}" \
+              --annotation "index:org.opencontainers.image.title=glassgate-${svc}" \
+              --annotation "index:org.opencontainers.image.description=Glassgate nightly build (${svc})" \
+              --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-only" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${REPO_FULL}" \
+              --annotation "index:org.opencontainers.image.revision=${FULL_SHA}" \
+              --annotation "index:org.opencontainers.image.version=nightly-${DATE_STAMP}" \
+              "${IMAGE_REPO}@${AMD64_DIGEST}" \
+              "${IMAGE_REPO}@${ARM64_DIGEST}"
+
+            INSPECT_OUT="$(docker buildx imagetools inspect "${IMAGE_REPO}:nightly")"
+            echo "${INSPECT_OUT}"
+            grep -q "linux/amd64" <<< "${INSPECT_OUT}"
+            grep -q "linux/arm64" <<< "${INSPECT_OUT}"
+          done
 
   build-macos-nightly:
     name: Nightly macOS App (Universal DMG + ZIP)
@@ -167,7 +261,7 @@ jobs:
 
   publish-nightly:
     name: Update Rolling Nightly Release
-    needs: [check-changes, build-images, build-macos-nightly]
+    needs: [check-changes, publish-nightly-manifests, build-macos-nightly]
     if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
