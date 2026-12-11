@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Anonymous Usage Telemetry default key fallback:** Fixed `resolveTelemetryConfig()` in `@glassgate/telemetry` and `/api/runtime-config` in `apps/web` treating empty-string `GLASSGATE_POSTHOG_KEY=""` values injected by Docker Compose (`${GLASSGATE_POSTHOG_KEY:-}`) as an explicit key instead of falling back to the built-in OSS PostHog key unless opted out.
+- **PostHog Default MCP URL (`@glassgate/integrations`):** Updated the PostHog connector catalog `defaultMcpUrl` to `https://mcp.posthog.com/mcp?mode=tools` so PostHog exposes individual MCP tools instead of its single CLI-mode `exec` tool, enabling per-tool read/write classification, approvals, and firewall rules.
 
 ## [0.1.3] - 2026-12-11
 

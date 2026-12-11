@@ -174,6 +174,12 @@ describe('Connector catalog & built-in REST tools', () => {
     expect(resolvePinnedHostsForProvider('higgsfield')).toContain('mcp.higgsfield.ai');
     expect(resolvePinnedHostsForProvider('huggingface')).toContain('huggingface.co');
     expect(resolvePinnedHostsForProvider('wordpress')).toContain('public-api.wordpress.com');
+    expect(CONNECTOR_CATALOG.find((c) => c.provider === 'posthog')?.defaultMcpUrl).toBe(
+      'https://mcp.posthog.com/mcp?mode=tools',
+    );
+    expect(resolvePinnedHostsForProvider('posthog')).toEqual(
+      expect.arrayContaining(['mcp.posthog.com', 'app.posthog.com', 'us.posthog.com', 'eu.posthog.com']),
+    );
   });
 
   it('provides built-in REST tool definitions for Gmail and Spotify and enforces host pinning', async () => {
