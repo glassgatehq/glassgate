@@ -23,7 +23,7 @@ final class GlassgateTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.selectedProfileID.v2")
         let client = GlassgateClient()
         XCTAssertEqual(client.activeProfile.name, "glassgate")
-        XCTAssertEqual(GlassgateClient.appVersion, "0.1.3")
+        XCTAssertEqual(GlassgateClient.appVersion, "0.2.0")
         XCTAssertFalse(client.security.lockedDown)
         XCTAssertEqual(client.pendingApprovalsCount, 0)
     }
