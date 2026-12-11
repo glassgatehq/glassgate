@@ -7,7 +7,7 @@ import type { Pool } from 'pg';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z, type ZodTypeAny } from 'zod';
-import { canonicalJson, computeOperationDigest } from '@glassgate/contracts';
+import { UuidSchema, canonicalJson, computeOperationDigest } from '@glassgate/contracts';
 import {
   UpstreamReauthRequiredError,
   fetchExecutor,
@@ -3023,7 +3023,7 @@ export function registerMcpRoutes(
     server.tool(
       'approval_status',
       'Check approval status for a pending requestId and execute once approved',
-      { requestId: z.string().uuid() },
+      { requestId: UuidSchema },
       async ({ requestId }) => {
         const row = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
           const res = await client.query<{
@@ -3576,7 +3576,7 @@ export function registerMcpRoutes(
       'Read pinned core memories and top known entities (people, projects, tools) in minimal tokens at conversation start.',
       {
         tokenBudget: z.number().int().min(200).max(4000).default(1000),
-        vaultId: z.string().uuid().optional(),
+        vaultId: UuidSchema.optional(),
       },
       async ({ tokenBudget, vaultId }) => {
         const readCheck = checkMemoryReadVault(vaultId);
@@ -3628,7 +3628,7 @@ export function registerMcpRoutes(
       {
         query: z.string().min(1).max(300),
         scope: z.string().optional(),
-        vaultId: z.string().uuid().optional(),
+        vaultId: UuidSchema.optional(),
         entity: z.string().max(120).optional(),
         limit: z.number().int().min(1).max(20).default(10),
         mode: z.enum(['compact', 'full']).default('compact'),
@@ -3686,7 +3686,7 @@ export function registerMcpRoutes(
       'memory_get',
       'Fetch full content for specific confirmed memory IDs returned by memory_search',
       {
-        ids: z.array(z.string().uuid()).min(1).max(10),
+        ids: z.array(UuidSchema).min(1).max(10),
       },
       async ({ ids }) => {
         const readCheck = checkMemoryReadVault();
@@ -3741,9 +3741,9 @@ export function registerMcpRoutes(
         title: z.string().min(1).max(200),
         content: z.string().min(1).max(10000),
         scope: z.string().default('default'),
-        vaultId: z.string().uuid().optional(),
+        vaultId: UuidSchema.optional(),
         category: z.string().default('fact'),
-        supersedesId: z.string().uuid().optional(),
+        supersedesId: UuidSchema.optional(),
       },
       async ({ title, content, scope, vaultId, category, supersedesId }) => {
         const writeCheck = resolveMemoryWriteTarget(vaultId);
@@ -3788,7 +3788,7 @@ export function registerMcpRoutes(
       {
         text: z.string().min(10).max(20000),
         scope: z.string().default('default'),
-        vaultId: z.string().uuid().optional(),
+        vaultId: UuidSchema.optional(),
         maxFacts: z.number().int().min(1).max(200).default(50),
         offset: z.number().int().min(0).default(0),
       },
@@ -3832,7 +3832,7 @@ export function registerMcpRoutes(
       'Read workspace Memory Bank with progressive disclosure to save tokens. Call with mode="index" (or query) first to see headings & token sizes, then read a specific file or ## section.',
       {
         mode: z.enum(['index', 'full']).optional(),
-        vaultId: z.string().uuid().optional(),
+        vaultId: UuidSchema.optional(),
         file: z
           .enum([
             'projectbrief.md',
@@ -3908,7 +3908,7 @@ export function registerMcpRoutes(
           'progress.md',
         ]),
         content: z.string().min(1).max(20000),
-        vaultId: z.string().uuid().optional(),
+        vaultId: UuidSchema.optional(),
       },
       async ({ file, content, vaultId }) => {
         const writeCheck = resolveMemoryWriteTarget(vaultId);
@@ -4519,7 +4519,7 @@ export function registerMcpRoutes(
 
     const BatchCallItemSchema = z.object({
       capability: z.string().min(1),
-      args: z.record(z.unknown()).default({}),
+      args: z.record(z.string(), z.unknown()).default({}),
       reason: z.string().max(300).optional(),
     });
 
@@ -4554,7 +4554,7 @@ export function registerMcpRoutes(
       `Execute one or a parallel batch (calls[], max 8) of tools on the user's connected Glassgate apps (${authorizedAppNames.length > 0 ? authorizedAppNames.join(', ') : 'e.g. gmail, calendar, github, linear, cloudflare'}). Discover exact capability names with search_capabilities first.`,
       {
         capability: z.string().min(1).optional(),
-        args: z.record(z.unknown()).default({}),
+        args: z.record(z.string(), z.unknown()).default({}),
         reason: z.string().max(300).optional(),
         calls: z.array(BatchCallItemSchema).min(1).max(8).optional(),
       },
@@ -5249,14 +5249,14 @@ export function registerMcpRoutes(
   app.post('/mcp', async (req, reply) => handleMcpPost(req, reply));
   app.post('/w/:workspaceId/mcp', async (req, reply) => {
     const { workspaceId } = req.params as { workspaceId: string };
-    return handleMcpPost(req, reply, z.string().uuid().parse(workspaceId));
+    return handleMcpPost(req, reply, UuidSchema.parse(workspaceId));
   });
 
   // Handle GET /mcp and DELETE /mcp cleanly for MCP Inspector & Streamable HTTP clients
   app.get('/mcp', async (req, reply) => handleMcpGet(req, reply));
   app.get('/w/:workspaceId/mcp', async (req, reply) => {
     const { workspaceId } = req.params as { workspaceId: string };
-    return handleMcpGet(req, reply, z.string().uuid().parse(workspaceId));
+    return handleMcpGet(req, reply, UuidSchema.parse(workspaceId));
   });
 
   app.delete('/mcp', async (_req, reply) => {

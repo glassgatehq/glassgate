@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Resolved all 27 GitHub Dependabot vulnerability alerts:**
+  - Upgraded `zod` from `3.25.76` to `4.6.7` across all workspace packages to remediate `CVE-2023-54404` (`GHSA-mrhx-c7xc-m3w5`, High — OOM via oversized constrained collections), updated two-argument `z.record(key, value)` calls and `zodToJsonSchema()` for Zod v4 internals, and preserved API backward compatibility for older macOS/iOS companion clients (`UuidSchema` via `z.guid()` matching Zod v3 / PostgreSQL UUID semantics and identical OpenAPI schema output).
+  - Upgraded `vitest` (and `@vitest/mocker`) from `4.1.2` to `4.1.12` across all workspaces to remediate `CVE-2026-84373` (`GHSA-82fw-gwwq-j7x9`) and `CVE-2026-112949` (`GHSA-qxg6-89mg-rqv8`).
+  - Removed unused `drizzle-kit` and `drizzle-orm` dependencies from `packages/database/package.json`, eliminating the legacy transitive `esbuild@0.18.20` (`GHSA-67mh-4wv8-2f99`).
+
 ## [0.1.1] - 2026-12-10
 
 ### Fixed
