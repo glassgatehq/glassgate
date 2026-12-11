@@ -25,7 +25,6 @@ import {
   Share2,
   ShieldCheck,
   Store,
-  Terminal,
   User,
   X,
 } from 'lucide-react';
@@ -132,24 +131,15 @@ export type ConnectorProvider =
   | 'sentry'
   | 'vercel'
   | 'supabase'
-  | 'postgres'
   | 'stripe'
-  | 'datadog'
-  | 'dbt'
-  | 'snowflake'
-  | 'bigquery'
   | 'huggingface'
-  | 'brave_search'
-  | 'firecrawl'
-  | 'playwright'
-  | 'filesystem'
   | 'remote_mcp';
 
 interface CatalogItem {
   provider: ConnectorProvider;
   name: string;
   subtitle: string;
-  category: 'security' | 'developer' | 'data' | 'productivity' | 'custom';
+  category: 'developer' | 'data' | 'productivity' | 'custom';
   domain?: string;
   simpleIconSlug?: string;
   defaultResources: string;
@@ -197,57 +187,6 @@ const CATALOG: CatalogItem[] = [
     resourceHelp: 'Restrict AI access to specific Linear team keys (e.g. ENG) so private teams stay isolated.',
     resourcePlaceholder: 'ENG, DESIGN',
     fallbackIcon: <Layers className="size-4" />,
-  },
-  {
-    provider: 'dbt',
-    name: 'dbt Cloud / Core',
-    subtitle: 'Data models, lineage & SQL transformations',
-    category: 'data',
-    domain: 'getdbt.com',
-    defaultResources: 'analytics_prod',
-    resourceLabel: 'Scope limit: dbt projects or environments (optional)',
-    resourceHelp: 'Limit which dbt projects or target schemas your AI tools (e.g. JetDBT / Gemini) can query.',
-    resourcePlaceholder: 'analytics_prod, staging',
-    fallbackIcon: <Database className="size-4" />,
-  },
-  {
-    provider: 'snowflake',
-    name: 'Snowflake',
-    subtitle: 'Warehouse queries & schema discovery',
-    category: 'data',
-    domain: 'snowflake.com',
-    simpleIconSlug: 'snowflake',
-    defaultResources: 'ANALYTICS_DB.PUBLIC',
-    resourceLabel: 'Scope limit: databases or schemas (optional)',
-    resourceHelp: 'Restrict AI queries to approved read-only schemas.',
-    resourcePlaceholder: 'DB.SCHEMA',
-    fallbackIcon: <Database className="size-4" />,
-  },
-  {
-    provider: 'bigquery',
-    name: 'Google BigQuery',
-    subtitle: 'SQL analytics & dataset governance',
-    category: 'data',
-    domain: 'cloud.google.com',
-    simpleIconSlug: 'googlebigquery',
-    defaultResources: 'analytics_dataset',
-    resourceLabel: 'Scope limit: BigQuery datasets (optional)',
-    resourceHelp: 'Restrict which BigQuery datasets AI tools can inspect.',
-    resourcePlaceholder: 'project.dataset',
-    fallbackIcon: <Database className="size-4" />,
-  },
-  {
-    provider: 'postgres',
-    name: 'PostgreSQL',
-    subtitle: 'Read-only SQL & schema inspection',
-    category: 'data',
-    domain: 'postgresql.org',
-    simpleIconSlug: 'postgresql',
-    defaultResources: 'public',
-    resourceLabel: 'Scope limit: schemas or tables (optional)',
-    resourceHelp: 'Restrict which schemas AI tools can query through the bench.',
-    resourcePlaceholder: 'public, reporting',
-    fallbackIcon: <Database className="size-4" />,
   },
   {
     provider: 'supabase',
@@ -417,19 +356,6 @@ const CATALOG: CatalogItem[] = [
     fallbackIcon: <Server className="size-4" />,
   },
   {
-    provider: 'datadog',
-    name: 'Datadog',
-    subtitle: 'APM traces, metrics & service monitors',
-    category: 'developer',
-    domain: 'datadoghq.com',
-    simpleIconSlug: 'datadog',
-    defaultResources: 'prod-services',
-    resourceLabel: 'Scope limit: environments or services (optional)',
-    resourceHelp: 'Limit log and metric queries to specified environments.',
-    resourcePlaceholder: 'env:prod',
-    fallbackIcon: <Server className="size-4" />,
-  },
-  {
     provider: 'vercel',
     name: 'Vercel',
     subtitle: 'Deployments, logs & preview URLs',
@@ -505,54 +431,6 @@ const CATALOG: CatalogItem[] = [
     resourceHelp: 'Limit private model/dataset access to specific orgs.',
     resourcePlaceholder: 'my-org',
     fallbackIcon: <Globe className="size-4" />,
-  },
-  {
-    provider: 'brave_search',
-    name: 'Brave Search',
-    subtitle: 'Private web & news search',
-    category: 'data',
-    domain: 'brave.com',
-    simpleIconSlug: 'brave',
-    defaultResources: 'web-search',
-    resourceLabel: 'Scope limit: search modes (optional)',
-    resourceHelp: 'Controls web search access for connected AI tools.',
-    resourcePlaceholder: 'web-search',
-    fallbackIcon: <Globe className="size-4" />,
-  },
-  {
-    provider: 'firecrawl',
-    name: 'Firecrawl',
-    subtitle: 'Clean web scraping & markdown extraction',
-    category: 'data',
-    domain: 'firecrawl.dev',
-    defaultResources: 'docs-crawl',
-    resourceLabel: 'Scope limit: allowed domains (optional)',
-    resourceHelp: 'Restrict scraping to approved domains.',
-    resourcePlaceholder: 'docs.example.com',
-    fallbackIcon: <Globe className="size-4" />,
-  },
-  {
-    provider: 'playwright',
-    name: 'Playwright',
-    subtitle: 'Browser automation & UI verification',
-    category: 'developer',
-    domain: 'playwright.dev',
-    defaultResources: 'localhost, staging',
-    resourceLabel: 'Scope limit: allowed hosts (optional)',
-    resourceHelp: 'Only allow browser automation against approved hosts.',
-    resourcePlaceholder: 'localhost:3000, staging.app',
-    fallbackIcon: <Terminal className="size-4" />,
-  },
-  {
-    provider: 'filesystem',
-    name: 'Scoped Filesystem',
-    subtitle: 'Sandboxed local folder read/write',
-    category: 'security',
-    defaultResources: '~/Projects',
-    resourceLabel: 'Scope limit: allowed directories',
-    resourceHelp: 'Strict sandbox paths exposed to connected AI apps.',
-    resourcePlaceholder: '~/Projects/alpha',
-    fallbackIcon: <Folder className="size-4" />,
   },
   {
     provider: 'gmail',
@@ -1598,7 +1476,7 @@ export function ConnectionsView({
 }) {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<
-    'all' | 'connected' | 'developer' | 'data' | 'productivity' | 'security' | 'custom'
+    'all' | 'connected' | 'developer' | 'data' | 'productivity' | 'custom'
   >('all');
   const [showAllCatalog, setShowAllCatalog] = useState(false);
   const [modalItem, setModalItem] = useState<CatalogItem | null>(null);
