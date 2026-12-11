@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   Laptop,
   Pencil,
@@ -75,6 +76,7 @@ export function DevicesView({
   onRevokeDevice,
   onRevokeUserDevice,
   onUpdateUserDevice,
+  onOpenDownloadApps,
 }: {
   workspaceId?: string;
   userDevices?: UserDeviceItem[];
@@ -100,6 +102,7 @@ export function DevicesView({
   onRevokeDevice: (id: string) => Promise<void>;
   onRevokeUserDevice?: (userDeviceId: string) => Promise<void>;
   onUpdateUserDevice?: (userDeviceId: string, input: { name?: string }) => Promise<void>;
+  onOpenDownloadApps?: () => void;
 }) {
   const [pairDialogOpen, setPairDialogOpen] = useState(false);
   const [pairName, setPairName] = useState('');
@@ -252,23 +255,37 @@ export function DevicesView({
           </p>
         </div>
 
-        <HeaderActionMenu
-          label="Add device"
-          items={[
-            {
-              label: 'Pair iPhone',
-              description: 'Scan QR code for Face ID approvals',
-              icon: <Smartphone />,
-              onSelect: () => openPairModal('ios'),
-            },
-            {
-              label: 'Pair Mac',
-              description: 'Link menu bar companion for Touch ID approvals',
-              icon: <Laptop />,
-              onSelect: () => openPairModal('macos'),
-            },
-          ]}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenDownloadApps && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="devices-download-apps-btn"
+              onClick={onOpenDownloadApps}
+            >
+              <Download />
+              Download apps
+            </Button>
+          )}
+          <HeaderActionMenu
+            label="Add device"
+            items={[
+              {
+                label: 'Pair iPhone',
+                description: 'Scan QR code for Face ID approvals',
+                icon: <Smartphone />,
+                onSelect: () => openPairModal('ios'),
+              },
+              {
+                label: 'Pair Mac',
+                description: 'Link menu bar companion for Touch ID approvals',
+                icon: <Laptop />,
+                onSelect: () => openPairModal('macos'),
+              },
+            ]}
+          />
+        </div>
       </div>
 
       {/* Search & Filters Toolbar + Count Pill */}
@@ -412,10 +429,18 @@ export function DevicesView({
           title="No devices paired yet"
           description="Pair your iPhone or Mac for Face ID / Touch ID approvals and push notifications."
           action={
-            <Button size="sm" onClick={() => openPairModal('ios')}>
-              <Plus />
-              Add device
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button size="sm" onClick={() => openPairModal('ios')}>
+                <Plus />
+                Add device
+              </Button>
+              {onOpenDownloadApps && (
+                <Button size="sm" variant="outline" onClick={onOpenDownloadApps}>
+                  <Download />
+                  Download apps
+                </Button>
+              )}
+            </div>
           }
         />
       ) : filteredCount === 0 ? (
@@ -719,14 +744,31 @@ export function DevicesView({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={closePairModal}>
-                Cancel
-              </Button>
-              <Button type="submit" size="sm" disabled={creatingPair}>
-                {pairPlatform === 'ios' ? <QrIcon /> : <Laptop />}
-                {creatingPair ? 'Generating…' : submitLabel}
-              </Button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {onOpenDownloadApps ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closePairModal();
+                    onOpenDownloadApps();
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground underline underline-offset-2 transition-colors cursor-pointer"
+                >
+                  <Download className="size-3.5" />
+                  <span>Need the app? Download</span>
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" size="sm" onClick={closePairModal}>
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={creatingPair}>
+                  {pairPlatform === 'ios' ? <QrIcon /> : <Laptop />}
+                  {creatingPair ? 'Generating…' : submitLabel}
+                </Button>
+              </div>
             </div>
           </form>
         ) : pairingOutput.pairedAs ? (

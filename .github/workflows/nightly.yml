@@ -177,7 +177,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          name: macos-nightly
+          path: dist-nightly
 
       - name: Assemble nightly artifacts & release notes
         env:
@@ -186,8 +187,7 @@ jobs:
           RELEASE_OWNER: ${{ github.repository_owner }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
-          mkdir -p dist-nightly
-          cp artifacts/macos-nightly/Glassgate-* dist-nightly/
+          ls -la dist-nightly/Glassgate-*
           (cd dist-nightly && sha256sum Glassgate-* > SHA256SUMS.txt)
           cat > dist-nightly/RELEASE_NOTES.md <<EOF
           Rolling nightly build from \`main\` (\`${SHORT_SHA}\`, ${DATE_STAMP}).

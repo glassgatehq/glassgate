@@ -3,7 +3,15 @@
 import React, { useMemo } from 'react';
 import { generateQrMatrix } from '@/lib/qr';
 
-export function QrCode({ value, size = 176 }: { value: string; size?: number }) {
+export function QrCode({
+  value,
+  size = 176,
+  ariaLabel = 'Pairing QR Code',
+}: {
+  value: string;
+  size?: number;
+  ariaLabel?: string;
+}) {
   const matrix = useMemo(() => generateQrMatrix(value), [value]);
   const n = matrix.length;
   const quiet = 4;
@@ -29,7 +37,7 @@ export function QrCode({ value, size = 176 }: { value: string; size?: number }) 
         viewBox={`0 0 ${total} ${total}`}
         shapeRendering="crispEdges"
         role="img"
-        aria-label="Pairing QR Code"
+        aria-label={ariaLabel}
       >
         <rect width={total} height={total} fill="#ffffff" />
         <path d={pathData} fill="#09090b" />

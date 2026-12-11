@@ -55,7 +55,7 @@ describe('PostHog Telemetry Touchpoints & Zero-Sensitive-Data Invariant', () => 
         host: 'https://eu.i.posthog.com',
         distinctId: deriveOpaqueDistinctId('acme-secret-instance'),
         service: 'glassgate-api',
-        version: '0.1.2',
+        version: '0.1.3',
       },
       flushAt: 100,
       fetchImpl: async (url, init) => {

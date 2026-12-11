@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bot,
@@ -187,14 +187,20 @@ export function OnboardingDock({
     void initRuntimeApiBase().then(() => setMcpUrl(getMcpUrl()));
   }, []);
 
+  const prevAgentDoneRef = useRef(progress.agentDone);
+  const prevToolDoneRef = useRef(progress.toolDone);
+
   useEffect(() => {
+    const agentJustFinished = !prevAgentDoneRef.current && progress.agentDone;
+    const toolJustFinished = !prevToolDoneRef.current && progress.toolDone;
+    prevAgentDoneRef.current = progress.agentDone;
+    prevToolDoneRef.current = progress.toolDone;
+
     if (progress.allDone) return;
-    if (activeStep === 'agent' && progress.agentDone) {
-      setActiveStep(progress.nextStepId);
-    } else if (activeStep === 'tool' && progress.toolDone) {
+    if (agentJustFinished || toolJustFinished) {
       setActiveStep(progress.nextStepId);
     }
-  }, [activeStep, progress.agentDone, progress.toolDone, progress.allDone, progress.nextStepId]);
+  }, [progress.agentDone, progress.toolDone, progress.allDone, progress.nextStepId]);
 
   const activeProviders = useMemo(
     () => new Set(activeConnections.map((c) => c.provider.toLowerCase())),

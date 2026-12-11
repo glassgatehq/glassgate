@@ -124,12 +124,12 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          name: macos-release
+          path: dist-release
 
       - name: Assemble release assets & checksums
         run: |
-          mkdir -p dist-release
-          cp artifacts/macos-release/Glassgate-* dist-release/
+          ls -la dist-release/Glassgate-*
           (cd dist-release && sha256sum Glassgate-* > SHA256SUMS.txt)
 
       - name: Generate release notes

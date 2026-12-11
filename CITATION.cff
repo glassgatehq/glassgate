@@ -7,7 +7,7 @@ authors:
     given-names: Markus
 repository-code: "https://github.com/glassgatehq/glassgate"
 license: AGPL-3.0-only
-version: "0.1.2"
+version: "0.1.3"
 date-released: "2026-12-11"
 abstract: >-
   Independent open-source control plane for AI clients and agents providing
