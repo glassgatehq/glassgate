@@ -70,7 +70,7 @@ HELP
   esac
 done
 
-PKG_VERSION="0.1.1"
+PKG_VERSION="0.1.2"
 if command -v node >/dev/null 2>&1 && [[ -f "$ROOT_DIR/package.json" ]]; then
   PKG_VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$ROOT_DIR/package.json','utf8')).version)")"
 fi
