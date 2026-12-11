@@ -17,11 +17,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Custom App (`remote_mcp`) OAuth Credential Scoping & Secret Pinning:** Scoped manual `workspace_oauth_apps` credentials per custom app origin (`remote_mcp:<origin>`) so separate custom apps do not overwrite each other's Client IDs, and moved manual `client_secret` sealing after OAuth discovery so `allowedHosts` pins to the discovered `token_endpoint` host rather than the MCP server host.
 
+## [0.1.2] - 2026-12-11
+
 ### Security
-- **Resolved all 27 GitHub Dependabot vulnerability alerts:**
-  - Upgraded `zod` from `3.25.76` to `4.6.7` across all workspace packages to remediate `CVE-2023-54404` (`GHSA-mrhx-c7xc-m3w5`, High — OOM via oversized constrained collections), updated two-argument `z.record(key, value)` calls and `zodToJsonSchema()` for Zod v4 internals, and preserved API backward compatibility for older macOS/iOS companion clients (`UuidSchema` via `z.guid()` matching Zod v3 / PostgreSQL UUID semantics and identical OpenAPI schema output).
-  - Upgraded `vitest` (and `@vitest/mocker`) from `4.1.2` to `4.1.12` across all workspaces to remediate `CVE-2026-84373` (`GHSA-82fw-gwwq-j7x9`) and `CVE-2026-112949` (`GHSA-qxg6-89mg-rqv8`).
+- **Resolved all 27 GitHub Dependabot vulnerability alerts (`#20`):**
+  - Upgraded `zod` from `3.25.76` to `4.6.7` across all workspace packages to remediate `CVE-2023-54404` (`GHSA-mrhx-c7xc-m3w5`, High — OOM via oversized constrained collections), migrated `z.record(key, value)` call sites and `zodToJsonSchema()` to Zod v4 internals, and preserved full API backward compatibility for older macOS/iOS companion clients (`UuidSchema` via `z.guid()` matching Zod v3 / PostgreSQL UUID acceptance and unchanged OpenAPI 3.1.0 schema output).
+  - Upgraded `vitest` (and `@vitest/mocker`) from `4.1.2` to `5.1.2` (`#20`, `#32`) across all workspaces to remediate `CVE-2026-84373` (`GHSA-82fw-gwwq-j7x9`) and `CVE-2026-112949` (`GHSA-qxg6-89mg-rqv8`).
   - Removed unused `drizzle-kit` and `drizzle-orm` dependencies from `packages/database/package.json`, eliminating the legacy transitive `esbuild@0.18.20` (`GHSA-67mh-4wv8-2f99`).
+
+### Changed
+- **Runtime & tooling dependencies (`#16`, `#21`, `#32`, `#33`, `#34`):** Updated `next` (`16.5.1`), `jose` (`6.3.0`), `lucide-react` (`1.88.0`), `turbo` (`2.11.14`), `@types/node` (`22.20.7`), `@types/react` (`19.3.3`), `@types/react-dom` (`19.3.0`), and Python ONNX firewall sidecar requirements (`fastapi>=0.167.0`, `uvicorn[standard]>=0.56.0`, `onnxruntime>=1.32.0`, `transformers>=5.27.0`, `huggingface-hub>=2.7.0`, `numpy>=2.5.5`, `pydantic>=2.14.4`).
+- **CI/CD & Dependabot hygiene (`#21`, `#32`):** Updated GitHub Actions workflows (`actions/checkout@v7`, `actions/setup-python@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`, and Docker actions v4/v6/v7) to Node 24 / ESM releases, added Node LTS and major-version guardrails to `.github/dependabot.yml`, and updated `NOTICE` and the Web Cockpit Open-Source Notices panel.
+- **Documentation (`#19`):** Simplified `README.md` for clearer onboarding and quick-start navigation.
+
+### Upgrade Notes
+- **No database migrations required:** No SQL migration files were added or modified since `v0.1.1`.
+- **Backward compatible:** Existing macOS (`v0.1.0`/`v0.1.1`), iOS, Web, and MCP clients continue working without modification.
 
 ## [0.1.1] - 2026-12-10
 

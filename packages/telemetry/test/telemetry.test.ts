@@ -112,7 +112,7 @@ describe('@glassgate/telemetry', () => {
         host: 'https://eu.i.posthog.com',
         distinctId: deriveOpaqueDistinctId('test-instance'),
         service: 'glassgate-api',
-        version: '0.1.1',
+        version: '0.1.2',
       },
       fetchImpl: async (url, init) => {
         requests.push({
