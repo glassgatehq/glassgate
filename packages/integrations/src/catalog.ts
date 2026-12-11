@@ -58,7 +58,9 @@ export const CONNECTOR_CATALOG: ConnectorTemplate[] = [
     subtitle: 'Official OAuth MCP · Analytics & flags',
     category: 'data',
     authMode: 'oauth_mcp',
-    defaultMcpUrl: 'https://mcp.posthog.com/mcp',
+    // PostHog defaults to CLI mode (single `exec` tool) for non-Cursor clients; request
+    // `mode=tools` so Glassgate can apply per-tool read/write classification, approvals, and firewall rules.
+    defaultMcpUrl: 'https://mcp.posthog.com/mcp?mode=tools',
     defaultAllowedHosts: ['mcp.posthog.com', 'app.posthog.com', 'us.posthog.com', 'eu.posthog.com'],
     defaultResources: 'default',
   },

@@ -114,6 +114,7 @@ describe('Extended Connector Catalog, Workspace OAuth Apps & Gmail/Spotify Tool 
     expect(byProvider.get('huggingface')?.defaultMcpUrl).toBe('https://huggingface.co/mcp');
     expect(byProvider.get('wordpress')?.defaultMcpUrl).toBe('https://public-api.wordpress.com/wpcom/v2/mcp/v1');
     expect(byProvider.get('gmail')?.defaultMcpUrl).toBe('https://gmailmcp.googleapis.com/mcp/v1');
+    expect(byProvider.get('posthog')?.defaultMcpUrl).toBe('https://mcp.posthog.com/mcp?mode=tools');
 
     // 2. First Gmail OAuth start saves workspace Google OAuth client ID and builds offline consent URL
     const gmailStart1 = await fetch(`${apiBaseUrl}/v1/connections/oauth/start`, {

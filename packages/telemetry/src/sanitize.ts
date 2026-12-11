@@ -203,6 +203,16 @@ export function isFalsyEnvFlag(value: string | undefined): boolean {
   return norm === '0' || norm === 'false' || norm === 'no' || norm === 'off';
 }
 
+export function resolvePosthogApiKey(...candidates: Array<string | undefined>): string {
+  for (const candidate of candidates) {
+    const trimmed = (candidate ?? '').trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  return DEFAULT_POSTHOG_API_KEY;
+}
+
 export function normalizePosthogHost(rawHost: string | undefined): string {
   const candidate = (rawHost ?? '').trim() || DEFAULT_POSTHOG_HOST;
   try {
