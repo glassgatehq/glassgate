@@ -28,9 +28,9 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     ignore:
-      # Track even-numbered Node LTS images only (skip odd non-LTS majors like 25-alpine)
+      # Track even-numbered Node LTS images only (skip odd non-LTS majors like 23-alpine and 25-alpine)
       - dependency-name: "node"
-        versions: [">=25, <26"]
+        versions: [">=23, <24", ">=25, <26"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
