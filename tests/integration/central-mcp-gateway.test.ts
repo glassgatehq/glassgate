@@ -677,4 +677,424 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
     const connsAfter = ((await connsAfterRes.json()) as { connections: Array<{ id: string; display_name: string }> }).connections;
     expect(connsAfter.length).toBe(connsBefore.length);
   });
+
+  it('connects CIMD-only MCP 2025-11-25 server (like mcp.tldraw.com) with RFC 8707 resource on token exchange and OAuth-aware Check', async () => {
+    const loginRes = await fetch(`${apiBaseUrl}/v1/auth/dev-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'founder@glassgate.local' }),
+    });
+    const { token: humanToken } = (await loginRes.json()) as { token: string };
+
+    // Spin up a mock CIMD-only MCP 2025-11-25 server (DCR disabled, CIMD enabled, strict RFC 8707 resource check)
+    let cimdUpstreamPort = 0;
+    let seenAuthClientId: string | null = null;
+    let seenAuthResource: string | null = null;
+    let seenTokenResource: string | null = null;
+    let seenTokenClientId: string | null = null;
+    let seenProtocolVersionHeader: string | undefined;
+    let sawInitializedNotification = false;
+    const cimdCodes = new Map<string, { codeChallenge: string; clientId: string; resource: string | null }>();
+    const cimdAccessToken = `cimd_tok_${crypto.randomBytes(12).toString('hex')}`;
+
+    const cimdUpstream = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${cimdUpstreamPort}`);
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+
+      if (reqUrl.pathname === '/.well-known/oauth-protected-resource/mcp') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            resource: `http://127.0.0.1:${cimdUpstreamPort}/mcp`,
+            authorization_servers: [`http://127.0.0.1:${cimdUpstreamPort}`],
+            scopes_supported: ['openid', 'profile', 'email', 'offline_access'],
+            resource_documentation: 'https://docs.example.com',
+          }),
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/.well-known/oauth-authorization-server') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            issuer: `http://127.0.0.1:${cimdUpstreamPort}`,
+            authorization_endpoint: `http://127.0.0.1:${cimdUpstreamPort}/oauth/authorize`,
+            token_endpoint: `http://127.0.0.1:${cimdUpstreamPort}/oauth/token`,
+            token_endpoint_auth_methods_supported: ['client_secret_basic', 'none', 'client_secret_post'],
+            code_challenge_methods_supported: ['S256'],
+            client_id_metadata_document_supported: true,
+          }),
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/oauth/authorize' && req.method === 'GET') {
+        seenAuthClientId = reqUrl.searchParams.get('client_id');
+        seenAuthResource = reqUrl.searchParams.get('resource');
+        const redirectUri = reqUrl.searchParams.get('redirect_uri')!;
+        const state = reqUrl.searchParams.get('state')!;
+        const codeChallenge = reqUrl.searchParams.get('code_challenge')!;
+        // Fetch and validate Glassgate's live CIMD document just like Clerk does
+        const cimdDocRes = await fetch(seenAuthClientId!);
+        expect(cimdDocRes.status).toBe(200);
+        const cimdDoc = (await cimdDocRes.json()) as { client_id: string; redirect_uris: string[]; token_endpoint_auth_method: string };
+        expect(cimdDoc.client_id).toBe(seenAuthClientId);
+        expect(cimdDoc.redirect_uris).toContain(redirectUri);
+        expect(cimdDoc.token_endpoint_auth_method).toBe('none');
+
+        const code = `cimd_code_${crypto.randomBytes(8).toString('hex')}`;
+        cimdCodes.set(code, { codeChallenge, clientId: seenAuthClientId!, resource: seenAuthResource });
+        const cb = new URL(redirectUri);
+        cb.searchParams.set('code', code);
+        cb.searchParams.set('state', state);
+        res.writeHead(302, { Location: cb.toString() });
+        res.end();
+        return;
+      }
+
+      if (reqUrl.pathname === '/oauth/token' && req.method === 'POST') {
+        const form = new URLSearchParams(rawBody);
+        const code = form.get('code') ?? '';
+        const verifier = form.get('code_verifier') ?? '';
+        seenTokenClientId = form.get('client_id');
+        seenTokenResource = form.get('resource');
+        const entry = cimdCodes.get(code);
+        cimdCodes.delete(code);
+        const expected = crypto.createHash('sha256').update(verifier).digest('base64url');
+        if (!entry || entry.codeChallenge !== expected || !seenTokenResource || seenTokenResource !== entry.resource) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            access_token: cimdAccessToken,
+            refresh_token: 'cimd_ref_123',
+            token_type: 'Bearer',
+            expires_in: 3600,
+          }),
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/mcp' && req.method === 'POST') {
+        if (req.headers.authorization !== `Bearer ${cimdAccessToken}`) {
+          res.writeHead(401, {
+            'Content-Type': 'application/json',
+            'WWW-Authenticate': `Bearer resource_metadata="http://127.0.0.1:${cimdUpstreamPort}/.well-known/oauth-protected-resource/mcp", scope="openid profile email offline_access"`,
+          });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const rpc = JSON.parse(rawBody) as { id?: unknown; method: string };
+        if (rpc.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'cimd-sess-1' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: { protocolVersion: '2025-11-25', serverInfo: { name: 'Canvas MCP' }, capabilities: { tools: {} } },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === 'notifications/initialized') {
+          sawInitializedNotification = true;
+          res.writeHead(202).end();
+          return;
+        }
+        if (rpc.method === 'tools/list') {
+          seenProtocolVersionHeader = req.headers['mcp-protocol-version'] as string | undefined;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: {
+                tools: [
+                  { name: 'canvas_read', description: 'Read canvas', annotations: { readOnlyHint: true } },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+      }
+
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => {
+      cimdUpstream.listen(0, '127.0.0.1', () => {
+        cimdUpstreamPort = (cimdUpstream.address() as { port: number }).port;
+        resolve();
+      });
+    });
+
+    // Dedicated API instance serving its own CIMD document at /.well-known/oauth-client.json
+    const { app: cimdApi, config: cimdConfig } = await buildApp({
+      pool,
+      allowDevAuth: true,
+      allowLocalMcp: true,
+      executorUrl,
+    });
+    const cimdApiUrl = await cimdApi.listen({ port: 0, host: '127.0.0.1' });
+    cimdConfig.publicUrl = cimdApiUrl;
+    cimdConfig.oauthClientMetadataUrl = `${cimdApiUrl}/.well-known/oauth-client.json`;
+
+    try {
+      // 1. Verify both CIMD endpoints serve spec-valid documents
+      const selfDocRes = await fetch(`${cimdApiUrl}/.well-known/oauth-client.json`);
+      expect(selfDocRes.status).toBe(200);
+      const selfDoc = (await selfDocRes.json()) as {
+        client_id: string;
+        redirect_uris: string[];
+        token_endpoint_auth_method: string;
+      };
+      expect(selfDoc.client_id).toBe(`${cimdApiUrl}/.well-known/oauth-client.json`);
+      expect(selfDoc.redirect_uris).toEqual([`${cimdApiUrl}/v1/connections/oauth/callback`]);
+      expect(selfDoc.token_endpoint_auth_method).toBe('none');
+
+      const localDocRes = await fetch(`${cimdApiUrl}/.well-known/oauth-client-local.json`);
+      expect(localDocRes.status).toBe(200);
+      const localDoc = (await localDocRes.json()) as { client_id: string; redirect_uris: string[] };
+      expect(localDoc.client_id).toBe(`${cimdApiUrl}/.well-known/oauth-client-local.json`);
+      expect(localDoc.redirect_uris).toContain('http://127.0.0.1:4000/v1/connections/oauth/callback');
+      expect(localDoc.redirect_uris).toContain('http://localhost:4000/v1/connections/oauth/callback');
+
+      // 2. OAuth-aware Check (/v1/gateways/discover) returns 200 with CIMD readiness instead of raw 401 failure
+      const checkRes = await fetch(`${cimdApiUrl}/v1/gateways/discover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${humanToken}` },
+        body: JSON.stringify({
+          id: 'canvas-app',
+          name: 'Custom App',
+          url: `http://127.0.0.1:${cimdUpstreamPort}/mcp`,
+        }),
+      });
+      expect(checkRes.status).toBe(200);
+      const checkData = (await checkRes.json()) as {
+        requiresAuth: boolean;
+        authInfo?: { mode: string; ready: boolean };
+      };
+      expect(checkData.requiresAuth).toBe(true);
+      expect(checkData.authInfo?.mode).toBe('cimd');
+      expect(checkData.authInfo?.ready).toBe(true);
+
+      // 3. 1-click OAuth start succeeds via CIMD without manual Client ID
+      const startRes = await fetch(`${cimdApiUrl}/v1/connections/oauth/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${humanToken}` },
+        body: JSON.stringify({
+          workspaceId: DEMO_IDS.workspaceId,
+          provider: 'remote_mcp',
+          displayName: 'Canvas CIMD MCP',
+          mcpUrl: `http://127.0.0.1:${cimdUpstreamPort}/mcp`,
+          allowInsecureLocal: true,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const startData = (await startRes.json()) as {
+        requiresAuth: boolean;
+        authorizeUrl: string;
+        clientAuthMode: string;
+      };
+      expect(startData.clientAuthMode).toBe('cimd');
+      const authResp = await fetch(startData.authorizeUrl, { redirect: 'manual' });
+      expect(authResp.status).toBe(302);
+      const callbackLoc = new URL(authResp.headers.get('location')!);
+
+      // 4. Callback exchanges code with RFC 8707 resource + discovers tools over MCP 2025-11-25
+      const cbRes = await fetch(
+        `${cimdApiUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(callbackLoc.searchParams.get('code')!)}&state=${encodeURIComponent(callbackLoc.searchParams.get('state')!)}`,
+      );
+      expect(cbRes.status).toBe(200);
+      const cbHtml = await cbRes.text();
+      expect(cbHtml).toContain('Canvas CIMD MCP connected (1 tools discovered)');
+      expect(seenAuthClientId).toBe(`${cimdApiUrl}/.well-known/oauth-client.json`);
+      expect(seenTokenClientId).toBe(`${cimdApiUrl}/.well-known/oauth-client.json`);
+      expect(seenAuthResource).toBe(`http://127.0.0.1:${cimdUpstreamPort}/mcp`);
+      expect(seenTokenResource).toBe(`http://127.0.0.1:${cimdUpstreamPort}/mcp`);
+      expect(sawInitializedNotification).toBe(true);
+      expect(seenProtocolVersionHeader).toBe('2025-11-25');
+    } finally {
+      await cimdApi.close();
+      cimdUpstream.closeAllConnections();
+      await new Promise<void>((r) => cimdUpstream.close(() => r()));
+    }
+  });
+
+  it('scopes manual remote_mcp OAuth credentials per origin and pins client_secret to discovered token_endpoint host', async () => {
+    const loginRes = await fetch(`${apiBaseUrl}/v1/auth/dev-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'founder@glassgate.local' }),
+    });
+    const { token: humanToken } = (await loginRes.json()) as { token: string };
+
+    // Split hosts: MCP server on 127.0.0.1, Authorization Server on localhost
+    let mcpPort = 0;
+    let asPort = 0;
+    let seenSecretOnTokenHost = false;
+    const splitCodes = new Map<string, string>();
+
+    const asServer = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? '/', `http://localhost:${asPort}`);
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+
+      if (reqUrl.pathname === '/.well-known/oauth-authorization-server') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            issuer: `http://localhost:${asPort}`,
+            authorization_endpoint: `http://localhost:${asPort}/oauth/authorize`,
+            token_endpoint: `http://localhost:${asPort}/oauth/token`,
+            token_endpoint_auth_methods_supported: ['client_secret_post'],
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/oauth/authorize') {
+        const redirectUri = reqUrl.searchParams.get('redirect_uri')!;
+        const state = reqUrl.searchParams.get('state')!;
+        const codeChallenge = reqUrl.searchParams.get('code_challenge')!;
+        const code = `split_code_${crypto.randomBytes(6).toString('hex')}`;
+        splitCodes.set(code, codeChallenge);
+        const cb = new URL(redirectUri);
+        cb.searchParams.set('code', code);
+        cb.searchParams.set('state', state);
+        res.writeHead(302, { Location: cb.toString() });
+        res.end();
+        return;
+      }
+      if (reqUrl.pathname === '/oauth/token' && req.method === 'POST') {
+        const form = new URLSearchParams(rawBody);
+        const code = form.get('code') ?? '';
+        const secret = form.get('client_secret');
+        const expected = splitCodes.get(code);
+        splitCodes.delete(code);
+        const verifier = form.get('code_verifier') ?? '';
+        const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+        if (!expected || expected !== challenge || secret !== 'split_secret_xyz') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_client' }));
+          return;
+        }
+        seenSecretOnTokenHost = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'split_tok_ok', token_type: 'Bearer', expires_in: 3600 }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const mcpServer = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${mcpPort}`);
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+
+      if (reqUrl.pathname === '/.well-known/oauth-protected-resource/mcp') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            resource: `http://127.0.0.1:${mcpPort}/mcp`,
+            authorization_servers: [`http://localhost:${asPort}`],
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/mcp' && req.method === 'POST') {
+        if (req.headers.authorization !== 'Bearer split_tok_ok') {
+          res.writeHead(401, {
+            'Content-Type': 'application/json',
+            'WWW-Authenticate': `Bearer resource_metadata="http://127.0.0.1:${mcpPort}/.well-known/oauth-protected-resource/mcp"`,
+          });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const rpc = JSON.parse(rawBody) as { id?: unknown; method: string };
+        if (rpc.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} } } }));
+          return;
+        }
+        if (rpc.method === 'notifications/initialized') {
+          res.writeHead(202).end();
+          return;
+        }
+        if (rpc.method === 'tools/list') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [] } }));
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => {
+      asServer.listen(0, '127.0.0.1', () => {
+        asPort = (asServer.address() as { port: number }).port;
+        resolve();
+      });
+    });
+    await new Promise<void>((resolve) => {
+      mcpServer.listen(0, '127.0.0.1', () => {
+        mcpPort = (mcpServer.address() as { port: number }).port;
+        resolve();
+      });
+    });
+
+    const splitClientId = `split_client_id_${mcpPort}`;
+    try {
+      const startRes = await fetch(`${apiBaseUrl}/v1/connections/oauth/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${humanToken}` },
+        body: JSON.stringify({
+          workspaceId: DEMO_IDS.workspaceId,
+          provider: 'remote_mcp',
+          displayName: 'Split Host MCP',
+          mcpUrl: `http://127.0.0.1:${mcpPort}/mcp`,
+          clientId: splitClientId,
+          clientSecret: 'split_secret_xyz',
+          allowInsecureLocal: true,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const { authorizeUrl } = (await startRes.json()) as { authorizeUrl: string };
+      const authResp = await fetch(authorizeUrl, { redirect: 'manual' });
+      expect(authResp.status).toBe(302);
+      const cbLoc = new URL(authResp.headers.get('location')!);
+
+      // Callback exchanges code against http://localhost:<asPort>/oauth/token using sealed client_secret
+      // Previously this failed with CREDENTIAL_ENDPOINT_MISMATCH because allowedHosts was pinned to 127.0.0.1
+      const cbRes = await fetch(
+        `${apiBaseUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(cbLoc.searchParams.get('code')!)}&state=${encodeURIComponent(cbLoc.searchParams.get('state')!)}`,
+      );
+      expect(cbRes.status).toBe(200);
+      expect(seenSecretOnTokenHost).toBe(true);
+
+      // Verify saved workspace_oauth_apps row is scoped by origin, not bare 'remote_mcp'
+      const savedRows = await pool.query<{ provider_key: string }>(
+        `SELECT provider_key FROM workspace_oauth_apps WHERE workspace_id = $1 AND client_id = $2`,
+        [DEMO_IDS.workspaceId, splitClientId],
+      );
+      expect(savedRows.rows[0]?.provider_key).toBe(`remote_mcp:http://127.0.0.1:${mcpPort}`);
+    } finally {
+      await pool.query(
+        `DELETE FROM workspace_oauth_apps WHERE workspace_id = $1 AND provider_key LIKE 'remote_mcp:%'`,
+        [DEMO_IDS.workspaceId],
+      );
+      asServer.closeAllConnections();
+      mcpServer.closeAllConnections();
+      await new Promise<void>((r) => asServer.close(() => r()));
+      await new Promise<void>((r) => mcpServer.close(() => r()));
+    }
+  });
 });

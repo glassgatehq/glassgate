@@ -24,6 +24,11 @@ import {
   type MemoryRoutingRule,
 } from '@glassgate/contracts';
 import { withWorkspaceTransaction } from '@glassgate/database';
+import {
+  fetchClientIdMetadataDocument,
+  isValidCimdClientIdUrl,
+  type ClientIdMetadataDocument,
+} from '@glassgate/integrations';
 import { ensureDefaultMemoryVaultInTx } from '@glassgate/memory';
 import { createNoopTelemetryClient, type TelemetryClient } from '@glassgate/telemetry';
 import { isIpHostname, normalizeRpId, type ApiConfig } from '../config.js';
@@ -291,7 +296,23 @@ export function registerAuthRoutes(
     };
   }
 
-  // OAuth 2.1 & Protected Resource Metadata Discovery (RFC 8414 / RFC 9728)
+  const CIMD_DEFAULT_SCOPES = ['mcp:tools', 'memory:read', 'memory:propose', 'skills:read'];
+
+  async function resolveCimdClient(clientId: string): Promise<ClientIdMetadataDocument | null> {
+    if (!isValidCimdClientIdUrl(clientId, config.allowLocalMcp)) {
+      return null;
+    }
+    try {
+      return await fetchClientIdMetadataDocument(clientId, {
+        allowInsecureLocal: config.allowLocalMcp,
+        timeoutMs: 5_000,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  // OAuth 2.1 & Protected Resource Metadata Discovery (RFC 8414 / RFC 9728 / MCP 2025-11-25)
   const authorizationServerMeta = (workspaceId?: string) => {
     const prefix = workspaceId ? `/w/${workspaceId}` : '';
     return {
@@ -304,6 +325,7 @@ export function registerAuthRoutes(
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       scopes_supported: ['mcp:tools', 'memory:read', 'memory:propose', 'skills:read', 'git:sign'],
+      client_id_metadata_document_supported: true,
     };
   };
 
@@ -534,11 +556,18 @@ export function registerAuthRoutes(
         [q.client_id],
       );
       const oc = ocRes.rows[0];
-      if (!oc || oc.revoked_at || !oc.redirect_uris.includes(q.redirect_uri)) {
-        return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
-      }
-      if (paramWorkspaceId && oc.workspace_id !== UuidSchema.parse(paramWorkspaceId)) {
-        return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Client does not belong to this workspace', requestId: req.id });
+      if (oc) {
+        if (oc.revoked_at || !oc.redirect_uris.includes(q.redirect_uri)) {
+          return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
+        }
+        if (paramWorkspaceId && oc.workspace_id !== UuidSchema.parse(paramWorkspaceId)) {
+          return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Client does not belong to this workspace', requestId: req.id });
+        }
+      } else {
+        const cimdDoc = await resolveCimdClient(q.client_id);
+        if (!cimdDoc || !cimdDoc.redirect_uris.includes(q.redirect_uri)) {
+          return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
+        }
       }
     }
 
@@ -803,6 +832,69 @@ export function registerAuthRoutes(
       userWorkspaces.length > 0;
 
     if (!row || row.revoked_at) {
+      if (!row) {
+        const cimdDoc = await resolveCimdClient(q.client_id);
+        if (cimdDoc) {
+          if (q.redirect_uri && !cimdDoc.redirect_uris.includes(q.redirect_uri)) {
+            return reply.code(400).send({ code: 'INVALID_REDIRECT_URI', message: 'Redirect URI mismatch', requestId: req.id });
+          }
+          if (userWorkspaces.length === 0) {
+            return reply.code(403).send({ code: 'FORBIDDEN', message: 'No workspace available', requestId: req.id });
+          }
+          let effectiveWorkspaceId = userWorkspaces[0]!.id;
+          if (q.workspaceId) {
+            const parsedTarget = UuidSchema.safeParse(q.workspaceId);
+            if (parsedTarget.success && userWorkspaces.some((w) => w.id === parsedTarget.data)) {
+              effectiveWorkspaceId = parsedTarget.data;
+            }
+          }
+          const effectiveWorkspaceName =
+            userWorkspaces.find((w) => w.id === effectiveWorkspaceId)?.name ?? 'Workspace';
+          const requestedScopes = q.scope ? q.scope.split(/\s+/).filter(Boolean) : CIMD_DEFAULT_SCOPES;
+          const { connections, skills, memoryVaults, profiles } = await withWorkspaceTransaction(
+            pool,
+            effectiveWorkspaceId,
+            async (client) => {
+              const connsRes = await client.query<{ id: string; provider: string; display_name: string; status: string }>(
+                "SELECT id, provider, display_name, status FROM connections WHERE workspace_id = $1 AND status = 'active' ORDER BY created_at DESC",
+                [effectiveWorkspaceId],
+              );
+              const skillsRes = await client.query<{ id: string; slug: string; name: string }>(
+                'SELECT id, slug, name FROM skills WHERE workspace_id = $1 ORDER BY updated_at DESC',
+                [effectiveWorkspaceId],
+              );
+              await ensureDefaultMemoryVaultInTx(client, effectiveWorkspaceId);
+              const vaultsRes = await client.query<{ id: string; slug: string; name: string; stateless: boolean; is_default: boolean }>(
+                'SELECT id, slug, name, stateless, is_default FROM memory_vaults WHERE workspace_id = $1 ORDER BY is_default DESC, created_at ASC',
+                [effectiveWorkspaceId],
+              );
+              const profs = await ensureStarterProfiles(client, effectiveWorkspaceId);
+              return { connections: connsRes.rows, skills: skillsRes.rows, memoryVaults: vaultsRes.rows, profiles: profs };
+            },
+            { role: 'glassgate_app' },
+          );
+          return {
+            clientId: cimdDoc.client_id,
+            agentId: '',
+            agentName: cimdDoc.client_name,
+            clientType: inferClientType(cimdDoc.client_name),
+            workspaceId: effectiveWorkspaceId,
+            workspaceName: effectiveWorkspaceName,
+            workspaces: userWorkspaces,
+            canSelectWorkspace: userWorkspaces.length > 1,
+            currentProfileId: null,
+            currentPreset: 'balanced',
+            currentAllowedScopes: CIMD_DEFAULT_SCOPES,
+            currentMemoryRouting: null,
+            requestedScopes: requestedScopes.filter((s) => CIMD_DEFAULT_SCOPES.includes(s)),
+            allowedScopes: CIMD_DEFAULT_SCOPES,
+            connections,
+            skills,
+            memoryVaults,
+            profiles,
+          };
+        }
+      }
       return reply.code(404).send({
         code: 'INVALID_CLIENT',
         message: 'OAuth client not found or revoked. Reconnect from your app to register a new client.',
@@ -1280,7 +1372,170 @@ export function registerAuthRoutes(
       !oc.has_sessions &&
       oc.workspace_id === '20000000-0000-4000-8000-000000000001';
 
-    if (!oc || oc.revoked_at || !oc.redirect_uris.includes(body.redirect_uri) || (!oc.is_member && !isUnclaimedPending)) {
+    if (!oc) {
+      const cimdDoc = await resolveCimdClient(body.client_id);
+      if (!cimdDoc || !cimdDoc.redirect_uris.includes(body.redirect_uri)) {
+        return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
+      }
+      let targetWorkspaceId: string;
+      if (body.workspaceId) {
+        const parsedWs = UuidSchema.parse(body.workspaceId);
+        const memberCheck = await pool.query(
+          'SELECT 1 FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
+          [parsedWs, human.userId],
+        );
+        if ((memberCheck.rowCount ?? 0) === 0) {
+          return reply.code(403).send({ code: 'FORBIDDEN', message: 'Workspace access denied', requestId: req.id });
+        }
+        targetWorkspaceId = parsedWs;
+      } else {
+        const firstWs = await pool.query<{ workspace_id: string }>(
+          'SELECT workspace_id FROM workspace_members WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1',
+          [human.userId],
+        );
+        if (!firstWs.rows[0]) {
+          return reply.code(403).send({ code: 'FORBIDDEN', message: 'No workspace available', requestId: req.id });
+        }
+        targetWorkspaceId = firstWs.rows[0].workspace_id;
+      }
+
+      const cimdClientType = inferClientType(cimdDoc.client_name);
+      const redirect = new URL(body.redirect_uri);
+      if (body.decision === 'deny') {
+        telemetry.capture('oauth_consent_decided', {
+          decision: 'deny',
+          client_type: cimdClientType,
+        });
+        redirect.searchParams.set('error', 'access_denied');
+        if (body.state) redirect.searchParams.set('state', body.state);
+        return { redirectTo: redirect.toString() };
+      }
+
+      const ownerCheck = await pool.query(
+        "SELECT 1 FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 AND role = 'owner'",
+        [targetWorkspaceId, human.userId],
+      );
+      if ((ownerCheck.rowCount ?? 0) === 0) {
+        return reply.code(403).send({ code: 'FORBIDDEN', message: 'Owner role required to connect agents', requestId: req.id });
+      }
+
+      const requestedScopes = body.scope ? body.scope.split(/\s+/).filter(Boolean) : CIMD_DEFAULT_SCOPES;
+      const grantedScopes = requestedScopes.filter((s) => CIMD_DEFAULT_SCOPES.includes(s));
+      const hasExplicitScopes = Array.isArray(body.grantedScopes);
+      let finalScopes = hasExplicitScopes
+        ? body.grantedScopes!.filter((s): s is string => typeof s === 'string' && s.length > 0)
+        : grantedScopes.length
+          ? grantedScopes
+          : CIMD_DEFAULT_SCOPES;
+      let finalPreset = body.preset !== undefined ? PolicyPresetSchema.parse(body.preset) : 'balanced';
+      const parsedMemoryRouting =
+        body.memoryRouting === undefined
+          ? undefined
+          : body.memoryRouting === null
+            ? null
+            : MemoryRoutingRuleSchema.parse(body.memoryRouting);
+      let finalProfileId: string | null = null;
+
+      const code = generateOpaqueToken('gg_code', 24);
+      const codeHash = hashToken(code);
+      const expiresAt = new Date(Date.now() + 120_000).toISOString();
+
+      const cimdTxResult = await withWorkspaceTransaction(pool, targetWorkspaceId, async (client) => {
+        const isNoAccessGrant = !body.profileId && hasExplicitScopes && finalScopes.length === 0;
+        let finalMemoryRouting: MemoryRoutingRule | null =
+          parsedMemoryRouting !== undefined
+            ? parsedMemoryRouting
+            : isNoAccessGrant
+              ? { mode: 'none', vaults: [], defaultWriteVaultId: null }
+              : null;
+        let finalAllowAccessRequests =
+          typeof body.allowAccessRequests === 'boolean'
+            ? body.allowAccessRequests
+            : isNoAccessGrant
+              ? false
+              : true;
+
+        if (body.profileId) {
+          const profRes = await client.query<PermissionProfileRow>(
+            `SELECT id, base_preset, allowed_scopes, memory_routing, allow_access_requests
+             FROM permission_profiles
+             WHERE id = $1 AND workspace_id = $2`,
+            [body.profileId, targetWorkspaceId],
+          );
+          const prof = profRes.rows[0];
+          if (!prof) return { error: 'PROFILE_NOT_FOUND' as const };
+          finalProfileId = prof.id;
+          finalPreset = prof.base_preset;
+          finalScopes = Array.isArray(prof.allowed_scopes) ? prof.allowed_scopes : finalScopes;
+          finalMemoryRouting = prof.memory_routing ?? null;
+          finalAllowAccessRequests = prof.allow_access_requests ?? true;
+        }
+
+        const baseName = cimdDoc.client_name.slice(0, 68);
+        let agentName = baseName;
+        const nameExists = await client.query<{ id: string }>(
+          'SELECT id FROM agents WHERE workspace_id = $1 AND name = $2 LIMIT 1',
+          [targetWorkspaceId, agentName],
+        );
+        if (nameExists.rows[0]) {
+          agentName = `${baseName} (${crypto.randomBytes(3).toString('hex')})`;
+        }
+
+        const agentRes = await client.query<{ id: string }>(
+          `INSERT INTO agents (
+             workspace_id, name, client_type, attribution_confidence, preset, status,
+             allowed_scopes, profile_id, memory_routing, allow_access_requests, expires_at
+           ) VALUES ($1,$2,$3,'high',$4,'active',$5::jsonb,$6,$7::jsonb,$8, now() + interval '90 days')
+           RETURNING id`,
+          [
+            targetWorkspaceId,
+            agentName,
+            cimdClientType,
+            finalPreset,
+            JSON.stringify(finalScopes),
+            finalProfileId,
+            finalMemoryRouting ? JSON.stringify(finalMemoryRouting) : null,
+            finalAllowAccessRequests,
+          ],
+        );
+        const agentId = agentRes.rows[0]!.id;
+
+        await client.query(
+          `INSERT INTO oauth_auth_codes (
+             code_hash, workspace_id, agent_id, user_id, client_id, redirect_uri,
+             code_challenge, scopes, resource, expires_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`,
+          [
+            codeHash,
+            targetWorkspaceId,
+            agentId,
+            human.userId,
+            cimdDoc.client_id,
+            body.redirect_uri,
+            body.code_challenge,
+            JSON.stringify(finalScopes),
+            body.resource ?? null,
+            expiresAt,
+          ],
+        );
+        return { ok: true as const };
+      }, { role: 'glassgate_app' });
+
+      if ('error' in cimdTxResult) {
+        return reply.code(404).send({ code: 'PROFILE_NOT_FOUND', message: 'Selected security profile not found', requestId: req.id });
+      }
+
+      redirect.searchParams.set('code', code);
+      if (body.state) redirect.searchParams.set('state', body.state);
+      telemetry.capture('oauth_consent_decided', {
+        decision: 'allow',
+        client_type: cimdClientType,
+        routing_mode: 'cimd',
+      });
+      return { redirectTo: redirect.toString() };
+    }
+
+    if (oc.revoked_at || !oc.redirect_uris.includes(body.redirect_uri) || (!oc.is_member && !isUnclaimedPending)) {
       return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
     }
 
@@ -1650,14 +1905,34 @@ export function registerAuthRoutes(
         [entry.client_id],
       );
       const ocClient = ocClientRes.rows[0];
-      if (!ocClient || ocClient.revoked_at) {
+      if (ocClient) {
+        if (ocClient.revoked_at) {
+          return reply.code(400).send({ error: 'invalid_grant' });
+        }
+        if (
+          ocClient.client_secret_hash &&
+          (!reqClientSecret || !timingSafeEqualHex(hashToken(reqClientSecret), ocClient.client_secret_hash))
+        ) {
+          return reply.code(401).send({ error: 'invalid_client' });
+        }
+      } else if (isValidCimdClientIdUrl(entry.client_id, config.allowLocalMcp)) {
+        const cimdAgent = await withWorkspaceTransaction(
+          pool,
+          entry.workspace_id,
+          async (client) => {
+            const res = await client.query<{ status: string; revoked_at: Date | null }>(
+              'SELECT status, revoked_at FROM agents WHERE id = $1 AND workspace_id = $2',
+              [entry.agent_id, entry.workspace_id],
+            );
+            return res.rows[0];
+          },
+          { role: 'glassgate_app' },
+        );
+        if (!cimdAgent || cimdAgent.revoked_at || cimdAgent.status !== 'active') {
+          return reply.code(400).send({ error: 'invalid_grant' });
+        }
+      } else {
         return reply.code(400).send({ error: 'invalid_grant' });
-      }
-      if (
-        ocClient.client_secret_hash &&
-        (!reqClientSecret || !timingSafeEqualHex(hashToken(reqClientSecret), ocClient.client_secret_hash))
-      ) {
-        return reply.code(401).send({ error: 'invalid_client' });
       }
       if (!verifyPkceS256(body.code_verifier ?? '', entry.code_challenge)) {
         return reply.code(400).send({ error: 'invalid_grant', error_description: 'PKCE verification failed' });

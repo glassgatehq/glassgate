@@ -1548,6 +1548,15 @@ export function ConnectionsView({
     name: string;
     url: string;
   }) => Promise<{
+    requiresAuth?: boolean;
+    authInfo?: {
+      mode: 'cimd' | 'dcr' | 'manual_required' | 'token_only';
+      ready: boolean;
+      authorizationServer?: string;
+      scopesSupported?: string[];
+      resourceDocumentation?: string;
+      message: string;
+    };
     tools: Array<{ name: string; description?: string }>;
     resources?: Array<{ uri: string; name: string; title?: string; mimeType?: string }>;
     prompts?: Array<{ name: string; title?: string; description?: string }>;
@@ -1647,6 +1656,13 @@ export function ConnectionsView({
     hasUiApps: boolean;
     serverTitle?: string;
     iconUrl?: string;
+    requiresAuth?: boolean;
+    authInfo?: {
+      mode: 'cimd' | 'dcr' | 'manual_required' | 'token_only';
+      ready: boolean;
+      authorizationServer?: string;
+      message: string;
+    };
   } | null>(null);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
@@ -2268,6 +2284,7 @@ export function ConnectionsView({
               popup?.close();
               setOauthError(err instanceof Error ? err.message : 'Sign-in failed');
               setShowOauthAppInputs(true);
+              setShowMoreConnectOptions(true);
             } finally {
               setStartingOAuth(false);
             }
@@ -2276,19 +2293,29 @@ export function ConnectionsView({
           const isRemoteMcp = modalItem.provider === 'remote_mcp';
           const shortName = isRemoteMcp ? 'Custom App' : modalItem.name;
 
-          const showFormSubmit =
+          const hasManualToken = Boolean(secretTokenInput.trim());
+          const useTokenSubmit =
             (needsOneTimeOAuthSetup && connectTab === 'token') ||
-            (!needsOneTimeOAuthSetup &&
-              (Boolean(secretTokenInput.trim()) || (needsManualUrl && Boolean(baseUrlInput.trim()))));
-
-          const showOAuthAction =
-            Boolean(onStartOAuth) &&
-            (!needsOneTimeOAuthSetup || connectTab === 'oauth');
+            (!needsOneTimeOAuthSetup && hasManualToken) ||
+            !onStartOAuth;
+          const showOAuthAction = Boolean(onStartOAuth) && !useTokenSubmit;
+          const showFormSubmit = useTokenSubmit;
 
           return (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (showOAuthAction) {
+                  if (
+                    startingOAuth ||
+                    (needsOneTimeOAuthSetup && !oauthClientId.trim()) ||
+                    (!needsOneTimeOAuthSetup && needsManualUrl && !baseUrlInput.trim())
+                  ) {
+                    return;
+                  }
+                  void triggerOAuthConnect();
+                  return;
+                }
                 setSaving(true);
                 setOauthError(null);
                 try {
@@ -2368,7 +2395,7 @@ export function ConnectionsView({
                 {needsManualUrl && (
                   <div className="flex flex-col gap-2">
                     <Label htmlFor="conn-url" className="text-xs text-muted-foreground">
-                      Server URL
+                      App URL
                     </Label>
                     <div className="flex gap-2">
                       <Input
@@ -2407,7 +2434,15 @@ export function ConnectionsView({
                                   hasUiApps: resList.some((r) => r.uri.startsWith('ui://')),
                                   serverTitle: srvTitle,
                                   iconUrl: snap.serverInfo?.iconUrl,
+                                  requiresAuth: snap.requiresAuth,
+                                  authInfo: snap.authInfo,
                                 });
+                                if (snap.authInfo && !snap.authInfo.ready) {
+                                  setShowMoreConnectOptions(true);
+                                  if (snap.authInfo.mode === 'manual_required') {
+                                    setShowOauthAppInputs(true);
+                                  }
+                                }
                                 if (
                                   srvTitle &&
                                   (!displayName.trim() ||
@@ -2437,7 +2472,23 @@ export function ConnectionsView({
                       )}
                     </div>
                     {discoverError && <OAuthErrorBox>{discoverError}</OAuthErrorBox>}
-                    {discoveredTools && (
+                    {discoveredMeta?.requiresAuth && discoveredMeta.authInfo ? (
+                      <div className="rounded-xl border border-border/80 bg-muted/35 p-3 text-xs flex flex-col gap-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                          <span>
+                            {discoveredMeta.serverTitle ? `${discoveredMeta.serverTitle} · ` : ''}
+                            {discoveredMeta.authInfo.ready
+                              ? 'Ready to sign in'
+                              : discoveredMeta.authInfo.mode === 'token_only'
+                                ? 'API key needed'
+                                : 'App credentials needed'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground leading-relaxed">
+                          {discoveredMeta.authInfo.message}
+                        </p>
+                      </div>
+                    ) : discoveredTools && (
                       <div className="rounded-xl border border-border/80 bg-muted/35 p-3 text-xs flex flex-col gap-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
                           <span>
@@ -2585,33 +2636,6 @@ export function ConnectionsView({
                   </div>
                 )}
 
-                {showOAuthAction && !needsOneTimeOAuthSetup && showOauthAppInputs && (
-                  <div className="flex flex-col gap-2 rounded-2xl border border-border/80 bg-muted/25 p-3.5">
-                    <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-background px-2.5 py-1.5">
-                      <span className="text-[11px] text-muted-foreground shrink-0">Redirect</span>
-                      <code className="flex-1 truncate font-mono text-[11px] select-all">
-                        {resolvedCallbackUrl}
-                      </code>
-                      <CopyButton value={resolvedCallbackUrl} label="Copy" />
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <Input
-                        value={oauthClientId}
-                        onChange={(e) => setOauthClientId(e.target.value)}
-                        placeholder="Client ID"
-                        className="h-8 rounded-lg text-xs font-mono"
-                      />
-                      <Input
-                        type="password"
-                        value={oauthClientSecret}
-                        onChange={(e) => setOauthClientSecret(e.target.value)}
-                        placeholder="Client Secret (optional)"
-                        className="h-8 rounded-lg text-xs font-mono"
-                      />
-                    </div>
-                  </div>
-                )}
-
                 {pendingAuthorizeUrl && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs">
                     <span className="text-muted-foreground">Popup blocked by browser.</span>
@@ -2659,46 +2683,41 @@ export function ConnectionsView({
                   </div>
                 )}
 
-                {!needsOneTimeOAuthSetup && (
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setShowMoreConnectOptions((v) => !v)}
-                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                    >
-                      <span>
-                        {needsManualUrl ? 'Token or account label' : 'Options (label, token, scope)'}
-                      </span>
-                      {showMoreConnectOptions ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-                    </button>
-
-                    {isOAuthApp && serverMeta?.oauthConfigured && !showOauthAppInputs && (
+                {!needsOneTimeOAuthSetup && (() => {
+                  const isAdvancedOpen = showMoreConnectOptions || showOauthAppInputs;
+                  return (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => setShowOauthAppInputs(true)}
-                        className="text-[11px] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                        onClick={() => {
+                          const next = !isAdvancedOpen;
+                          setShowMoreConnectOptions(next);
+                          if (!next) setShowOauthAppInputs(false);
+                        }}
+                        className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
                       >
-                        Switch OAuth app
+                        <span>Advanced</span>
+                        {isAdvancedOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
                       </button>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  );
+                })()}
 
-                {!needsOneTimeOAuthSetup && showMoreConnectOptions && (
-                  <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-muted/20 p-3.5">
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="conn-name" className="text-xs">Account label</Label>
+                {!needsOneTimeOAuthSetup && (showMoreConnectOptions || showOauthAppInputs) && (
+                  <div className="flex flex-col gap-2.5 rounded-2xl border border-border/80 bg-muted/20 p-3 max-h-[38vh] overflow-y-auto">
+                    <div className="flex flex-col gap-1">
+                      <Label htmlFor="conn-name" className="text-xs">Name (optional)</Label>
                       <Input
                         id="conn-name"
                         value={displayName}
                         onChange={(e) => setDisplayName(e.target.value)}
                         placeholder={modalItem.name}
-                        className="h-9 rounded-xl text-xs"
+                        className="h-8 rounded-lg text-xs"
                       />
                     </div>
 
                     {modalItem.provider === 'wordpress' && (
-                      <div className="flex flex-col gap-1.5">
+                      <div className="flex flex-col gap-1">
                         <Label htmlFor="conn-wp-url" className="text-xs">Server URL (for self-hosted WordPress)</Label>
                         <Input
                           id="conn-wp-url"
@@ -2706,24 +2725,54 @@ export function ConnectionsView({
                           value={baseUrlInput}
                           onChange={(e) => setBaseUrlInput(e.target.value)}
                           placeholder={urlPlaceholder}
-                          className="h-9 rounded-xl font-mono text-xs"
+                          className="h-8 rounded-lg font-mono text-xs"
                         />
                       </div>
                     )}
 
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="conn-token" className="text-xs">Access token (optional)</Label>
+                    <div className="flex flex-col gap-1">
+                      <Label htmlFor="conn-token" className="text-xs">API key or access token (optional)</Label>
                       <Input
                         id="conn-token"
                         type="password"
                         value={secretTokenInput}
                         onChange={(e) => setSecretTokenInput(e.target.value)}
                         placeholder="Paste API key or personal access token"
-                        className="h-9 rounded-xl font-mono text-xs"
+                        className="h-8 rounded-lg font-mono text-xs"
                       />
                     </div>
 
-                    <div className="flex flex-col gap-1.5">
+                    {Boolean(onStartOAuth) && (
+                      <div className="flex flex-col gap-1.5 pt-1.5 border-t border-border/60">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          Custom OAuth credentials (optional)
+                        </span>
+                        <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-1">
+                          <span className="text-[11px] text-muted-foreground shrink-0">Redirect URL</span>
+                          <code className="flex-1 truncate font-mono text-[11px] select-all">
+                            {resolvedCallbackUrl}
+                          </code>
+                          <CopyButton value={resolvedCallbackUrl} label="Copy" />
+                        </div>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <Input
+                            value={oauthClientId}
+                            onChange={(e) => setOauthClientId(e.target.value)}
+                            placeholder="Client ID"
+                            className="h-8 rounded-lg text-xs font-mono"
+                          />
+                          <Input
+                            type="password"
+                            value={oauthClientSecret}
+                            onChange={(e) => setOauthClientSecret(e.target.value)}
+                            placeholder="Client Secret"
+                            className="h-8 rounded-lg text-xs font-mono"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-1">
                       <Label htmlFor="conn-res" className="text-xs">
                         Scope limit (optional)
                       </Label>
@@ -2732,7 +2781,7 @@ export function ConnectionsView({
                         value={resourceInput}
                         onChange={(e) => setResourceInput(e.target.value)}
                         placeholder={modalItem.resourcePlaceholder}
-                        className="h-9 rounded-xl text-xs"
+                        className="h-8 rounded-lg text-xs"
                       />
                     </div>
                   </div>
@@ -2759,7 +2808,7 @@ export function ConnectionsView({
                     ) : needsOneTimeOAuthSetup ? (
                       `Save & Continue with ${shortName}`
                     ) : isRemoteMcp ? (
-                      'Continue'
+                      'Connect'
                     ) : isOpenPublicMcp ? (
                       `Connect ${shortName}`
                     ) : (
@@ -2771,11 +2820,11 @@ export function ConnectionsView({
                 {showFormSubmit && (
                   <Button
                     type="submit"
-                    variant={showOAuthAction ? 'outline' : 'default'}
-                    className="h-10 w-full rounded-xl font-medium"
+                    className="h-11 w-full rounded-xl font-medium"
                     disabled={
                       saving ||
-                      (needsOneTimeOAuthSetup && connectTab === 'token' && !secretTokenInput.trim())
+                      (needsOneTimeOAuthSetup && connectTab === 'token' && !secretTokenInput.trim()) ||
+                      (!needsOneTimeOAuthSetup && needsManualUrl && !baseUrlInput.trim())
                     }
                   >
                     {saving ? (
@@ -2783,10 +2832,8 @@ export function ConnectionsView({
                         <Loader2 className="animate-spin" />
                         Connecting...
                       </>
-                    ) : secretTokenInput.trim() ? (
-                      isRemoteMcp ? 'Connect with token' : `Connect ${shortName} with token`
                     ) : (
-                      'Connect directly'
+                      isRemoteMcp ? 'Connect with key' : `Connect ${shortName} with token`
                     )}
                   </Button>
                 )}

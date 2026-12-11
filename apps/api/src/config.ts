@@ -1,5 +1,7 @@
+import net from 'node:net';
 import type { TelemetryClient } from '@glassgate/telemetry';
 import { loadExecutorAuthTokenFromEnv, validateExecutorAuthToken } from '@glassgate/credentials';
+import { isBlockedIp, isValidCimdClientIdUrl } from '@glassgate/integrations';
 
 export interface ApiConfig {
   port: number;
@@ -7,6 +9,7 @@ export interface ApiConfig {
   publicUrl: string;
   mcpUrl: string;
   webOrigin: string;
+  oauthClientMetadataUrl?: string;
   executorUrl: string;
   executorAuthToken?: string;
   instanceId: string;
@@ -193,6 +196,12 @@ export function loadConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
       process.env.GOOGLE_AUTH_CLIENT_SECRET ??
       ''
     ).trim() || undefined;
+  const oauthClientMetadataUrl =
+    (
+      overrides.oauthClientMetadataUrl ??
+      process.env.GLASSGATE_OAUTH_CLIENT_METADATA_URL ??
+      ''
+    ).trim() || undefined;
   if (googleAuthClientId && !googleAuthClientSecret) {
     throw new Error(
       'GLASSGATE_GOOGLE_AUTH_CLIENT_SECRET (or GOOGLE_AUTH_CLIENT_SECRET) is required when Google Auth client ID is configured.',
@@ -210,6 +219,7 @@ export function loadConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
     publicUrl,
     mcpUrl,
     webOrigin,
+    oauthClientMetadataUrl,
     executorUrl,
     executorAuthToken,
     instanceId: overrides.instanceId ?? process.env.GLASSGATE_INSTANCE_ID ?? 'glassgate-local-alpha',
@@ -250,5 +260,80 @@ export function loadConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
     trustProxy: overrides.trustProxy ?? parseTrustProxy(process.env.GLASSGATE_TRUST_PROXY),
     telemetry: overrides.telemetry,
     telemetryDisabled: overrides.telemetryDisabled,
+  };
+}
+
+export const DEFAULT_LOCAL_CIMD_URL = 'https://api.glassgate.org/.well-known/oauth-client-local.json';
+
+export const LOCAL_LOOPBACK_OAUTH_CALLBACK_URIS = [
+  'http://127.0.0.1:4000/v1/connections/oauth/callback',
+  'http://localhost:4000/v1/connections/oauth/callback',
+] as const;
+
+export interface ResolvedUpstreamClientMetadata {
+  url?: string;
+  mode: 'self' | 'configured' | 'local_public' | 'disabled' | 'unavailable';
+  unavailableReason?: string;
+}
+
+function isPublicHttpsOrigin(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+      return false;
+    }
+    if (net.isIP(host) && isBlockedIp(host)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveUpstreamClientMetadata(
+  config: Pick<ApiConfig, 'publicUrl' | 'oauthClientMetadataUrl' | 'allowLocalMcp'>,
+  callbackUrl: string,
+): ResolvedUpstreamClientMetadata {
+  const configured = config.oauthClientMetadataUrl?.trim();
+  if (configured) {
+    const lowered = configured.toLowerCase();
+    if (lowered === 'none' || lowered === 'off' || lowered === 'false') {
+      return {
+        mode: 'disabled',
+        unavailableReason:
+          'OAuth Client ID Metadata Documents (CIMD) are disabled via GLASSGATE_OAUTH_CLIENT_METADATA_URL=none.',
+      };
+    }
+    if (isValidCimdClientIdUrl(configured, Boolean(config.allowLocalMcp))) {
+      return { url: configured, mode: 'configured' };
+    }
+    return {
+      mode: 'unavailable',
+      unavailableReason:
+        'GLASSGATE_OAUTH_CLIENT_METADATA_URL must be an HTTPS URL with a non-root path (e.g. https://example.com/.well-known/oauth-client.json).',
+    };
+  }
+
+  if (isPublicHttpsOrigin(config.publicUrl)) {
+    return {
+      url: `${config.publicUrl.replace(/\/+$/, '')}/.well-known/oauth-client.json`,
+      mode: 'self',
+    };
+  }
+
+  if ((LOCAL_LOOPBACK_OAUTH_CALLBACK_URIS as readonly string[]).includes(callbackUrl)) {
+    return {
+      url: DEFAULT_LOCAL_CIMD_URL,
+      mode: 'local_public',
+    };
+  }
+
+  return {
+    mode: 'unavailable',
+    unavailableReason:
+      'This endpoint uses OAuth Client ID Metadata Documents (CIMD), which requires a public HTTPS GLASSGATE_PUBLIC_URL, default local port 4000, or GLASSGATE_OAUTH_CLIENT_METADATA_URL.',
   };
 }

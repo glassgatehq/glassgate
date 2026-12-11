@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **MCP `2025-11-25` OAuth & Protocol Compliance (Client & Server):**
+  - Added OAuth Client ID Metadata Document (CIMD) endpoints (`/.well-known/oauth-client.json` for Managed SaaS and public-HTTPS self-hosted instances, plus `/.well-known/oauth-client-local.json` for default `localhost:4000` self-hosted setups) and `GLASSGATE_OAUTH_CLIENT_METADATA_URL` override/opt-out support.
+  - Updated upstream MCP OAuth discovery (`discoverUpstreamMcpOAuth`) to follow MCP `2025-11-25` client registration precedence (preconfigured > CIMD > cached/fresh DCR > manual credentials), parse `WWW-Authenticate` `scope` challenges, and forward RFC 8707 `resource` and `token_endpoint_auth_method` through `upstream_oauth_states` (`0028_mcp_oauth_2025_11_25.sql`) and `apps/executor` for both initial token exchange and refresh.
+  - Upgraded the federated MCP client (`@glassgate/integrations`) to negotiate `2025-11-25`, send `MCP-Protocol-Version` on post-initialize requests, send `notifications/initialized`, and surface `403 insufficient_scope` re-auth challenges.
+  - Added server-side CIMD support (`client_id_metadata_document_supported: true`) in Glassgate's OAuth 2.1 Authorization Server (`apps/api`) with SSRF guards, strict metadata validation, and multi-workspace isolation.
+  - Made Custom App URL checks (`/v1/gateways/discover`) OAuth-aware and simplified the Connect modal to a single **Connect** action with manual API keys and custom OAuth credentials grouped cleanly under **Advanced**.
+
+### Fixed
+- **Custom App (`remote_mcp`) OAuth Credential Scoping & Secret Pinning:** Scoped manual `workspace_oauth_apps` credentials per custom app origin (`remote_mcp:<origin>`) so separate custom apps do not overwrite each other's Client IDs, and moved manual `client_secret` sealing after OAuth discovery so `allowedHosts` pins to the discovered `token_endpoint` host rather than the MCP server host.
+
 ## [0.1.2] - 2026-12-11
 
 ### Security

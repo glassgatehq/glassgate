@@ -4,8 +4,6 @@ import { globalToolMetrics } from './metrics.js';
 import { redactSensitiveOutput, type FederatedMcpTool, type McpToolCallResult } from './mcp-gateway.js';
 import { UpstreamUnauthorizedError } from './errors.js';
 
-export { UpstreamUnauthorizedError };
-
 export const GMAIL_REST_BASE_URL = 'https://gmail.googleapis.com/gmail/v1';
 export const GOOGLE_CALENDAR_REST_BASE_URL = 'https://www.googleapis.com/calendar/v3';
 export const GOOGLE_DRIVE_REST_BASE_URL = 'https://www.googleapis.com/drive/v3';
