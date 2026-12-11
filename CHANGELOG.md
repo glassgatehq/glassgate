@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Native Multi-Arch Container Builds & Atomic Manifest Publishing (`build-images.yml`, `nightly.yml`):** Replaced QEMU `linux/arm64` emulation with native `ubuntu-24.04-arm` runners alongside `ubuntu-latest` (`linux/amd64`) to eliminate intermittent Next.js/`@vercel/og` `SIGILL` build crashes, and switched to two-stage digest builds with atomic `docker buildx imagetools create` manifest tagging so `:latest`/release tags are never partially published across services.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
