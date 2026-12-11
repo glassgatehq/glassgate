@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { sanitizeOAuthAuthorizeUrl } from '../../lib/safe-url';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -2147,12 +2148,18 @@ export function ConnectionsView({
                 clientSecret: oauthClientSecret.trim() || undefined,
               });
               if (res.requiresAuth && res.authorizeUrl) {
+                const safeUrl = sanitizeOAuthAuthorizeUrl(res.authorizeUrl);
+                if (!safeUrl) {
+                  popup?.close();
+                  setOauthError('Blocked unsafe OAuth authorization URL returned by upstream server.');
+                  return;
+                }
                 if (popup && !popup.closed) {
-                  popup.location.href = res.authorizeUrl;
+                  popup.location.href = safeUrl;
                   popup.focus();
                   setModalItem(null);
                 } else {
-                  setPendingAuthorizeUrl(res.authorizeUrl);
+                  setPendingAuthorizeUrl(safeUrl);
                 }
               } else if (res.connected) {
                 popup?.close();
@@ -2884,11 +2891,17 @@ export function ConnectionsView({
                           mcpUrl: detailsConn.base_url ?? undefined,
                         });
                         if (res.requiresAuth && res.authorizeUrl) {
+                          const safeUrl = sanitizeOAuthAuthorizeUrl(res.authorizeUrl);
+                          if (!safeUrl) {
+                            popup?.close();
+                            setReconnectError('Blocked unsafe OAuth authorization URL returned by upstream server.');
+                            return;
+                          }
                           if (popup && !popup.closed) {
-                            popup.location.href = res.authorizeUrl;
+                            popup.location.href = safeUrl;
                             popup.focus();
                           } else {
-                            setReconnectAuthUrl(res.authorizeUrl);
+                            setReconnectAuthUrl(safeUrl);
                           }
                         } else if (res.connected) {
                           popup?.close();

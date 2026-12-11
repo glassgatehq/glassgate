@@ -184,7 +184,7 @@ export async function seedSyntheticDemo(pool: Pool): Promise<void> {
        ON CONFLICT (id) DO NOTHING`,
       [DEMO_IDS.githubConnectionId, DEMO_IDS.workspaceId],
     );
-  });
+  }, { role: null });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

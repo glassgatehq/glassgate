@@ -1741,4 +1741,262 @@ describe('Mandatory Security Release Tests (RLS, Replay, Race, Lockdown, Scope)'
       await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[tenantAUserId, tenantBUserId]]).catch(() => {});
     }
   });
+
+  it('18. v0.2.1 security hardening: default RLS role, SSE CORS allowlist, device key rotation & pairing step-up, push/device IDOR, Clef model allowlist, workspace delete', async () => {
+    // 1. withWorkspaceTransaction defaults to NOBYPASSRLS glassgate_app role when role is omitted
+    const currentRole = await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+      const r = await client.query<{ cur: string }>('SELECT current_user AS cur');
+      return r.rows[0]?.cur;
+    });
+    expect(currentRole).toBe('glassgate_app');
+
+    const { app } = await buildApp({
+      pool,
+      allowDevAuth: true,
+      hostedMode: true,
+      webOrigin: 'https://app.example.com',
+      publicUrl: 'https://api.example.com',
+      telemetryDisabled: true,
+    });
+
+    const ownerUserId = crypto.randomUUID();
+    const memberUserId = crypto.randomUUID();
+    const wsId = crypto.randomUUID();
+    const ownerToken = generateOpaqueToken('gg_hs', 24);
+    const ownerNoStepUpToken = generateOpaqueToken('gg_hs', 24);
+    const recoveryToken = generateOpaqueToken('gg_hs', 24);
+    const memberToken = generateOpaqueToken('gg_hs', 24);
+
+    try {
+      await pool.query(
+        `INSERT INTO users (id, email, display_name, role)
+         VALUES ($1, $2, 'Sec Owner', 'owner'), ($3, $4, 'Sec Member', 'member')`,
+        [ownerUserId, `sec-own-${ownerUserId.slice(0, 8)}@example.com`, memberUserId, `sec-mem-${memberUserId.slice(0, 8)}@example.com`],
+      );
+      await pool.query(
+        `INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'Sec Hardening WS')`,
+        [wsId, `sec-hardening-${wsId.slice(0, 8)}`],
+      );
+      await pool.query(
+        `INSERT INTO workspace_members (workspace_id, user_id, role)
+         VALUES ($1, $2, 'owner'), ($1, $3, 'member')`,
+        [wsId, ownerUserId, memberUserId],
+      );
+      await pool.query(
+        `INSERT INTO human_sessions (user_id, token_hash, auth_method, step_up_verified_at, expires_at)
+         VALUES
+           ($1, $2, 'passkey', now(), now() + interval '1 hour'),
+           ($1, $3, 'passkey', NULL, now() + interval '1 hour'),
+           ($1, $4, 'recovery', NULL, now() + interval '1 hour'),
+           ($5, $6, 'passkey', now(), now() + interval '1 hour')`,
+        [
+          ownerUserId,
+          hashToken(ownerToken),
+          hashToken(ownerNoStepUpToken),
+          hashToken(recoveryToken),
+          memberUserId,
+          hashToken(memberToken),
+        ],
+      );
+
+      // 2. Recovery sessions CANNOT mint device pairing challenges (prevents step-up bypass)
+      const recPairRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/pairing-challenge',
+        headers: { Authorization: `Bearer ${recoveryToken}` },
+        payload: { workspaceId: wsId, deviceName: 'Rogue Mac', platform: 'macos' },
+      });
+      expect(recPairRes.statusCode).toBe(403);
+      expect((recPairRes.json() as { code: string }).code).toBe('STEP_UP_REQUIRED');
+
+      // 3. Pair owner's legitimate device
+      const pairRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/pairing-challenge',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+        payload: { workspaceId: wsId, deviceName: 'Owner Mac', platform: 'macos', scope: 'workspace' },
+      });
+      expect(pairRes.statusCode).toBe(201);
+      const { pairingToken } = pairRes.json() as { pairingToken: string };
+
+      const ownerKey1 = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const ownerPub1 = ownerKey1.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const pairSig = crypto.sign('sha256', Buffer.from(pairingToken), ownerKey1.privateKey).toString('base64');
+
+      const enrollRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/enroll',
+        payload: {
+          pairingToken,
+          publicKeyPem: ownerPub1,
+          algorithm: 'ecdsa-p256-sha256',
+          purpose: 'approval',
+          possessionSignatureBase64: pairSig,
+        },
+      });
+      expect(enrollRes.statusCode).toBe(201);
+      const { userDeviceId, deviceId: wsDeviceId, sessionToken: deviceSessionToken } = enrollRes.json() as {
+        userDeviceId: string;
+        deviceId: string;
+        sessionToken: string;
+      };
+
+      // 4. Device sessions also CANNOT mint new pairing challenges
+      const devPairRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/pairing-challenge',
+        headers: { Authorization: `Bearer ${deviceSessionToken}` },
+        payload: { workspaceId: wsId, deviceName: 'Chained Mac', platform: 'macos' },
+      });
+      expect(devPairRes.statusCode).toBe(403);
+      expect((devPairRes.json() as { code: string }).code).toBe('STEP_UP_REQUIRED');
+
+      // 5. Initial approval-key enrollment works from device's own session,
+      //    but rotating it later OR replacing from a non-step-up web session MUST fail closed!
+      const challenge = `glassgate:approval-key:v1:${userDeviceId}`;
+      const sig1 = crypto.sign('sha256', Buffer.from(challenge), ownerKey1.privateKey).toString('base64');
+      const rogueKey = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const roguePub = rogueKey.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const rogueSig = crypto.sign('sha256', Buffer.from(challenge), rogueKey.privateKey).toString('base64');
+
+      // Non-step-up web session cannot enroll approval key
+      const webNoStepUpEnroll = await app.inject({
+        method: 'POST',
+        url: `/v1/user-devices/${userDeviceId}/approval-key`,
+        headers: { Authorization: `Bearer ${ownerNoStepUpToken}` },
+        payload: {
+          publicKeyPem: roguePub,
+          algorithm: 'ecdsa-p256-sha256',
+          possessionSignatureBase64: rogueSig,
+          challenge,
+        },
+      });
+      expect(webNoStepUpEnroll.statusCode).toBe(403);
+      expect((webNoStepUpEnroll.json() as { code: string }).code).toBe('STEP_UP_REQUIRED');
+
+      // Device's own session CAN enroll its initial approval key
+      const initEnroll = await app.inject({
+        method: 'POST',
+        url: `/v1/user-devices/${userDeviceId}/approval-key`,
+        headers: { Authorization: `Bearer ${deviceSessionToken}` },
+        payload: {
+          publicKeyPem: ownerPub1,
+          algorithm: 'ecdsa-p256-sha256',
+          possessionSignatureBase64: sig1,
+          challenge,
+        },
+      });
+      expect(initEnroll.statusCode).toBe(201);
+
+      // Once enrolled, even the device session CANNOT silently rotate to a DIFFERENT key without step-up
+      const rotateBlocked = await app.inject({
+        method: 'POST',
+        url: `/v1/user-devices/${userDeviceId}/approval-key`,
+        headers: { Authorization: `Bearer ${deviceSessionToken}` },
+        payload: {
+          publicKeyPem: roguePub,
+          algorithm: 'ecdsa-p256-sha256',
+          possessionSignatureBase64: rogueSig,
+          challenge,
+        },
+      });
+      expect(rotateBlocked.statusCode).toBe(403);
+      expect((rotateBlocked.json() as { code: string }).code).toBe('STEP_UP_REQUIRED');
+
+      // 6. Cross-member IDOR blocked on /v1/push/register and /v1/devices/:id/revoke
+      const hijackPush = await app.inject({
+        method: 'POST',
+        url: '/v1/push/register',
+        headers: { Authorization: `Bearer ${memberToken}` },
+        payload: {
+          workspaceId: wsId,
+          deviceId: wsDeviceId,
+          apnsToken: 'attacker_apns_token_1234567890',
+          environment: 'production',
+        },
+      });
+      expect(hijackPush.statusCode).toBe(404);
+
+      const hijackRevoke = await app.inject({
+        method: 'POST',
+        url: `/v1/devices/${wsDeviceId}/revoke`,
+        headers: { Authorization: `Bearer ${memberToken}` },
+        payload: { workspaceId: wsId },
+      });
+      expect(hijackRevoke.statusCode).toBe(403);
+
+      // 7. Firewall config rejects path-injection cloudflareModel
+      const badClef = await app.inject({
+        method: 'PUT',
+        url: '/v1/firewall/config',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+        payload: {
+          workspaceId: wsId,
+          enabled: true,
+          mode: 'enforce',
+          provider: 'cloudflare_clef',
+          cloudflareModel: '../../../memberships',
+          zdrMode: true,
+          hooks: [],
+        },
+      });
+      expect(badClef.statusCode).toBe(400);
+
+      // 8. SSE /v1/events does NOT reflect untrusted Origins
+      await app.listen({ port: 0, host: '127.0.0.1' });
+      const addr = app.server.address() as { port: number };
+      const sseController = new AbortController();
+      const sseRes = await fetch(`http://127.0.0.1:${addr.port}/v1/events?workspaceId=${wsId}`, {
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          Origin: 'https://evil.example',
+        },
+        signal: sseController.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get('access-control-allow-origin')).toBeNull();
+      expect(sseRes.headers.get('x-content-type-options')).toBe('nosniff');
+      sseController.abort();
+
+      // Allowed origin IS reflected cleanly
+      const sseController2 = new AbortController();
+      const sseGoodRes = await fetch(`http://127.0.0.1:${addr.port}/v1/events?workspaceId=${wsId}`, {
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          Origin: 'https://app.example.com',
+        },
+        signal: sseController2.signal,
+      });
+      expect(sseGoodRes.status).toBe(200);
+      expect(sseGoodRes.headers.get('access-control-allow-origin')).toBe('https://app.example.com');
+      expect(sseGoodRes.headers.get('access-control-allow-credentials')).toBe('true');
+      sseController2.abort();
+
+      // 9. Workspace delete succeeds cleanly without querying encrypted_credentials
+      const keepWsId = crypto.randomUUID();
+      await pool.query(`INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'Keep Space')`, [
+        keepWsId,
+        `keep-space-${keepWsId.slice(0, 8)}`,
+      ]);
+      await pool.query(
+        `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`,
+        [keepWsId, ownerUserId],
+      );
+      try {
+        const delWs = await app.inject({
+          method: 'DELETE',
+          url: `/v1/workspaces/${wsId}`,
+          headers: { Authorization: `Bearer ${ownerToken}` },
+          payload: { confirmName: 'Sec Hardening WS', devConfirm: true },
+        });
+        expect(delWs.statusCode).toBe(200);
+      } finally {
+        await pool.query('DELETE FROM workspaces WHERE id = $1', [keepWsId]).catch(() => {});
+      }
+    } finally {
+      await app.close();
+      await pool.query('DELETE FROM workspaces WHERE id = $1', [wsId]).catch(() => {});
+      await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[ownerUserId, memberUserId]]).catch(() => {});
+    }
+  });
 });

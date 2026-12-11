@@ -53,7 +53,7 @@ describe('Glassgate Semantic & Content Tool Firewall (MCP + Hosted API-Key Meter
       await client.query('DELETE FROM workspace_api_keys WHERE workspace_id = $1', [
         DEMO_IDS.workspaceId,
       ]);
-    });
+    }, { role: 'glassgate_executor' });
 
     // 1. Mock upstream MCP server (simulates Gmail/Slack/Calculator tools with benign, injected, secret-leaking, & poisoned outputs)
     let upstreamPort = 0;

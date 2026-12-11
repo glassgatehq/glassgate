@@ -4851,7 +4851,6 @@ export function registerAuthRoutes(
         'skills',
         'resources',
         'tools',
-        'encrypted_credentials',
         'credential_refs',
         'upstream_oauth_states',
         'connections',

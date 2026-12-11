@@ -1,4 +1,5 @@
 import { apiFetch } from './api';
+import { sanitizeOAuthAuthorizeUrl } from './safe-url';
 
 export const GOOGLE_AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: 'Google sign-in was cancelled.',
@@ -41,7 +42,11 @@ export async function startGoogleOAuthRedirect(input: {
     method: 'POST',
     body: JSON.stringify(input),
   });
-  window.location.href = res.authorizeUrl;
+  const safeUrl = sanitizeOAuthAuthorizeUrl(res.authorizeUrl);
+  if (!safeUrl) {
+    throw new Error('Blocked unsafe Google authorization URL.');
+  }
+  window.location.href = safeUrl;
 }
 
 export async function openGoogleOAuthPopup(input: {
@@ -58,19 +63,23 @@ export async function openGoogleOAuthPopup(input: {
     }),
   });
 
-  const expectedOrigin = new URL(res.authorizeUrl).origin;
+  const safeUrl = sanitizeOAuthAuthorizeUrl(res.authorizeUrl);
+  if (!safeUrl) {
+    throw new Error('Blocked unsafe Google authorization URL.');
+  }
+  const expectedOrigin = new URL(safeUrl).origin;
   const width = 500;
   const height = 640;
   const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
   const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
   const popup = window.open(
-    res.authorizeUrl,
+    safeUrl,
     'glassgate-google-auth',
     `width=${width},height=${height},left=${left},top=${top},popup=yes`,
   );
   if (!popup) {
     if (input.allowRedirectFallback) {
-      window.location.href = res.authorizeUrl;
+      window.location.href = safeUrl;
       return { redirected: true };
     }
     throw new Error('Popup blocked. Allow popups for Glassgate or enroll a passkey in Profile.');

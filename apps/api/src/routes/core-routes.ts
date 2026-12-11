@@ -532,7 +532,9 @@ export function registerCoreRoutes(
   config: ApiConfig,
   firewallService: FirewallService = new FirewallService(config),
   telemetry: TelemetryClient = createNoopTelemetryClient('glassgate-api'),
+  allowedOrigins?: ReadonlySet<string>,
 ) {
+  const sseAllowedOrigins = allowedOrigins ?? new Set<string>([config.webOrigin]);
   // Workspaces
   app.get('/v1/workspaces', async (req, reply) => {
     const human = await requireHuman(pool, req, reply);
@@ -4011,7 +4013,7 @@ export function registerCoreRoutes(
             ? 404
             : err.code === 'EXPIRED'
               ? 410
-              : err.code === 'GRANT_MODE_NOT_PERMITTED' || err.code === 'RECOVERY_NOT_PERMITTED'
+              : err.code === 'GRANT_MODE_NOT_PERMITTED' || err.code === 'INVALID_GRANT_TARGET' || err.code === 'RECOVERY_NOT_PERMITTED'
                 ? 400
                 : err.code === 'FORBIDDEN'
                   ? 403
@@ -4281,7 +4283,7 @@ export function registerCoreRoutes(
             ? 404
             : err.code === 'EXPIRED'
               ? 410
-              : err.code === 'GRANT_MODE_NOT_PERMITTED' || err.code === 'RECOVERY_NOT_PERMITTED'
+              : err.code === 'GRANT_MODE_NOT_PERMITTED' || err.code === 'INVALID_GRANT_TARGET' || err.code === 'RECOVERY_NOT_PERMITTED'
                 ? 400
                 : err.code === 'INVALID_PROOF' ||
                     err.code === 'DEVICE_REVOKED' ||
@@ -4329,7 +4331,7 @@ export function registerCoreRoutes(
         const status =
           err.code === 'NOT_FOUND'
             ? 404
-            : err.code === 'GRANT_MODE_NOT_PERMITTED' || err.code === 'RECOVERY_NOT_PERMITTED'
+            : err.code === 'GRANT_MODE_NOT_PERMITTED' || err.code === 'INVALID_GRANT_TARGET' || err.code === 'RECOVERY_NOT_PERMITTED'
               ? 400
               : err.code === 'INVALID_PROOF' ||
                   err.code === 'DEVICE_REVOKED' ||
@@ -4758,14 +4760,19 @@ export function registerCoreRoutes(
       lastId = maxIds.length > 0 ? Math.max(...maxIds) : 0;
     }
 
-    const reqOrigin = req.headers.origin;
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const corsOrigin = reqOrigin && sseAllowedOrigins.has(reqOrigin) ? reqOrigin : undefined;
     reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
-      ...(reqOrigin ? { 'Access-Control-Allow-Origin': reqOrigin, 'Access-Control-Allow-Credentials': 'true' } : {}),
+      'X-Content-Type-Options': 'nosniff',
+      Vary: 'Origin',
+      ...(corsOrigin
+        ? { 'Access-Control-Allow-Origin': corsOrigin, 'Access-Control-Allow-Credentials': 'true' }
+        : {}),
     });
     reply.raw.flushHeaders?.();
     const safeWrite = (chunk: string): boolean => {
@@ -5437,6 +5444,17 @@ export function registerCoreRoutes(
     }
 
     const fingerprint = publicKeyFingerprint(body.publicKeyPem);
+    const isOwnDeviceSession = human.userDeviceId === userDeviceId;
+    const isInitialOrIdempotentEnrollment =
+      !ud.approval_public_key_pem || ud.approval_key_fingerprint === fingerprint;
+    if (!human.stepUpVerified && !(isOwnDeviceSession && isInitialOrIdempotentEnrollment)) {
+      return reply.code(403).send({
+        code: 'STEP_UP_REQUIRED',
+        message: 'Fresh passkey or Google step-up verification is required to enroll or rotate a device approval key.',
+        requestId: req.id,
+      });
+    }
+
     const existingCaps = Array.isArray(ud.capabilities) ? ud.capabilities : [];
     const mergedCaps = Array.from(new Set([...existingCaps, ...body.capabilities]));
 
@@ -5595,6 +5613,13 @@ export function registerCoreRoutes(
   app.post('/v1/devices/pairing-challenge', async (req, reply) => {
     const human = await requireHuman(pool, req, reply);
     if (!human) return;
+    if (human.authMethod === 'device_enroll' || human.authMethod === 'recovery') {
+      return reply.code(403).send({
+        code: 'STEP_UP_REQUIRED',
+        message: 'Interactive passkey or Google session required to pair a new approval device.',
+        requestId: req.id,
+      });
+    }
     const body = PairDeviceRequestSchema.parse(req.body);
 
     const isAccountScope =
@@ -5862,22 +5887,48 @@ export function registerCoreRoutes(
     const workspaceId = UuidSchema.parse(((req.body ?? {}) as { workspaceId?: string }).workspaceId ?? '20000000-0000-4000-8000-000000000001');
     if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
 
-    const linkedUserDeviceId = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
-      const linkRes = await client.query<{ user_device_id: string }>(
-        'SELECT user_device_id FROM device_workspace_bindings WHERE workspace_id = $1 AND (device_id = $2 OR user_device_id = $2)',
+    const callerRoleRes = await pool.query<{ role: string }>(
+      'SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
+      [workspaceId, human.userId],
+    );
+    const isWorkspaceOwner = callerRoleRes.rows[0]?.role === 'owner';
+
+    const revokeResult = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
+      const devOwnerRes = await client.query<{ id: string; user_id: string }>(
+        'SELECT id, user_id FROM devices WHERE id = $1 AND workspace_id = $2',
+        [deviceId, workspaceId],
+      );
+      const linkRes = await client.query<{ user_device_id: string; device_id: string }>(
+        'SELECT user_device_id, device_id FROM device_workspace_bindings WHERE workspace_id = $1 AND (device_id = $2 OR user_device_id = $2)',
         [workspaceId, deviceId],
       );
+      const targetDeviceId = devOwnerRes.rows[0]?.id ?? linkRes.rows[0]?.device_id ?? deviceId;
+      let targetOwnerId = devOwnerRes.rows[0]?.user_id ?? null;
+      if (!targetOwnerId && linkRes.rows[0]?.device_id) {
+        const d2 = await client.query<{ user_id: string }>(
+          'SELECT user_id FROM devices WHERE id = $1 AND workspace_id = $2',
+          [linkRes.rows[0].device_id, workspaceId],
+        );
+        targetOwnerId = d2.rows[0]?.user_id ?? null;
+      }
+      if (!targetOwnerId) {
+        return { forbidden: false, notFound: true as const, linkedUserDeviceId: null, targetOwnerId: null };
+      }
+      if (targetOwnerId !== human.userId && !isWorkspaceOwner) {
+        return { forbidden: true as const, notFound: false, linkedUserDeviceId: null, targetOwnerId };
+      }
+
       await client.query(
         "UPDATE devices SET status = 'revoked', revoked_at = now() WHERE id = $1 AND workspace_id = $2",
-        [deviceId, workspaceId],
+        [targetDeviceId, workspaceId],
       );
       await client.query(
         'UPDATE device_keys SET revoked_at = now() WHERE device_id = $1 AND workspace_id = $2',
-        [deviceId, workspaceId],
+        [targetDeviceId, workspaceId],
       );
       await client.query(
         'DELETE FROM push_subscriptions WHERE device_id = $1 AND workspace_id = $2',
-        [deviceId, workspaceId],
+        [targetDeviceId, workspaceId],
       );
       if (linkRes.rows[0]?.user_device_id) {
         await client.query(
@@ -5888,15 +5939,38 @@ export function registerCoreRoutes(
       await client.query(
         `INSERT INTO outbox_events (workspace_id, event_type, payload)
          VALUES ($1, 'device.revoked', $2::jsonb)`,
-        [workspaceId, JSON.stringify({ deviceId })],
+        [workspaceId, JSON.stringify({ deviceId: targetDeviceId })],
       );
-      return linkRes.rows[0]?.user_device_id ?? null;
+      return {
+        forbidden: false,
+        notFound: false,
+        linkedUserDeviceId: linkRes.rows[0]?.user_device_id ?? null,
+        targetOwnerId,
+      };
     }, { role: 'glassgate_app' });
 
-    if (linkedUserDeviceId) {
-      await pool.query("UPDATE user_devices SET assign_mode = 'selected' WHERE id = $1 AND assign_mode = 'all_spaces'", [
-        linkedUserDeviceId,
-      ]);
+    if (revokeResult.forbidden) {
+      return reply.code(403).send({
+        code: 'FORBIDDEN',
+        message: 'You may only revoke your own devices unless you are a workspace owner.',
+        requestId: req.id,
+      });
+    }
+    if (revokeResult.notFound) {
+      return reply.code(404).send({
+        code: 'NOT_FOUND',
+        message: 'Device not found in workspace',
+        requestId: req.id,
+      });
+    }
+
+    // Only cascade account-level user_device / session revocation for the caller's own device
+    const linkedUserDeviceId = revokeResult.linkedUserDeviceId;
+    if (linkedUserDeviceId && revokeResult.targetOwnerId === human.userId) {
+      await pool.query(
+        "UPDATE user_devices SET assign_mode = 'selected' WHERE id = $1 AND user_id = $2 AND assign_mode = 'all_spaces'",
+        [linkedUserDeviceId, human.userId],
+      );
       const remaining = await pool.query<{ cnt: string }>(
         `SELECT COUNT(*)::text AS cnt
          FROM devices d
@@ -5906,12 +5980,12 @@ export function registerCoreRoutes(
       );
       if (Number(remaining.rows[0]?.cnt ?? 0) === 0) {
         await pool.query(
-          "UPDATE user_devices SET status = 'revoked', revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
-          [linkedUserDeviceId],
+          "UPDATE user_devices SET status = 'revoked', revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+          [linkedUserDeviceId, human.userId],
         );
         await pool.query(
-          'UPDATE human_sessions SET revoked_at = now() WHERE user_device_id = $1 AND revoked_at IS NULL',
-          [linkedUserDeviceId],
+          'UPDATE human_sessions SET revoked_at = now() WHERE user_device_id = $1 AND user_id = $2 AND revoked_at IS NULL',
+          [linkedUserDeviceId, human.userId],
         );
       }
     }
@@ -5945,14 +6019,23 @@ export function registerCoreRoutes(
         body.workspaceId,
         async (client) => {
           const r = await client.query<{ user_device_id: string }>(
-            'SELECT user_device_id FROM device_workspace_bindings WHERE workspace_id = $1 AND device_id = $2 AND enabled = true',
-            [body.workspaceId!, body.deviceId],
+            `SELECT dwb.user_device_id
+             FROM device_workspace_bindings dwb
+             JOIN devices d ON d.id = dwb.device_id AND d.workspace_id = dwb.workspace_id
+             WHERE dwb.workspace_id = $1 AND dwb.device_id = $2 AND dwb.enabled = true AND d.user_id = $3`,
+            [body.workspaceId!, body.deviceId, human.userId],
           );
           return r.rows[0]?.user_device_id ?? null;
         },
         { role: 'glassgate_app' },
       );
-      matchedUserDeviceId = mapped;
+      if (mapped) {
+        const ownedCheck = await pool.query<{ id: string }>(
+          "SELECT id FROM user_devices WHERE id = $1 AND user_id = $2 AND status = 'active'",
+          [mapped, human.userId],
+        );
+        matchedUserDeviceId = ownedCheck.rows[0]?.id ?? null;
+      }
     }
 
     if (matchedUserDeviceId) {
@@ -6032,8 +6115,8 @@ export function registerCoreRoutes(
 
     const registered = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
       const devRes = await client.query<{ status: string }>(
-        'SELECT status FROM devices WHERE id = $1 AND workspace_id = $2',
-        [body.deviceId, body.workspaceId],
+        'SELECT status FROM devices WHERE id = $1 AND workspace_id = $2 AND user_id = $3',
+        [body.deviceId, body.workspaceId, human.userId],
       );
       if (!devRes.rows[0] || devRes.rows[0].status !== 'active') {
         return false;

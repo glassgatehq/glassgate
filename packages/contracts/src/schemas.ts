@@ -511,13 +511,21 @@ export const TaskScopeSchema = z.object({
 });
 export type TaskScope = z.infer<typeof TaskScopeSchema>;
 
+export const CLOUDFLARE_CLEF_MODELS = [
+  '@cf/cloudflare/clef-flash',
+  '@cf/cloudflare/clef',
+  '@cf/cloudflare/clef-omni',
+] as const;
+export const CloudflareClefModelSchema = z.enum(CLOUDFLARE_CLEF_MODELS);
+export type CloudflareClefModel = z.infer<typeof CloudflareClefModelSchema>;
+
 export const WorkspaceFirewallConfigSchema = z.object({
   enabled: z.boolean().default(true),
   mode: z.enum(['enforce', 'audit_only']).default('enforce'),
   provider: FirewallProviderKindSchema.default('hybrid'),
   sidecarUrl: z.string().url().nullable().optional(),
   cloudflareAccountId: z.string().min(4).max(128).nullable().optional(),
-  cloudflareModel: z.string().min(3).max(120).nullable().optional(),
+  cloudflareModel: CloudflareClefModelSchema.nullable().optional(),
   webhookUrl: z.string().url().nullable().optional(),
   zdrMode: z.boolean().default(true),
   taskScope: TaskScopeSchema.nullable().optional(),

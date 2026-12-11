@@ -297,12 +297,45 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
     distinctId: telemetry.config.distinctId,
   }));
 
+  app.addHook('onSend', async (req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+
+    const contentType = String(reply.getHeader('content-type') ?? '').toLowerCase();
+    if (!reply.getHeader('content-security-policy')) {
+      if (contentType.includes('text/html')) {
+        reply.header(
+          'Content-Security-Policy',
+          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        );
+      } else {
+        reply.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      }
+    }
+
+    const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase();
+    const isHttps = req.protocol === 'https' || forwardedProto === 'https';
+    const host = String(req.headers.host ?? '')
+      .split(':')[0]
+      ?.trim()
+      .toLowerCase();
+    if (isHttps && host && host !== 'localhost' && host !== '127.0.0.1') {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    return payload;
+  });
+
   app.addHook('onClose', async () => {
     await telemetry.shutdown();
   });
 
   registerAuthRoutes(app, pool, config, telemetry);
-  registerCoreRoutes(app, pool, config, firewallService, telemetry);
+  registerCoreRoutes(app, pool, config, firewallService, telemetry, allowedOrigins);
   registerConnectionOAuthRoutes(app, pool, config, telemetry);
   registerMcpRoutes(app, pool, config, firewallService, telemetry);
   registerGatewayRoutes(app, pool, config, telemetry);

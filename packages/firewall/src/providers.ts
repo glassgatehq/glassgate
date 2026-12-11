@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import { canonicalJson, sha256Hex, type FirewallOutcome } from '@glassgate/contracts';
+import {
+  canonicalJson,
+  CLOUDFLARE_CLEF_MODELS,
+  sha256Hex,
+  type FirewallOutcome,
+} from '@glassgate/contracts';
 
 export interface DecisionQuestionInput {
   id: string;
@@ -315,6 +320,9 @@ export class FirewallProviderClient {
   ): Promise<DecisionBatchResult> {
     const t0 = Date.now();
     const model = this.opts.cloudflareModel ?? '@cf/cloudflare/clef-flash';
+    if (!(CLOUDFLARE_CLEF_MODELS as readonly string[]).includes(model)) {
+      throw new Error(`Unsupported Cloudflare Clef model: ${model}`);
+    }
     // Cloudflare Workers AI requires the short model selector ("clef" | "clef-flash" | "clef-omni") in the JSON body
     const bodyModelSelector = model.replace(/^@cf\/cloudflare\//, '').trim() || 'clef-flash';
     const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(this.opts.cloudflareAccountId!)}/ai/run/${model}`;

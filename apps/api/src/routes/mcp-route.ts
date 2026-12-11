@@ -1196,7 +1196,7 @@ export function registerMcpRoutes(
           rules,
         });
         return { sec, policyRevision, decision, rules, safetyCeiling };
-      });
+      }, { role: 'glassgate_app' });
     }
 
     async function enqueueBuiltinApproval(opts: {
@@ -1285,7 +1285,7 @@ export function registerMcpRoutes(
           ttlSeconds: resolvedTtlSeconds,
         });
         return { invocationId, ...appRes };
-      });
+      }, { role: 'glassgate_app' });
 
       telemetry.capture('approval_requested', {
         category: 'builtin_tool',
@@ -1472,7 +1472,7 @@ export function registerMcpRoutes(
             resultStatus: capabilityCheck.reasonCode ?? 'SCOPE_DENIED',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         const canRequestAccess =
           agent.allowAccessRequests &&
           Boolean(
@@ -1557,7 +1557,7 @@ export function registerMcpRoutes(
             resultStatus: decision.reasonCode,
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return {
           isError: true,
           content: [{ type: 'text' as const, text: JSON.stringify({ error: decision.reasonCode }) }],
@@ -1683,7 +1683,7 @@ export function registerMcpRoutes(
             resultStatus: fwBefore.blockReason?.code ?? 'BLOCKED_BY_FIREWALL',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return {
           isError: true,
           content: [
@@ -1868,7 +1868,7 @@ export function registerMcpRoutes(
               ttlSeconds,
             });
             return { invocationId, ...appRes };
-          });
+          }, { role: 'glassgate_app' });
 
           if (batchState && tool.access_mode === 'read' && !fwBefore.approvalReason) {
             batchState.pendingReadApprovals.set(tool.connection_id, {
@@ -2003,7 +2003,7 @@ export function registerMcpRoutes(
               resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           return {
             isError: true,
             content: [
@@ -2051,7 +2051,7 @@ export function registerMcpRoutes(
               },
             ],
           });
-        });
+        }, { role: 'glassgate_app' });
         telemetry.capture('mcp_tool_executed', {
           provider: tool.provider,
           access_mode: tool.access_mode,
@@ -2088,7 +2088,7 @@ export function registerMcpRoutes(
               resultStatus: 'reauth_required',
               traceId,
             });
-          }).catch(() => {});
+          }, { role: 'glassgate_app' }).catch(() => {});
           return {
             isError: true,
             content: [
@@ -2137,7 +2137,7 @@ export function registerMcpRoutes(
             [agent.workspaceId],
           );
           return res.rows[0];
-        });
+        }, { role: 'glassgate_app' });
         if (!conn) {
           return { ok: false, error: 'NO_CONNECTION', message: 'No active GitHub connection in workspace' };
         }
@@ -2176,7 +2176,7 @@ export function registerMcpRoutes(
                 resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
                 traceId,
               });
-            });
+            }, { role: 'glassgate_app' });
             return {
               ok: false,
               error: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
@@ -2204,7 +2204,7 @@ export function registerMcpRoutes(
               traceId,
               resources: result.resources,
             });
-          });
+          }, { role: 'glassgate_app' });
           return { ok: true, data: deliveredData };
         } catch (err) {
           return { ok: false, error: 'EXECUTION_FAILED', message: err instanceof Error ? err.message : 'Failed' };
@@ -2250,7 +2250,7 @@ export function registerMcpRoutes(
             resultStatus: 'succeeded',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: { ...core, topEntities: entities } };
       }
 
@@ -2300,7 +2300,7 @@ export function registerMcpRoutes(
               accessKind: 'delivered',
             })),
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: searchResult };
       }
 
@@ -2338,7 +2338,7 @@ export function registerMcpRoutes(
               accessKind: 'delivered',
             })),
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: { memories } };
       }
 
@@ -2412,7 +2412,7 @@ export function registerMcpRoutes(
             resultStatus: 'succeeded',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: created };
       }
 
@@ -2487,7 +2487,7 @@ export function registerMcpRoutes(
             resultStatus: 'succeeded',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: result };
       }
 
@@ -2535,7 +2535,7 @@ export function registerMcpRoutes(
               accessKind: 'delivered',
             })),
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: { mode: mode ?? (file ? 'full' : 'index'), files } };
       }
 
@@ -2547,6 +2547,26 @@ export function registerMcpRoutes(
         if (!writeTarget.ok) {
           return { ok: false, error: writeTarget.error };
         }
+        const fwMem = await runMcpFirewallAfter({
+          provider: 'memory',
+          tool: 'memory_bank_update',
+          accessMode: 'write',
+          destination: 'memory_vault',
+          endpointHost: 'memory.glassgate.local',
+          args: { file, vaultId: writeTarget.vaultId },
+          toolResult: `${file}\n${content}`,
+        });
+        if (fwMem.effectiveOutcome === 'block') {
+          return {
+            ok: false,
+            error: fwMem.blockReason?.code ?? 'FIREWALL_MEMORY_POISONING_BLOCKED',
+            message: fwMem.blockReason?.message ?? 'Blocked suspicious memory bank update',
+          };
+        }
+        const safeContent =
+          fwMem.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+            ? fwMem.sanitizedResult
+            : content;
         let created;
         try {
           created = await createOrProposeMemory(pool, {
@@ -2556,7 +2576,7 @@ export function registerMcpRoutes(
             category: 'memory_bank_doc',
             classification: 'general',
             title: file,
-            content,
+            content: safeContent,
             sourceOrigin: 'agent',
             sourceRef: `agent:${agent.name}`,
             actorId: agent.agentId,
@@ -2585,7 +2605,7 @@ export function registerMcpRoutes(
             resultStatus: 'succeeded',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: created };
       }
 
@@ -2601,7 +2621,7 @@ export function registerMcpRoutes(
             [agent.workspaceId],
           );
           return res.rows;
-        });
+        }, { role: 'glassgate_app' });
         const hasOverride = dbSkills.some((s) => s.slug === BUILTIN_GLASSGATE_MCP_SKILL.slug);
         const skills = hasOverride
           ? dbSkills
@@ -2673,7 +2693,7 @@ export function registerMcpRoutes(
             resultStatus: 'succeeded',
             traceId,
           });
-        });
+        }, { role: 'glassgate_app' });
         return { ok: true, data: skill };
       }
 
@@ -2753,7 +2773,7 @@ export function registerMcpRoutes(
               resultStatus: decision.reasonCode,
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           return {
             isError: true,
             content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode, message: 'Access denied by Glassgate policy' }) }],
@@ -2874,7 +2894,7 @@ export function registerMcpRoutes(
               resultStatus: scopeCheck.reasonCode ?? 'SCOPE_DENIED',
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           const canRequestAccess =
             agent.allowAccessRequests &&
             Boolean(
@@ -2938,7 +2958,7 @@ export function registerMcpRoutes(
               resultStatus: decision.reasonCode,
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           return {
             isError: true,
             content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }],
@@ -3015,7 +3035,7 @@ export function registerMcpRoutes(
               [agent.workspaceId],
             );
             return cRes.rows[0];
-          });
+          }, { role: 'glassgate_app' });
           const execRes = await executeGitHubOperation({
             action: 'github.issue.create',
             repo,
@@ -3040,7 +3060,7 @@ export function registerMcpRoutes(
               traceId,
               resources: execRes.resources,
             });
-          });
+          }, { role: 'glassgate_app' });
           return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: execRes.data }) }] };
         }
 
@@ -3103,7 +3123,7 @@ export function registerMcpRoutes(
             ttlSeconds: ghTtlSeconds,
           });
           return { invocationId, ...appRes };
-        });
+        }, { role: 'glassgate_app' });
 
         return {
           content: [
@@ -3151,7 +3171,7 @@ export function registerMcpRoutes(
             [requestId, agent.workspaceId, agent.agentId],
           );
           return res.rows[0];
-        });
+        }, { role: 'glassgate_app' });
 
         if (!row) {
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'NOT_FOUND' }) }] };
@@ -3203,7 +3223,7 @@ export function registerMcpRoutes(
               [agent.workspaceId],
             );
             return cRes.rows[0];
-          });
+          }, { role: 'glassgate_app' });
 
           const args = (row.result_summary ?? {}) as { repo?: string; title?: string; body?: string };
           const execRes = await executeGitHubOperation({
@@ -3235,7 +3255,7 @@ export function registerMcpRoutes(
               traceId,
               resources: execRes.resources,
             });
-          });
+          }, { role: 'glassgate_app' });
           return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: execRes.data }) }] };
         }
 
@@ -3311,7 +3331,7 @@ export function registerMcpRoutes(
                 "UPDATE invocations SET state = 'failed', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
                 [row.id, JSON.stringify({ error: 'UPSTREAM_MCP_FAILED', message: msg })],
               );
-            });
+            }, { role: 'glassgate_app' });
             return {
               isError: true,
               content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error: 'UPSTREAM_MCP_FAILED', message: msg }) }],
@@ -3331,7 +3351,7 @@ export function registerMcpRoutes(
                   "UPDATE invocations SET state = 'failed', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
                   [row.id, JSON.stringify({ error: 'ELICITATION_MAX_ROUNDS_EXCEEDED', message: msg })],
                 );
-              });
+              }, { role: 'glassgate_app' });
               return {
                 isError: true,
                 content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error: 'ELICITATION_MAX_ROUNDS_EXCEEDED', message: msg }) }],
@@ -3378,7 +3398,7 @@ export function registerMcpRoutes(
                   }),
                 ],
               );
-            });
+            }, { role: 'glassgate_app' });
             return {
               content: [
                 {
@@ -3429,7 +3449,7 @@ export function registerMcpRoutes(
                 resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
                 traceId,
               });
-            });
+            }, { role: 'glassgate_app' });
             return {
               isError: true,
               content: [
@@ -3479,7 +3499,7 @@ export function registerMcpRoutes(
                 },
               ],
             });
-          });
+          }, { role: 'glassgate_app' });
           return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: finalExecRes }) }] };
         }
 
@@ -3595,7 +3615,7 @@ export function registerMcpRoutes(
               grantMode: appliedGrantMode,
               profilePreserved: hasAttachedProfile,
             };
-          }).catch((err: unknown) => ({ error: err instanceof Error ? err.message : 'Access grant failed' }));
+          }, { role: 'glassgate_app' }).catch((err: unknown) => ({ error: err instanceof Error ? err.message : 'Access grant failed' }));
 
           if ('error' in applied) {
             return {
@@ -3637,7 +3657,7 @@ export function registerMcpRoutes(
                 "UPDATE invocations SET state = 'failed', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
                 [row.id, JSON.stringify({ error: execRes.error, message: execRes.message })],
               );
-            });
+            }, { role: 'glassgate_app' });
             return {
               isError: true,
               content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error: execRes.error, message: execRes.message }) }],
@@ -3649,7 +3669,7 @@ export function registerMcpRoutes(
               "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
               [row.id, JSON.stringify(execRes.data)],
             );
-          });
+          }, { role: 'glassgate_app' });
           return { content: [{ type: 'text', text: JSON.stringify({ status: 'succeeded', result: execRes.data }) }] };
         }
 
@@ -4365,7 +4385,7 @@ export function registerMcpRoutes(
             ttlSeconds: appRes.ttlSeconds,
             impact,
           };
-        });
+        }, { role: 'glassgate_app' });
 
         if ('error' in prep) {
           return {
@@ -4885,7 +4905,7 @@ export function registerMcpRoutes(
           traceId,
           resources: [{ resourceType: 'mcp_resource', resourceId: opts.uri, displayLabel: opts.label, accessKind: 'retrieved' }],
         });
-      });
+      }, { role: 'glassgate_app' });
       return {
         contents: finalContents.map((c) =>
           c.blob !== undefined
@@ -4997,7 +5017,7 @@ export function registerMcpRoutes(
               resultStatus: 'ok',
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           return {
             contents: [{ uri: instrUri, mimeType: 'text/markdown', text: item.instructions }],
           };
@@ -5041,7 +5061,7 @@ export function registerMcpRoutes(
                 resultStatus: 'succeeded',
                 traceId,
               });
-            });
+            }, { role: 'glassgate_app' });
             return {
               contents: [{ uri: skillUri, mimeType: 'text/markdown', text: s.skill_markdown }],
             };
@@ -5085,7 +5105,7 @@ export function registerMcpRoutes(
                 resultStatus: 'succeeded',
                 traceId,
               });
-            });
+            }, { role: 'glassgate_app' });
             return {
               contents: [
                 {
@@ -5136,7 +5156,7 @@ export function registerMcpRoutes(
               resultStatus: 'succeeded',
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           return {
             description: s.description,
             messages: [
@@ -5253,7 +5273,7 @@ export function registerMcpRoutes(
               resultStatus: 'ok',
               traceId,
             });
-          });
+          }, { role: 'glassgate_app' });
           return {
             ...(out.description ? { description: out.description } : {}),
             messages: out.messages.map((m) => ({

@@ -240,6 +240,8 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
       }),
     });
     expect(startRes.status).toBe(200);
+    const txCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    expect(txCookie).toContain('glassgate_conn_oauth_tx=');
     const startData = (await startRes.json()) as { requiresAuth: boolean; authorizeUrl: string };
     expect(startData.requiresAuth).toBe(true);
     expect(startData.authorizeUrl).toContain('code_challenge_method=S256');
@@ -250,6 +252,7 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
     const callbackLoc = new URL(upstreamAuthResp.headers.get('location')!);
     const cbRes = await fetch(
       `${apiBaseUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(callbackLoc.searchParams.get('code')!)}&state=${encodeURIComponent(callbackLoc.searchParams.get('state')!)}`,
+      { headers: { Cookie: txCookie } },
     );
     expect(cbRes.status).toBe(200);
     const cbHtml = await cbRes.text();
@@ -610,12 +613,14 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
         }),
       });
       expect(startRes.status).toBe(200);
+      const txCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
       const { authorizeUrl } = (await startRes.json()) as { authorizeUrl: string };
       const authResp = await fetch(authorizeUrl, { redirect: 'manual' });
       const callbackLoc = new URL(authResp.headers.get('location')!);
 
       const cbRes = await fetch(
         `${downApiUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(callbackLoc.searchParams.get('code')!)}&state=${encodeURIComponent(callbackLoc.searchParams.get('state')!)}`,
+        { headers: { Cookie: txCookie } },
       );
       expect(cbRes.status).toBe(503);
       expect(cbRes.headers.get('content-type')).toContain('text/html');
@@ -660,12 +665,14 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
       }),
     });
     expect(startRes.status).toBe(200);
+    const txCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
     const { authorizeUrl } = (await startRes.json()) as { authorizeUrl: string };
     const authResp = await fetch(authorizeUrl, { redirect: 'manual' });
     const callbackLoc = new URL(authResp.headers.get('location')!);
 
     const cbRes = await fetch(
       `${apiBaseUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(callbackLoc.searchParams.get('code')!)}&state=${encodeURIComponent(callbackLoc.searchParams.get('state')!)}`,
+      { headers: { Cookie: txCookie } },
     );
     expect(cbRes.status).toBe(200);
     const cbHtml = await cbRes.text();
@@ -898,6 +905,7 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
         }),
       });
       expect(startRes.status).toBe(200);
+      const txCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
       const startData = (await startRes.json()) as {
         requiresAuth: boolean;
         authorizeUrl: string;
@@ -911,6 +919,7 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
       // 4. Callback exchanges code with RFC 8707 resource + discovers tools over MCP 2025-11-25
       const cbRes = await fetch(
         `${cimdApiUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(callbackLoc.searchParams.get('code')!)}&state=${encodeURIComponent(callbackLoc.searchParams.get('state')!)}`,
+        { headers: { Cookie: txCookie } },
       );
       expect(cbRes.status).toBe(200);
       const cbHtml = await cbRes.text();
@@ -1067,6 +1076,7 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
         }),
       });
       expect(startRes.status).toBe(200);
+      const txCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
       const { authorizeUrl } = (await startRes.json()) as { authorizeUrl: string };
       const authResp = await fetch(authorizeUrl, { redirect: 'manual' });
       expect(authResp.status).toBe(302);
@@ -1076,6 +1086,7 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
       // Previously this failed with CREDENTIAL_ENDPOINT_MISMATCH because allowedHosts was pinned to 127.0.0.1
       const cbRes = await fetch(
         `${apiBaseUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(cbLoc.searchParams.get('code')!)}&state=${encodeURIComponent(cbLoc.searchParams.get('state')!)}`,
+        { headers: { Cookie: txCookie } },
       );
       expect(cbRes.status).toBe(200);
       expect(seenSecretOnTokenHost).toBe(true);
@@ -1096,5 +1107,49 @@ describe('Central MCP Gateway (Upstream OAuth Custody + Downstream OAuth 2.1 PKC
       await new Promise<void>((r) => asServer.close(() => r()));
       await new Promise<void>((r) => mcpServer.close(() => r()));
     }
+  });
+
+  it('rejects OAuth Connect CSRF when /v1/connections/oauth/callback lacks the initiating browser tx cookie', async () => {
+    const loginRes = await fetch(`${apiBaseUrl}/v1/auth/dev-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'founder@glassgate.local' }),
+    });
+    const { token: humanToken } = (await loginRes.json()) as { token: string };
+
+    const beforeRes = await fetch(`${apiBaseUrl}/v1/connections?workspaceId=${DEMO_IDS.workspaceId}`, {
+      headers: { Authorization: `Bearer ${humanToken}` },
+    });
+    const beforeCount = ((await beforeRes.json()) as { connections: unknown[] }).connections.length;
+
+    const startRes = await fetch(`${apiBaseUrl}/v1/connections/oauth/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${humanToken}` },
+      body: JSON.stringify({
+        workspaceId: DEMO_IDS.workspaceId,
+        provider: 'remote_mcp',
+        displayName: 'CSRF Victim Connection',
+        mcpUrl: upstreamUrl,
+        allowInsecureLocal: true,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const { authorizeUrl } = (await startRes.json()) as { authorizeUrl: string };
+    const authResp = await fetch(authorizeUrl, { redirect: 'manual' });
+    const cbLoc = new URL(authResp.headers.get('location')!);
+
+    // Victim browser completing attacker's authorizeUrl has NO glassgate_conn_oauth_tx cookie -> MUST fail closed
+    const csrfCbRes = await fetch(
+      `${apiBaseUrl}/v1/connections/oauth/callback?code=${encodeURIComponent(cbLoc.searchParams.get('code')!)}&state=${encodeURIComponent(cbLoc.searchParams.get('state')!)}`,
+    );
+    expect(csrfCbRes.status).toBe(400);
+    const csrfHtml = await csrfCbRes.text();
+    expect(csrfHtml).toContain('did not match this browser');
+
+    const afterRes = await fetch(`${apiBaseUrl}/v1/connections?workspaceId=${DEMO_IDS.workspaceId}`, {
+      headers: { Authorization: `Bearer ${humanToken}` },
+    });
+    const afterCount = ((await afterRes.json()) as { connections: unknown[] }).connections.length;
+    expect(afterCount).toBe(beforeCount);
   });
 });

@@ -18,6 +18,7 @@ import { BrandIcon, getConnectorBrand } from '../../../components/ui/BrandIcon';
 import { Button } from '../../../components/ui/button';
 import { Input } from '../../../components/ui/input';
 import { Skeleton } from '../../../components/ui/skeleton';
+import { sanitizeOAuthAuthorizeUrl } from '../../../lib/safe-url';
 import { apiFetch, getRuntimeDevAuthEnabled } from '../../../lib/api';
 import { formatBrowserTitle } from '../../../lib/page-title';
 import { formatPasskeyError, getLocalhostPasskeyUrl } from '../../../lib/webauthn';
@@ -222,7 +223,13 @@ function ToolConnectContent() {
       });
 
       if (res.requiresAuth && res.authorizeUrl) {
-        window.location.href = res.authorizeUrl;
+        const safeUrl = sanitizeOAuthAuthorizeUrl(res.authorizeUrl);
+        if (!safeUrl) {
+          setErrorMessage('Blocked unsafe OAuth authorization URL returned by upstream server.');
+          setStage('error');
+          return;
+        }
+        window.location.href = safeUrl;
         return;
       }
       if (res.connected) {
