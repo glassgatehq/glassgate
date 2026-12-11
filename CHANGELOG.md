@@ -6,16 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
 ### Added
-- **MCP `2025-11-25` OAuth & Protocol Compliance (Client & Server):**
+- **MCP `2025-11-25` OAuth & Protocol Compliance (`#36`):**
   - Added OAuth Client ID Metadata Document (CIMD) endpoints (`/.well-known/oauth-client.json` for Managed SaaS and public-HTTPS self-hosted instances, plus `/.well-known/oauth-client-local.json` for default `localhost:4000` self-hosted setups) and `GLASSGATE_OAUTH_CLIENT_METADATA_URL` override/opt-out support.
   - Updated upstream MCP OAuth discovery (`discoverUpstreamMcpOAuth`) to follow MCP `2025-11-25` client registration precedence (preconfigured > CIMD > cached/fresh DCR > manual credentials), parse `WWW-Authenticate` `scope` challenges, and forward RFC 8707 `resource` and `token_endpoint_auth_method` through `upstream_oauth_states` (`0028_mcp_oauth_2025_11_25.sql`) and `apps/executor` for both initial token exchange and refresh.
   - Upgraded the federated MCP client (`@glassgate/integrations`) to negotiate `2025-11-25`, send `MCP-Protocol-Version` on post-initialize requests, send `notifications/initialized`, and surface `403 insufficient_scope` re-auth challenges.
   - Added server-side CIMD support (`client_id_metadata_document_supported: true`) in Glassgate's OAuth 2.1 Authorization Server (`apps/api`) with SSRF guards, strict metadata validation, and multi-workspace isolation.
   - Made Custom App URL checks (`/v1/gateways/discover`) OAuth-aware and simplified the Connect modal to a single **Connect** action with manual API keys and custom OAuth credentials grouped cleanly under **Advanced**.
+- **Device-Aware Companion App Downloads CTA & `/api/downloads`:**
+  - Added a prominent bottom-left sidebar CTA (`Get Mac app` / `Get iPhone app` / `Download apps`), Devices page entry points, and `⌘K` Command Palette action opening a unified **Download Glassgate apps** modal.
+  - Added a cached server-side `/api/downloads` route (`apps/web`) that resolves the latest GitHub Release assets for macOS (`.dmg`, `.zip`, `SHA256SUMS.txt`, release notes) and automatically activates Windows downloads when installers are attached (showing **Coming soon** in the meantime), with strict `https://` GitHub host allowlisting.
+  - Wired the iPhone App Store link (`https://apps.apple.com/us/app/glassgate-companion/id6843949859`) with a desktop scannable QR code and optional `GLASSGATE_IOS_APP_URL` / `GLASSGATE_GITHUB_REPO` runtime overrides.
 
 ### Fixed
-- **Custom App (`remote_mcp`) OAuth Credential Scoping & Secret Pinning:** Scoped manual `workspace_oauth_apps` credentials per custom app origin (`remote_mcp:<origin>`) so separate custom apps do not overwrite each other's Client IDs, and moved manual `client_secret` sealing after OAuth discovery so `allowedHosts` pins to the discovered `token_endpoint` host rather than the MCP server host.
+- **Custom App (`remote_mcp`) OAuth Credential Scoping & Secret Pinning (`#36`):** Scoped manual `workspace_oauth_apps` credentials per custom app origin (`remote_mcp:<origin>`) so separate custom apps do not overwrite each other's Client IDs, and moved manual `client_secret` sealing after OAuth discovery so `allowedHosts` pins to the discovered `token_endpoint` host rather than the MCP server host.
+- **Cockpit Quick Start Step Selection & Dev Overlay:** Fixed an effect in `OnboardingDock` that snapped already-completed steps back to the next incomplete step when clicked, and disabled the idle Next.js dev indicator overlay so it no longer obscures the bottom-right Quick Start pill or bottom-left footer in local development.
+- **Release & Nightly Workflow Artifact Downloads (`#37`):** Passed explicit artifact names (`macos-release`, `macos-nightly`) to `actions/download-artifact@v8` in `.github/workflows/release.yml` and `.github/workflows/nightly.yml`.
+
+### Upgrade Notes
+- **Forward-only database migration (`0028_mcp_oauth_2025_11_25.sql`):** Adds nullable `resource` and `token_endpoint_auth_method` columns to `upstream_oauth_states`. Docker Compose runs `migrate` automatically on startup; take an encrypted backup (`scripts/backup-restore.sh`) before upgrading.
+- **Optional new environment variables:** `GLASSGATE_OAUTH_CLIENT_METADATA_URL`, `GLASSGATE_IOS_APP_URL`, and `GLASSGATE_GITHUB_REPO` (all optional with safe defaults).
+- **Backward compatible:** Existing macOS, iOS, Web, and MCP clients continue working without modification.
 
 ## [0.1.2] - 2026-12-11
 

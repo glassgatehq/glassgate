@@ -66,9 +66,9 @@ public final class GlassgateTelemetry: @unchecked Sendable {
             "$process_person_profile": false,
             "$geoip_disable": true,
             "$lib": "glassgate-telemetry-swift",
-            "$lib_version": "0.1.2",
+            "$lib_version": "0.1.3",
             "service": "glassgate-ios",
-            "version": "0.1.2",
+            "version": "0.1.3",
             "platform": "ios",
         ]
         for (k, v) in raw {
