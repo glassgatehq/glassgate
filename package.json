@@ -44,10 +44,10 @@
     "@glassgate/skills": "workspace:*",
     "@glassgate/telemetry": "workspace:*",
     "@playwright/test": "1.65.2",
-    "@types/node": "22.15.3",
+    "@types/node": "26.6.11",
     "pg": "8.23.1",
-    "turbo": "2.11.13",
-    "typescript": "5.9.3",
-    "vitest": "4.1.12"
+    "turbo": "2.11.14",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
   }
 }
