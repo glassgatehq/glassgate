@@ -4,7 +4,7 @@ import https from 'node:https';
 import type { SecretHandle } from '@glassgate/credentials';
 import { validateOutboundUrl } from './ssrf.js';
 import { globalToolMetrics } from './metrics.js';
-import { UpstreamUnauthorizedError } from './errors.js';
+import { UpstreamInsufficientScopeError, UpstreamUnauthorizedError } from './errors.js';
 
 export interface FederatedMcpTool {
   name: string;
@@ -49,6 +49,7 @@ export interface FederatedMcpPrompt {
   }>;
 }
 
+export const MCP_PROTOCOL_2025_11 = '2025-11-25';
 export const MCP_PROTOCOL_2026 = '2026-07-28';
 
 export function isGoogleWorkspaceMcpUrl(rawUrl: string): boolean {
@@ -142,17 +143,42 @@ export interface McpToolCallResult {
   elicitation?: McpElicitationChallenge;
 }
 
+export interface ClientIdMetadataDocument {
+  client_id: string;
+  client_name: string;
+  client_uri?: string;
+  logo_uri?: string;
+  redirect_uris: string[];
+  grant_types?: string[];
+  response_types?: string[];
+  token_endpoint_auth_method: 'none';
+}
+
+export interface WwwAuthenticateChallenge {
+  resourceMetadata?: string;
+  scopes: string[];
+  error?: string;
+  errorDescription?: string;
+}
+
 export interface UpstreamOAuthDiscoveryResult {
   requiresAuth: boolean;
   resource?: string;
+  resourceDocumentation?: string;
   authorizationServer?: string;
   authorizationEndpoint?: string;
   tokenEndpoint?: string;
   registrationEndpoint?: string;
+  clientIdMetadataDocumentSupported?: boolean;
+  clientAuthMode?: 'preconfigured' | 'cimd' | 'dcr' | 'manual_required';
+  cimdClientId?: string;
+  cimdUnavailableReason?: string;
   scopesSupported: string[];
   tokenEndpointAuthMethod?: string;
   registeredClientId?: string;
   registeredClientSecret?: string;
+  registeredOAuthAppId?: string;
+  usedCachedDcrClient?: boolean;
   registrationError?: string;
 }
 
@@ -185,6 +211,7 @@ export function httpRequest(
     headers?: Record<string, string>;
     body?: string;
     timeoutMs?: number;
+    maxResponseBytes?: number;
   } = {},
 ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
   return new Promise((resolve, reject) => {
@@ -206,8 +233,21 @@ export function httpRequest(
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(c as Buffer));
+        let totalBytes = 0;
+        let overflowed = false;
+        res.on('data', (c) => {
+          if (overflowed) return;
+          const buf = c as Buffer;
+          totalBytes += buf.length;
+          if (options.maxResponseBytes && totalBytes > options.maxResponseBytes) {
+            overflowed = true;
+            req.destroy(new Error(`Upstream response exceeded max size (${options.maxResponseBytes} bytes)`));
+            return;
+          }
+          chunks.push(buf);
+        });
         res.on('end', () => {
+          if (overflowed) return;
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
@@ -240,13 +280,216 @@ async function assertAllowedMcpUrl(rawUrl: string, allowInsecureLocal = false): 
   return validateOutboundUrl(rawUrl);
 }
 
-function parseWwwAuthenticateResourceMetadata(header: string | string[] | undefined): string | null {
+/**
+ * Validates whether a client_id is a well-formed OAuth Client ID Metadata Document URL
+ * per draft-ietf-oauth-client-id-metadata-document and MCP 2025-11-25 Authorization.
+ */
+export function isValidCimdClientIdUrl(raw: string, allowInsecureLocal = false): boolean {
+  if (!raw || raw.length > 2048 || /\s/.test(raw)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const isLocalHttp =
+    allowInsecureLocal &&
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) return false;
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  if (!parsed.pathname || parsed.pathname === '/') return false;
+  // Reject dot-segments in the raw path string before normalization as well
+  const afterOrigin = raw.slice(parsed.origin.length).split(/[?#]/)[0] ?? '';
+  const rawSegments = afterOrigin.split('/');
+  for (const seg of rawSegments) {
+    const decoded = seg.toLowerCase();
+    if (decoded === '.' || decoded === '..' || decoded === '%2e' || decoded === '%2e%2e') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isAllowedCimdRedirectUri(raw: string): boolean {
+  if (!raw || raw.length > 2048) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto === 'javascript:' || proto === 'data:' || proto === 'vbscript:' || proto === 'file:') {
+    return false;
+  }
+  if (proto === 'http:') {
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  }
+  // Allow https: and custom RFC 8252 native-app schemes (e.g. cursor://, vscode://, claude://)
+  return proto === 'https:' || /^[a-z][a-z0-9+.-]*:$/.test(proto);
+}
+
+const CIMD_CACHE_MAX_ENTRIES = 256;
+const CIMD_DEFAULT_TTL_MS = 300_000;
+const CIMD_MIN_TTL_MS = 60_000;
+const CIMD_MAX_TTL_MS = 3_600_000;
+const cimdDocumentCache = new Map<string, { doc: ClientIdMetadataDocument; expiresAt: number }>();
+
+export function clearClientIdMetadataCache(): void {
+  cimdDocumentCache.clear();
+}
+
+function parseCacheControlMaxAgeMs(header: string | string[] | undefined): number {
+  const str = Array.isArray(header) ? header.join(', ') : (header ?? '');
+  if (/no-store/i.test(str)) return 0;
+  const match = str.match(/max-age=(\d+)/i);
+  if (!match?.[1]) return CIMD_DEFAULT_TTL_MS;
+  const ms = Number(match[1]) * 1000;
+  if (!Number.isFinite(ms)) return CIMD_DEFAULT_TTL_MS;
+  return Math.max(CIMD_MIN_TTL_MS, Math.min(CIMD_MAX_TTL_MS, ms));
+}
+
+/**
+ * Fetches and strictly validates an OAuth Client ID Metadata Document (CIMD)
+ * with SSRF guards, no redirects, bounded response size, and Cache-Control TTL caching.
+ */
+export async function fetchClientIdMetadataDocument(
+  clientIdUrl: string,
+  options?: { allowInsecureLocal?: boolean; timeoutMs?: number; bypassCache?: boolean },
+): Promise<ClientIdMetadataDocument> {
+  const allowLocal = options?.allowInsecureLocal ?? false;
+  if (!isValidCimdClientIdUrl(clientIdUrl, allowLocal)) {
+    throw new Error('Invalid OAuth client_id metadata URL');
+  }
+
+  if (!options?.bypassCache) {
+    const cached = cimdDocumentCache.get(clientIdUrl);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.doc;
+    }
+    if (cached) cimdDocumentCache.delete(clientIdUrl);
+  }
+
+  await assertAllowedMcpUrl(clientIdUrl, allowLocal);
+
+  const res = await httpRequest(clientIdUrl, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'Glassgate/0.1',
+    },
+    timeoutMs: options?.timeoutMs ?? 5_000,
+    maxResponseBytes: 32 * 1024,
+  });
+
+  if (res.status !== 200) {
+    throw new Error(`Client ID metadata document fetch failed (HTTP ${res.status})`);
+  }
+  const ct = String(res.headers['content-type'] ?? '').toLowerCase();
+  if (!ct.includes('json')) {
+    throw new Error('Client ID metadata document must return application/json');
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(res.body);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Metadata document must be a JSON object');
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch (err) {
+    throw new Error(`Invalid JSON in client ID metadata document: ${err instanceof Error ? err.message : 'parse error'}`);
+  }
+
+  if (typeof parsed.client_id !== 'string' || parsed.client_id !== clientIdUrl) {
+    throw new Error('Client ID metadata document client_id must exactly match its URL');
+  }
+
+  const rawRedirects = parsed.redirect_uris;
+  if (!Array.isArray(rawRedirects) || rawRedirects.length === 0 || rawRedirects.length > 20) {
+    throw new Error('Client ID metadata document must declare 1 to 20 redirect_uris');
+  }
+  const redirectUris: string[] = [];
+  for (const r of rawRedirects) {
+    if (typeof r !== 'string' || !isAllowedCimdRedirectUri(r)) {
+      throw new Error('Client ID metadata document contains an invalid redirect_uri');
+    }
+    redirectUris.push(r);
+  }
+
+  const authMethod = parsed.token_endpoint_auth_method;
+  if (authMethod !== undefined && authMethod !== 'none') {
+    throw new Error('Client ID metadata document must use token_endpoint_auth_method "none"');
+  }
+
+  const grantTypes = Array.isArray(parsed.grant_types) ? parsed.grant_types.map(String) : undefined;
+  if (grantTypes && !grantTypes.includes('authorization_code')) {
+    throw new Error('Client ID metadata document grant_types must include authorization_code');
+  }
+
+  const responseTypes = Array.isArray(parsed.response_types) ? parsed.response_types.map(String) : undefined;
+  if (responseTypes && !responseTypes.includes('code')) {
+    throw new Error('Client ID metadata document response_types must include code');
+  }
+
+  const fallbackName = new URL(clientIdUrl).hostname;
+  const clientName =
+    typeof parsed.client_name === 'string' && parsed.client_name.trim().length > 0
+      ? parsed.client_name.trim().slice(0, 80)
+      : fallbackName;
+
+  const doc: ClientIdMetadataDocument = {
+    client_id: parsed.client_id,
+    client_name: clientName,
+    ...(sanitizeOptionalHttpsUrl(parsed.client_uri) ? { client_uri: sanitizeOptionalHttpsUrl(parsed.client_uri) } : {}),
+    ...(sanitizeOptionalHttpsUrl(parsed.logo_uri) ? { logo_uri: sanitizeOptionalHttpsUrl(parsed.logo_uri) } : {}),
+    redirect_uris: redirectUris,
+    ...(grantTypes ? { grant_types: grantTypes } : {}),
+    ...(responseTypes ? { response_types: responseTypes } : {}),
+    token_endpoint_auth_method: 'none',
+  };
+
+  const ttlMs = parseCacheControlMaxAgeMs(res.headers['cache-control']);
+  if (ttlMs > 0) {
+    if (cimdDocumentCache.size >= CIMD_CACHE_MAX_ENTRIES) {
+      const oldestKey = cimdDocumentCache.keys().next().value;
+      if (oldestKey) cimdDocumentCache.delete(oldestKey);
+    }
+    cimdDocumentCache.set(clientIdUrl, { doc, expiresAt: Date.now() + ttlMs });
+  }
+
+  return doc;
+}
+
+export function parseWwwAuthenticateChallenge(header: string | string[] | undefined): WwwAuthenticateChallenge {
   const str = Array.isArray(header) ? header.join(', ') : header;
-  if (!str) return null;
-  const quoted = str.match(/resource_metadata="([^"]+)"/i);
-  if (quoted?.[1]) return quoted[1];
-  const unquoted = str.match(/resource_metadata=([^\s,;]+)/i);
-  return unquoted?.[1] ?? null;
+  if (!str) return { scopes: [] };
+
+  const extractParam = (name: string): string | undefined => {
+    const quoted = str.match(new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`, 'i'));
+    if (quoted?.[1] !== undefined) return quoted[1];
+    const unquoted = str.match(new RegExp(`(?:^|[\\s,])${name}=([^\\s,;]+)`, 'i'));
+    return unquoted?.[1];
+  };
+
+  const resourceMetadata = extractParam('resource_metadata');
+  const rawScope = extractParam('scope');
+  const scopes = rawScope ? rawScope.split(/\s+/).filter(Boolean) : [];
+  const error = extractParam('error');
+  const errorDescription = extractParam('error_description');
+
+  return {
+    ...(resourceMetadata ? { resourceMetadata } : {}),
+    scopes,
+    ...(error ? { error } : {}),
+    ...(errorDescription ? { errorDescription } : {}),
+  };
+}
+
+function parseWwwAuthenticateResourceMetadata(header: string | string[] | undefined): string | null {
+  return parseWwwAuthenticateChallenge(header).resourceMetadata ?? null;
 }
 
 async function fetchJsonSafe(
@@ -270,13 +513,20 @@ async function fetchJsonSafe(
 }
 
 /**
- * Discovers upstream MCP server OAuth metadata per RFC 9728 + RFC 8414 + Dynamic Client Registration
- * (matching OpenWork / MCP 2025-03-26 Authorization specification).
+ * Discovers upstream MCP server OAuth metadata per RFC 9728 + RFC 8414 +
+ * OAuth Client ID Metadata Documents (CIMD, MCP 2025-11-25) + Dynamic Client Registration (RFC 7591).
  */
 export async function discoverUpstreamMcpOAuth(
   mcpUrl: string,
   callbackUrl: string,
-  options?: { allowInsecureLocal?: boolean; clientName?: string; skipDcr?: boolean },
+  options?: {
+    allowInsecureLocal?: boolean;
+    clientName?: string;
+    skipDcr?: boolean;
+    clientMetadataUrl?: string;
+    cimdUnavailableReason?: string;
+    lookupCachedDcrClient?: (authServer: string) => Promise<{ clientId: string; oauthAppId?: string } | null>;
+  },
 ): Promise<UpstreamOAuthDiscoveryResult> {
   const allowLocal = options?.allowInsecureLocal ?? false;
   const target = await assertAllowedMcpUrl(mcpUrl, allowLocal);
@@ -293,7 +543,7 @@ export async function discoverUpstreamMcpOAuth(
       id: 'probe-1',
       method: 'initialize',
       params: {
-        protocolVersion: '2025-03-26',
+        protocolVersion: MCP_PROTOCOL_2025_11,
         capabilities: {},
         clientInfo: { name: options?.clientName ?? 'Glassgate Connect', version: '0.1.0' },
       },
@@ -305,9 +555,9 @@ export async function discoverUpstreamMcpOAuth(
     return { requiresAuth: false, scopesSupported: [] };
   }
 
-  // 2. Locate RFC 9728 Protected Resource Metadata
-  const wwwAuth = probeRes.headers['www-authenticate'];
-  const challengedMetaUrl = parseWwwAuthenticateResourceMetadata(wwwAuth);
+  // 2. Locate RFC 9728 Protected Resource Metadata + parse WWW-Authenticate challenge
+  const wwwAuthChallenge = parseWwwAuthenticateChallenge(probeRes.headers['www-authenticate']);
+  const challengedMetaUrl = wwwAuthChallenge.resourceMetadata ?? parseWwwAuthenticateResourceMetadata(probeRes.headers['www-authenticate']);
   const origin = `${target.protocol}//${target.host}`;
   const metaCandidates = [
     challengedMetaUrl,
@@ -325,7 +575,9 @@ export async function discoverUpstreamMcpOAuth(
     ? prm.authorization_servers.map(String)
     : [];
   const authServer = authServers[0] ?? origin;
-  const prmScopes = Array.isArray(prm?.scopes_supported) ? prm.scopes_supported.map(String) : null;
+  const prmScopes = Array.isArray(prm?.scopes_supported) ? prm.scopes_supported.map(String).filter(Boolean) : null;
+  const resourceDocumentation =
+    typeof prm?.resource_documentation === 'string' ? prm.resource_documentation : undefined;
 
   // 3. Fetch RFC 8414 Authorization Server Metadata (path-aware + root fallback)
   const authOrigin = new URL(authServer);
@@ -356,16 +608,26 @@ export async function discoverUpstreamMcpOAuth(
     asMeta = null;
   }
 
-  const asScopes = Array.isArray(asMeta?.scopes_supported) ? asMeta.scopes_supported.map(String) : null;
-  const baseScopes = prmScopes ?? asScopes ?? ['mcp:tools'];
+  // MCP 2025-11-25 Scope Selection Strategy:
+  // 1. WWW-Authenticate scope parameter
+  // 2. Protected Resource Metadata scopes_supported
+  // 3. Omit scope parameter if neither specifies scopes (avoid inventing unsupported scopes)
+  const asScopes = Array.isArray(asMeta?.scopes_supported) ? asMeta.scopes_supported.map(String).filter(Boolean) : null;
+  const baseScopes =
+    wwwAuthChallenge.scopes.length > 0
+      ? wwwAuthChallenge.scopes
+      : prmScopes && prmScopes.length > 0
+        ? prmScopes
+        : [];
   const scopesSupported =
-    asScopes?.includes('offline_access') && !baseScopes.includes('offline_access')
+    baseScopes.length > 0 && asScopes?.includes('offline_access') && !baseScopes.includes('offline_access')
       ? [...baseScopes, 'offline_access']
       : baseScopes;
 
   if (!asMeta || typeof asMeta.authorization_endpoint !== 'string' || typeof asMeta.token_endpoint !== 'string') {
     return {
       requiresAuth: probeRes.status === 401 || probeRes.status === 403,
+      ...(resourceDocumentation ? { resourceDocumentation } : {}),
       scopesSupported,
     };
   }
@@ -380,20 +642,53 @@ export async function discoverUpstreamMcpOAuth(
         ? 'client_secret_post'
         : supportedAuthMethods[0]!;
 
+  const clientIdMetadataDocumentSupported = asMeta.client_id_metadata_document_supported === true;
+
   const result: UpstreamOAuthDiscoveryResult = {
     requiresAuth: true,
     resource: typeof prm?.resource === 'string' ? prm.resource : target.toString(),
+    ...(resourceDocumentation ? { resourceDocumentation } : {}),
     authorizationServer: authServer,
     authorizationEndpoint: asMeta.authorization_endpoint,
     tokenEndpoint: asMeta.token_endpoint,
     registrationEndpoint:
       typeof asMeta.registration_endpoint === 'string' ? asMeta.registration_endpoint : undefined,
+    clientIdMetadataDocumentSupported,
     scopesSupported,
     tokenEndpointAuthMethod: defaultTokenEndpointAuthMethod,
   };
 
-  // 4. Dynamic Client Registration if advertised (and no pre-configured client ID supplied)
-  if (!options?.skipDcr && result.registrationEndpoint) {
+  // 4. Client registration precedence per MCP 2025-11-25:
+  //    Preconfigured client_id > CIMD > Dynamic Client Registration > Manual credentials required
+  if (options?.skipDcr) {
+    result.clientAuthMode = 'preconfigured';
+    return result;
+  }
+
+  if (
+    clientIdMetadataDocumentSupported &&
+    options?.clientMetadataUrl &&
+    isValidCimdClientIdUrl(options.clientMetadataUrl, allowLocal)
+  ) {
+    result.cimdClientId = options.clientMetadataUrl;
+    result.registeredClientId = options.clientMetadataUrl;
+    result.tokenEndpointAuthMethod = 'none';
+    result.clientAuthMode = 'cimd';
+    return result;
+  }
+
+  if (result.registrationEndpoint) {
+    if (options?.lookupCachedDcrClient) {
+      const cached = await options.lookupCachedDcrClient(authServer).catch(() => null);
+      if (cached?.clientId) {
+        result.registeredClientId = cached.clientId;
+        result.registeredOAuthAppId = cached.oauthAppId;
+        result.usedCachedDcrClient = true;
+        result.clientAuthMode = 'dcr';
+        return result;
+      }
+    }
+
     await assertAllowedMcpUrl(result.registrationEndpoint, allowLocal);
     const tokenEndpointAuthMethod = defaultTokenEndpointAuthMethod;
 
@@ -422,13 +717,22 @@ export async function discoverUpstreamMcpOAuth(
       if (regBody.client_id) {
         result.registeredClientId = regBody.client_id;
         result.registeredClientSecret = regBody.client_secret;
+        result.clientAuthMode = 'dcr';
         if (typeof regBody.token_endpoint_auth_method === 'string' && regBody.token_endpoint_auth_method) {
           result.tokenEndpointAuthMethod = regBody.token_endpoint_auth_method;
         }
+        return result;
       }
     } else {
       result.registrationError = `DCR HTTP ${regRes.status}`;
     }
+  }
+
+  result.clientAuthMode = 'manual_required';
+  if (clientIdMetadataDocumentSupported && !options?.clientMetadataUrl) {
+    result.cimdUnavailableReason =
+      options?.cimdUnavailableReason ??
+      'This endpoint uses OAuth Client ID Metadata Documents (CIMD), which requires a public HTTPS GLASSGATE_PUBLIC_URL or GLASSGATE_OAUTH_CLIENT_METADATA_URL.';
   }
 
   return result;
@@ -505,8 +809,10 @@ async function postJsonRpc(
     : params;
 
   const protocolHeaders: Record<string, string> = {};
+  if (protocolOpts?.protocolVersion) {
+    protocolHeaders['MCP-Protocol-Version'] = protocolOpts.protocolVersion;
+  }
   if (is2026) {
-    protocolHeaders['MCP-Protocol-Version'] = MCP_PROTOCOL_2026;
     protocolHeaders['Mcp-Method'] = method;
     if (method === 'tools/call' && protocolOpts?.toolName) {
       protocolHeaders['Mcp-Name'] = protocolOpts.toolName;
@@ -536,6 +842,18 @@ async function postJsonRpc(
   if (res.status === 401) {
     throw new UpstreamUnauthorizedError(`Upstream MCP gateway returned HTTP 401`);
   }
+  if (res.status === 403) {
+    const rawWwwAuth = res.headers['www-authenticate'];
+    const wwwAuthStr = Array.isArray(rawWwwAuth) ? rawWwwAuth.join(', ') : rawWwwAuth;
+    const challenge = parseWwwAuthenticateChallenge(rawWwwAuth);
+    if (challenge.error?.toLowerCase() === 'insufficient_scope') {
+      throw new UpstreamInsufficientScopeError(
+        challenge.scopes,
+        wwwAuthStr,
+        challenge.errorDescription ?? `Upstream MCP gateway requires additional OAuth scopes${challenge.scopes.length ? ` (${challenge.scopes.join(' ')})` : ''}`,
+      );
+    }
+  }
   if (res.status < 200 || res.status >= 300) {
     throw new Error(`Upstream MCP gateway returned HTTP ${res.status}`);
   }
@@ -553,6 +871,113 @@ async function postJsonRpc(
   }
 
   return { result: payload.result, sessionId: nextSessionId || sessionId };
+}
+
+async function postJsonRpcNotification(
+  gateway: McpGatewayConfig,
+  method: string,
+  params?: Record<string, unknown>,
+  traceId?: string,
+  sessionId?: string,
+  protocolVersion?: string,
+): Promise<void> {
+  const authHeaders: Record<string, string> = {};
+  if (gateway.bearerToken) {
+    authHeaders.Authorization = `Bearer ${gateway.bearerToken.exposeForRequest({
+      url: gateway.url,
+      headerName: 'Authorization',
+      allowInsecureLocal: gateway.allowInsecureLocal,
+    })}`;
+  }
+  await assertAllowedMcpUrl(gateway.url, gateway.allowInsecureLocal);
+
+  await httpRequest(gateway.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+      ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
+      ...(traceId ? { 'X-Glassgate-Trace-Id': traceId } : {}),
+      ...(gateway.headers ?? {}),
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      method,
+      ...(params ? { params } : {}),
+    }),
+    timeoutMs: Math.min(gateway.timeoutMs ?? 15_000, 5_000),
+  });
+}
+
+interface InitializedMcpSession {
+  use2026: boolean;
+  sessionId?: string;
+  protocolVersion?: string;
+  initRes?: {
+    protocolVersion?: string;
+    serverInfo?: {
+      name?: string;
+      title?: string;
+      version?: string;
+      websiteUrl?: string;
+      icons?: unknown;
+    };
+    capabilities?: Record<string, unknown>;
+    instructions?: string;
+  } | null;
+}
+
+async function initializeMcpSession(
+  gateway: McpGatewayConfig,
+  traceId?: string,
+): Promise<InitializedMcpSession> {
+  const init = await postJsonRpc(
+    gateway,
+    'initialize',
+    {
+      protocolVersion: MCP_PROTOCOL_2025_11,
+      capabilities: { elicitation: { form: {} } },
+      clientInfo: { name: gateway.clientName ?? 'Glassgate Connect', version: '0.1.0' },
+    },
+    traceId,
+  );
+  const initRes = init.result as InitializedMcpSession['initRes'];
+  const negotiatedVersion =
+    initRes && typeof initRes === 'object' && typeof initRes.protocolVersion === 'string' && initRes.protocolVersion.trim()
+      ? initRes.protocolVersion.trim()
+      : MCP_PROTOCOL_2025_11;
+
+  if (negotiatedVersion === MCP_PROTOCOL_2026) {
+    return {
+      use2026: true,
+      sessionId: undefined,
+      protocolVersion: MCP_PROTOCOL_2026,
+      initRes,
+    };
+  }
+
+  // MCP 2025-03-26 / 2025-06-18 / 2025-11-25 require notifications/initialized after initialize
+  try {
+    await postJsonRpcNotification(
+      gateway,
+      'notifications/initialized',
+      undefined,
+      traceId,
+      init.sessionId,
+      negotiatedVersion,
+    );
+  } catch {
+    // Best-effort: stateless or legacy MCP servers may not implement notifications/initialized
+  }
+
+  return {
+    use2026: false,
+    sessionId: init.sessionId,
+    protocolVersion: negotiatedVersion,
+    initRes,
+  };
 }
 
 function sanitizeOptionalHttpsUrl(raw: unknown): string | undefined {
@@ -793,37 +1218,17 @@ export async function discoverMcpGatewaySnapshot(
     }
   }
 
+  let negotiatedProtocolVersion: string | undefined = use2026 ? MCP_PROTOCOL_2026 : gateway.protocolVersion;
+
   if (!use2026) {
     try {
-      const init = await postJsonRpc(
-        gateway,
-        'initialize',
-        {
-          protocolVersion: '2025-03-26',
-          capabilities: { elicitation: { form: {} } },
-          clientInfo: { name: gateway.clientName ?? 'Glassgate Connect', version: '0.1.0' },
-        },
-        traceId,
-      );
-      sessionId = init.sessionId;
-      const initRes = init.result as {
-        protocolVersion?: string;
-        serverInfo?: {
-          name?: string;
-          title?: string;
-          version?: string;
-          websiteUrl?: string;
-          icons?: unknown;
-        };
-        capabilities?: Record<string, unknown>;
-        instructions?: string;
-      } | null;
+      const initSession = await initializeMcpSession(gateway, traceId);
+      use2026 = initSession.use2026;
+      sessionId = initSession.sessionId;
+      negotiatedProtocolVersion = initSession.protocolVersion ?? negotiatedProtocolVersion;
+      const initRes = initSession.initRes;
 
       if (initRes && typeof initRes === 'object') {
-        if (initRes.protocolVersion === MCP_PROTOCOL_2026) {
-          use2026 = true;
-          sessionId = undefined;
-        }
         const si = initRes.serverInfo ?? {};
         capObj = initRes.capabilities && typeof initRes.capabilities === 'object' ? initRes.capabilities : {};
         const websiteUrl = typeof si.websiteUrl === 'string' ? si.websiteUrl : undefined;
@@ -838,12 +1243,19 @@ export async function discoverMcpGatewaySnapshot(
           ...(typeof initRes.protocolVersion === 'string' ? { protocolVersion: initRes.protocolVersion } : {}),
         };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof UpstreamUnauthorizedError || err instanceof UpstreamInsufficientScopeError) {
+        throw err;
+      }
       // ignore if upstream only accepts tools/list directly
     }
   }
 
-  const rpcOpts = use2026 ? { protocolVersion: MCP_PROTOCOL_2026 } : undefined;
+  const rpcOpts = use2026
+    ? { protocolVersion: MCP_PROTOCOL_2026 }
+    : negotiatedProtocolVersion
+      ? { protocolVersion: negotiatedProtocolVersion }
+      : undefined;
   const activeSession = use2026 ? undefined : sessionId;
   const MAX_LIST_PAGES = 25;
 
@@ -879,8 +1291,12 @@ export async function discoverMcpGatewaySnapshot(
       cursor = next;
     }
   } catch (err) {
-    // Re-throw if neither resources nor prompts are advertised (or if unauthorized)
-    if (err instanceof UpstreamUnauthorizedError || (!capObj.resources && !capObj.prompts)) {
+    // Re-throw if neither resources nor prompts are advertised (or if unauthorized/insufficient_scope)
+    if (
+      err instanceof UpstreamUnauthorizedError ||
+      err instanceof UpstreamInsufficientScopeError ||
+      (!capObj.resources && !capObj.prompts)
+    ) {
       throw err;
     }
   }
@@ -1025,25 +1441,17 @@ export async function readFederatedMcpResource(
 ): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }> }> {
   let use2026 = shouldUseStateless2026(gateway);
   let sessionId: string | undefined;
+  let negotiatedProtocolVersion: string | undefined = use2026 ? MCP_PROTOCOL_2026 : gateway.protocolVersion;
   if (!use2026) {
     try {
-      const init = await postJsonRpc(
-        gateway,
-        'initialize',
-        {
-          protocolVersion: '2025-03-26',
-          capabilities: { elicitation: { form: {} } },
-          clientInfo: { name: gateway.clientName ?? 'Glassgate Connect', version: '0.1.0' },
-        },
-        traceId,
-      );
-      sessionId = init.sessionId;
-      const initRes = init.result as { protocolVersion?: string } | null;
-      if (initRes?.protocolVersion === MCP_PROTOCOL_2026) {
-        use2026 = true;
-        sessionId = undefined;
+      const initSession = await initializeMcpSession(gateway, traceId);
+      use2026 = initSession.use2026;
+      sessionId = initSession.sessionId;
+      negotiatedProtocolVersion = initSession.protocolVersion ?? negotiatedProtocolVersion;
+    } catch (err) {
+      if (err instanceof UpstreamUnauthorizedError || err instanceof UpstreamInsufficientScopeError) {
+        throw err;
       }
-    } catch {
       // ignore
     }
   }
@@ -1053,7 +1461,11 @@ export async function readFederatedMcpResource(
     { uri },
     traceId,
     use2026 ? undefined : sessionId,
-    use2026 ? { protocolVersion: MCP_PROTOCOL_2026 } : undefined,
+    use2026
+      ? { protocolVersion: MCP_PROTOCOL_2026 }
+      : negotiatedProtocolVersion
+        ? { protocolVersion: negotiatedProtocolVersion }
+        : undefined,
   );
   const result = res.result as {
     contents?: Array<{ uri?: string; mimeType?: string; text?: string; blob?: string }>;
@@ -1078,25 +1490,17 @@ export async function getFederatedMcpPrompt(
 }> {
   let use2026 = shouldUseStateless2026(gateway);
   let sessionId: string | undefined;
+  let negotiatedProtocolVersion: string | undefined = use2026 ? MCP_PROTOCOL_2026 : gateway.protocolVersion;
   if (!use2026) {
     try {
-      const init = await postJsonRpc(
-        gateway,
-        'initialize',
-        {
-          protocolVersion: '2025-03-26',
-          capabilities: { elicitation: { form: {} } },
-          clientInfo: { name: gateway.clientName ?? 'Glassgate Connect', version: '0.1.0' },
-        },
-        traceId,
-      );
-      sessionId = init.sessionId;
-      const initRes = init.result as { protocolVersion?: string } | null;
-      if (initRes?.protocolVersion === MCP_PROTOCOL_2026) {
-        use2026 = true;
-        sessionId = undefined;
+      const initSession = await initializeMcpSession(gateway, traceId);
+      use2026 = initSession.use2026;
+      sessionId = initSession.sessionId;
+      negotiatedProtocolVersion = initSession.protocolVersion ?? negotiatedProtocolVersion;
+    } catch (err) {
+      if (err instanceof UpstreamUnauthorizedError || err instanceof UpstreamInsufficientScopeError) {
+        throw err;
       }
-    } catch {
       // ignore
     }
   }
@@ -1106,7 +1510,11 @@ export async function getFederatedMcpPrompt(
     { name, arguments: args },
     traceId,
     use2026 ? undefined : sessionId,
-    use2026 ? { protocolVersion: MCP_PROTOCOL_2026 } : undefined,
+    use2026
+      ? { protocolVersion: MCP_PROTOCOL_2026 }
+      : negotiatedProtocolVersion
+        ? { protocolVersion: negotiatedProtocolVersion }
+        : undefined,
   );
   const result = res.result as {
     description?: string;
@@ -1137,25 +1545,17 @@ export async function invokeFederatedMcpTool(
   try {
     let use2026 = shouldUseStateless2026(gateway);
     let sessionId: string | undefined;
+    let negotiatedProtocolVersion: string | undefined = use2026 ? MCP_PROTOCOL_2026 : gateway.protocolVersion;
     if (!use2026) {
       try {
-        const init = await postJsonRpc(
-          gateway,
-          'initialize',
-          {
-            protocolVersion: '2025-03-26',
-            capabilities: { elicitation: { form: {} } },
-            clientInfo: { name: gateway.clientName ?? 'Glassgate Connect', version: '0.1.0' },
-          },
-          traceId,
-        );
-        sessionId = init.sessionId;
-        const initRes = init.result as { protocolVersion?: string } | null;
-        if (initRes?.protocolVersion === MCP_PROTOCOL_2026) {
-          use2026 = true;
-          sessionId = undefined;
+        const initSession = await initializeMcpSession(gateway, traceId);
+        use2026 = initSession.use2026;
+        sessionId = initSession.sessionId;
+        negotiatedProtocolVersion = initSession.protocolVersion ?? negotiatedProtocolVersion;
+      } catch (err) {
+        if (err instanceof UpstreamUnauthorizedError || err instanceof UpstreamInsufficientScopeError) {
+          throw err;
         }
-      } catch {
         // ignore if upstream accepts stateless tools/call
       }
     }
@@ -1177,7 +1577,11 @@ export async function invokeFederatedMcpTool(
       callParams,
       traceId,
       use2026 ? undefined : sessionId,
-      use2026 ? { protocolVersion: MCP_PROTOCOL_2026, toolName } : undefined,
+      use2026
+        ? { protocolVersion: MCP_PROTOCOL_2026, toolName }
+        : negotiatedProtocolVersion
+          ? { protocolVersion: negotiatedProtocolVersion, toolName }
+          : undefined,
     );
     const result = callRes.result as
       | (Record<string, unknown> & {

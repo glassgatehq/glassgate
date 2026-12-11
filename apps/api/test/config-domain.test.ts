@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig, normalizeDomain } from '../src/config.js';
+import {
+  DEFAULT_LOCAL_CIMD_URL,
+  loadConfig,
+  normalizeDomain,
+  resolveUpstreamClientMetadata,
+} from '../src/config.js';
 
 describe('GLASSGATE_DOMAIN single-variable configuration', () => {
   const savedKeys = [
@@ -74,5 +79,66 @@ describe('GLASSGATE_DOMAIN single-variable configuration', () => {
         expect(cfg.rpId).toBe('app.glassgate.example.com');
       },
     );
+  });
+
+  it('resolves CIMD metadata URLs across SaaS, public self-hosted, default local, override, and disabled modes', () => {
+    expect(
+      resolveUpstreamClientMetadata(
+        { publicUrl: 'https://api.example.com', allowLocalMcp: false },
+        'https://api.example.com/v1/connections/oauth/callback',
+      ),
+    ).toEqual({
+      url: 'https://api.example.com/.well-known/oauth-client.json',
+      mode: 'self',
+    });
+
+    expect(
+      resolveUpstreamClientMetadata(
+        { publicUrl: 'http://localhost:4000', allowLocalMcp: true },
+        'http://localhost:4000/v1/connections/oauth/callback',
+      ),
+    ).toEqual({
+      url: DEFAULT_LOCAL_CIMD_URL,
+      mode: 'local_public',
+    });
+
+    expect(
+      resolveUpstreamClientMetadata(
+        {
+          publicUrl: 'http://localhost:4123',
+          oauthClientMetadataUrl: 'https://static.example.com/oauth/client.json',
+          allowLocalMcp: true,
+        },
+        'http://localhost:4123/v1/connections/oauth/callback',
+      ),
+    ).toEqual({
+      url: 'https://static.example.com/oauth/client.json',
+      mode: 'configured',
+    });
+
+    expect(
+      resolveUpstreamClientMetadata(
+        {
+          publicUrl: 'https://api.example.com',
+          oauthClientMetadataUrl: 'none',
+          allowLocalMcp: false,
+        },
+        'https://api.example.com/v1/connections/oauth/callback',
+      ).mode,
+    ).toBe('disabled');
+
+    expect(
+      resolveUpstreamClientMetadata(
+        { publicUrl: 'https://glassgate.internal', allowLocalMcp: false },
+        'https://glassgate.internal/v1/connections/oauth/callback',
+      ).mode,
+    ).toBe('unavailable');
+
+    expect(
+      resolveUpstreamClientMetadata(
+        { publicUrl: 'http://127.0.0.1:4123', allowLocalMcp: true },
+        'http://127.0.0.1:4123/v1/connections/oauth/callback',
+      ).mode,
+    ).toBe('unavailable');
   });
 });

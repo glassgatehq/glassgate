@@ -2096,6 +2096,15 @@ export function Cockpit({
                 }}
                 onDiscoverSnapshot={async (input) => {
                   return apiFetch<{
+                    requiresAuth?: boolean;
+                    authInfo?: {
+                      mode: 'cimd' | 'dcr' | 'manual_required' | 'token_only';
+                      ready: boolean;
+                      authorizationServer?: string;
+                      scopesSupported?: string[];
+                      resourceDocumentation?: string;
+                      message: string;
+                    };
                     tools: Array<{ name: string; description?: string }>;
                     resources?: Array<{ uri: string; name: string; title?: string; mimeType?: string }>;
                     prompts?: Array<{ name: string; title?: string; description?: string }>;

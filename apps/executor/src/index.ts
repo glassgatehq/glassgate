@@ -18,6 +18,7 @@ import {
 import { consumeSingleUseGrant } from '@glassgate/approvals';
 import {
   CONNECTOR_CATALOG,
+  UpstreamInsufficientScopeError,
   UpstreamUnauthorizedError,
   discoverMcpGatewaySnapshot,
   executeBuiltInRestMcpTool,
@@ -325,6 +326,7 @@ export function buildExecutorApp(options?: {
         client_id?: string;
         client_secret?: string;
         token_endpoint_auth_method?: string;
+        resource?: string;
         expires_at?: number;
       };
       let parsed: ParsedOAuthSecretPayload | null = null;
@@ -366,6 +368,7 @@ export function buildExecutorApp(options?: {
                   formParams: {
                     grant_type: 'refresh_token',
                     refresh_token: p.refresh_token!,
+                    ...(p.resource ? { resource: p.resource } : {}),
                   },
                   clientId: p.client_id!,
                   clientSecret: p.client_secret,
@@ -963,6 +966,13 @@ export function buildExecutorApp(options?: {
       if (err instanceof CredentialEndpointMismatchError) {
         return reply.code(403).send({ code: err.code, message: err.message });
       }
+      if (err instanceof UpstreamInsufficientScopeError) {
+        return reply.code(403).send({
+          code: 'UPSTREAM_INSUFFICIENT_SCOPE',
+          message: err.message,
+          requiredScopes: err.requiredScopes,
+        });
+      }
       throw err;
     }
 
@@ -1048,6 +1058,7 @@ export function buildExecutorApp(options?: {
       codeVerifier: z.string().min(1),
       fallbackEnvSecretKey: z.string().min(1).optional(),
       tokenEndpointAuthMethod: z.string().min(1).max(64).optional(),
+      resource: z.string().url().optional(),
       allowedHosts: z.array(z.string().min(1)).default([]),
       allowInsecureLocal: z.boolean().optional(),
     }).parse(req.body);
@@ -1163,6 +1174,7 @@ export function buildExecutorApp(options?: {
         code: body.code,
         redirect_uri: body.redirectUri,
         code_verifier: body.codeVerifier,
+        ...(body.resource ? { resource: body.resource } : {}),
       },
       clientId: body.clientId,
       clientSecret: resolvedClientSecret,
@@ -1323,6 +1335,7 @@ export function buildExecutorApp(options?: {
       client_id: body.clientId,
       client_secret: resolvedClientSecret,
       token_endpoint_auth_method: usedAuthMethod,
+      ...(body.resource ? { resource: body.resource } : {}),
       expires_at: expiresInSec !== undefined ? Date.now() + expiresInSec * 1000 : undefined,
     });
     const env = encryptEnvelopeSecret({
@@ -1406,6 +1419,13 @@ export function buildExecutorApp(options?: {
     } catch (err) {
       if (err instanceof CredentialEndpointMismatchError) {
         return reply.code(403).send({ code: err.code, message: err.message });
+      }
+      if (err instanceof UpstreamInsufficientScopeError) {
+        return reply.code(403).send({
+          code: 'UPSTREAM_INSUFFICIENT_SCOPE',
+          message: err.message,
+          requiredScopes: err.requiredScopes,
+        });
       }
       throw err;
     }
@@ -1522,6 +1542,19 @@ export function buildExecutorApp(options?: {
         });
         return reply.code(403).send({ code: err.code, message: err.message });
       }
+      if (err instanceof UpstreamInsufficientScopeError) {
+        telemetry.capture('executor_mcp_tool_executed', {
+          tool_mode: execMode,
+          has_grant: hasGrant,
+          outcome: 'insufficient_scope',
+          latency_ms: Date.now() - execStartedAt,
+        });
+        return reply.code(403).send({
+          code: 'UPSTREAM_INSUFFICIENT_SCOPE',
+          message: err.message,
+          requiredScopes: err.requiredScopes,
+        });
+      }
       const isUnauthorized =
         err instanceof UpstreamUnauthorizedError ||
         (err instanceof Error && /\bHTTP 401\b/.test(err.message));
@@ -1628,6 +1661,13 @@ export function buildExecutorApp(options?: {
       if (err instanceof CredentialEndpointMismatchError) {
         return reply.code(403).send({ code: err.code, message: err.message });
       }
+      if (err instanceof UpstreamInsufficientScopeError) {
+        return reply.code(403).send({
+          code: 'UPSTREAM_INSUFFICIENT_SCOPE',
+          message: err.message,
+          requiredScopes: err.requiredScopes,
+        });
+      }
       const isUnauthorized =
         err instanceof UpstreamUnauthorizedError ||
         (err instanceof Error && /\bHTTP 401\b/.test(err.message));
@@ -1671,6 +1711,7 @@ export function buildExecutorApp(options?: {
         credentialRefId: UuidSchema.optional(),
         traceId: z.string().optional(),
         allowInsecureLocal: z.boolean().optional(),
+        protocolVersion: z.string().max(32).optional(),
       })
       .parse(req.body);
 
@@ -1690,6 +1731,7 @@ export function buildExecutorApp(options?: {
           url: body.mcpUrl,
           bearerToken: handle,
           allowInsecureLocal: body.allowInsecureLocal,
+          protocolVersion: body.protocolVersion,
         },
         body.uri,
         body.traceId,
@@ -1701,6 +1743,13 @@ export function buildExecutorApp(options?: {
     } catch (err) {
       if (err instanceof CredentialEndpointMismatchError) {
         return reply.code(403).send({ code: err.code, message: err.message });
+      }
+      if (err instanceof UpstreamInsufficientScopeError) {
+        return reply.code(403).send({
+          code: 'UPSTREAM_INSUFFICIENT_SCOPE',
+          message: err.message,
+          requiredScopes: err.requiredScopes,
+        });
       }
       const isUnauthorized =
         err instanceof UpstreamUnauthorizedError ||
@@ -1745,6 +1794,7 @@ export function buildExecutorApp(options?: {
         credentialRefId: UuidSchema.optional(),
         traceId: z.string().optional(),
         allowInsecureLocal: z.boolean().optional(),
+        protocolVersion: z.string().max(32).optional(),
       })
       .parse(req.body);
 
@@ -1764,6 +1814,7 @@ export function buildExecutorApp(options?: {
           url: body.mcpUrl,
           bearerToken: handle,
           allowInsecureLocal: body.allowInsecureLocal,
+          protocolVersion: body.protocolVersion,
         },
         body.promptName,
         body.args,
@@ -1776,6 +1827,13 @@ export function buildExecutorApp(options?: {
     } catch (err) {
       if (err instanceof CredentialEndpointMismatchError) {
         return reply.code(403).send({ code: err.code, message: err.message });
+      }
+      if (err instanceof UpstreamInsufficientScopeError) {
+        return reply.code(403).send({
+          code: 'UPSTREAM_INSUFFICIENT_SCOPE',
+          message: err.message,
+          requiredScopes: err.requiredScopes,
+        });
       }
       const isUnauthorized =
         err instanceof UpstreamUnauthorizedError ||

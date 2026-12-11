@@ -1,3 +1,4 @@
+export * from './errors.js';
 export * from './ssrf.js';
 export * from './adapters.js';
 export * from './metrics.js';

@@ -18,6 +18,7 @@ Start from [`.env.example`](../../.env.example). **Never commit `.env` files or 
 | `GLASSGATE_PUBLIC_URL` | `api`, `web` | `https://<GLASSGATE_DOMAIN>` or `http://localhost:4000` | Optional if `GLASSGATE_DOMAIN` is set | Public HTTPS base URL of `apps/api` (used for device pairing, OAuth issuer/callbacks, and fallback `/mcp`) |
 | `GLASSGATE_MCP_URL` | `api`, `web` | `<GLASSGATE_PUBLIC_URL>/mcp` | Optional | Optional dedicated MCP URL shown in AI client snippets (e.g. `https://mcp.glassgate.example.com`); `apps/api` serves MCP at `/` on dedicated `mcp.*` hosts as well as `/mcp` |
 | `GLASSGATE_WEB_ORIGIN` | `api` | `http://localhost:3000` | Yes | Public HTTPS origin of `apps/web` (CORS & WebAuthn origin) |
+| `GLASSGATE_OAUTH_CLIENT_METADATA_URL` | `api` | `<GLASSGATE_PUBLIC_URL>/.well-known/oauth-client.json` (public HTTPS) or static loopback metadata URL (`localhost:4000`) | Optional | Optional override URL for Glassgate's OAuth Client ID Metadata Document (CIMD, MCP `2025-11-25`) when connecting to upstream MCP servers that require CIMD. Set to `none` to disable automatic CIMD fallback. |
 | `GLASSGATE_API_URL` | `web` | `NEXT_PUBLIC_API_URL` | Optional | Runtime API base URL served by `apps/web` `/api/runtime-config` |
 | `NEXT_PUBLIC_API_URL` | `web` (build/runtime) | `http://localhost:4000` | Optional | Fallback public API URL for Next.js client bundle |
 | `GLASSGATE_EXECUTOR_URL` | `api` | `http://127.0.0.1:4002` (`http://executor:4002` in Compose) | Yes | Internal URL of `apps/executor` (must stay on private/internal network) |

@@ -26,6 +26,7 @@ import {
 } from '@glassgate/firewall';
 import { createNoopTelemetryClient, type TelemetryClient } from '@glassgate/telemetry';
 import type { ApiConfig } from '../config.js';
+import { LOCAL_LOOPBACK_OAUTH_CALLBACK_URIS, resolveUpstreamClientMetadata } from '../config.js';
 import { requireHuman, requireWorkspaceAccess, requireWorkspaceRole } from '../auth-middleware.js';
 import { lockNewConnectionInWorkspace } from '../profile-helpers.js';
 
@@ -403,6 +404,64 @@ export function registerConnectionOAuthRoutes(
     }
   }
 
+  function resolveOAuthAppKey(provider: string, oauthGroup: string | undefined, mcpUrl: string | undefined): string {
+    if (provider === 'remote_mcp' && mcpUrl) {
+      try {
+        return `remote_mcp:${new URL(mcpUrl).origin.toLowerCase()}`;
+      } catch {
+        // fallback below
+      }
+    }
+    return oauthGroup ?? provider;
+  }
+
+  function buildDcrCacheKey(authServer: string, callbackUrl: string): string {
+    let normalizedAs = authServer.trim().toLowerCase().replace(/\/+$/, '');
+    try {
+      const u = new URL(authServer);
+      normalizedAs = `${u.origin.toLowerCase()}${u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      // keep raw
+    }
+    const digest = crypto.createHash('sha256').update(`${normalizedAs}|${callbackUrl}`).digest('hex').slice(0, 24);
+    return `dcr:${digest}`;
+  }
+
+  // OAuth Client ID Metadata Documents (CIMD, draft-ietf-oauth-client-id-metadata-document / MCP 2025-11-25)
+  // Served dynamically for this instance (Managed SaaS & public-HTTPS self-hosted) and as a static loopback
+  // metadata document for default local self-hosted instances (http://localhost:4000 / http://127.0.0.1:4000).
+  app.get('/.well-known/oauth-client.json', async (_req, reply) => {
+    const publicBase = config.publicUrl.replace(/\/+$/, '');
+    const webBase = config.webOrigin.replace(/\/+$/, '');
+    reply.header('Cache-Control', 'public, max-age=3600');
+    return {
+      client_id: `${publicBase}/.well-known/oauth-client.json`,
+      client_name: 'Glassgate',
+      ...(webBase.startsWith('https://') ? { client_uri: webBase } : {}),
+      ...(publicBase.startsWith('https://') ? { logo_uri: `${publicBase}/icon.png` } : {}),
+      redirect_uris: [resolveOAuthCallbackUrl()],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    };
+  });
+
+  app.get('/.well-known/oauth-client-local.json', async (_req, reply) => {
+    const publicBase = config.publicUrl.replace(/\/+$/, '');
+    const webBase = config.webOrigin.replace(/\/+$/, '');
+    reply.header('Cache-Control', 'public, max-age=3600');
+    return {
+      client_id: `${publicBase}/.well-known/oauth-client-local.json`,
+      client_name: 'Glassgate (Self-Hosted Local)',
+      ...(webBase.startsWith('https://') ? { client_uri: webBase } : {}),
+      ...(publicBase.startsWith('https://') ? { logo_uri: `${publicBase}/icon.png` } : {}),
+      redirect_uris: [...LOCAL_LOOPBACK_OAUTH_CALLBACK_URIS],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    };
+  });
+
   app.get('/v1/connections/catalog', async (req, reply) => {
     const human = await requireHuman(pool, req, reply);
     if (!human) return;
@@ -733,12 +792,19 @@ export function registerConnectionOAuthRoutes(
     const displayName = body.displayName?.trim() || existingConn?.display_name || template?.name || effectiveProvider;
     const mcpUrl = body.mcpUrl ?? existingConn?.base_url ?? template?.defaultMcpUrl;
     const allowLocal = config.allowLocalMcp && (body.allowInsecureLocal ?? true);
-    const oauthKey = template?.oauthGroup ?? effectiveProvider;
+    const oauthKey = resolveOAuthAppKey(effectiveProvider, template?.oauthGroup, mcpUrl);
+    const lookupKeys =
+      effectiveProvider === 'remote_mcp'
+        ? [oauthKey]
+        : Array.from(new Set([effectiveProvider, oauthKey]));
 
-    // Persist newly provided OAuth App client_id in API DB, and seal any client_secret in isolated apps/executor
-    let savedOAuthAppId: string | null = null;
-    if (body.clientId?.trim()) {
-      savedOAuthAppId = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
+    async function persistManualOAuthApp(
+      providerKey: string,
+      clientIdVal: string,
+      clientSecretVal: string | undefined,
+      allowedTokenHosts: string[],
+    ): Promise<{ oauthAppId: string } | { errorReply: { status: number; code: string; message: string } }> {
+      const oauthAppId = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
         const res = await client.query<{ id: string }>(
           `INSERT INTO workspace_oauth_apps (workspace_id, provider_key, client_id, updated_by)
            VALUES ($1, $2, $3, $4)
@@ -747,36 +813,20 @@ export function registerConnectionOAuthRoutes(
              updated_by = EXCLUDED.updated_by,
              updated_at = now()
            RETURNING id`,
-          [body.workspaceId, oauthKey, body.clientId!.trim(), human.userId],
+          [body.workspaceId, providerKey, clientIdVal, human!.userId],
         );
         return res.rows[0]!.id;
       }, { role: 'glassgate_app' });
 
-      if (body.clientSecret?.trim()) {
-        const oauthTokenAllowedHosts = new Set<string>();
-        if (template?.oauthTokenUrl) {
-          try {
-            oauthTokenAllowedHosts.add(new URL(template.oauthTokenUrl).hostname.toLowerCase());
-          } catch {
-            // ignore malformed catalog URL
-          }
-        }
-        if (oauthTokenAllowedHosts.size === 0 && mcpUrl) {
-          try {
-            oauthTokenAllowedHosts.add(new URL(mcpUrl).hostname.toLowerCase());
-          } catch {
-            // ignore malformed URL
-          }
-          for (const h of template?.defaultAllowedHosts ?? []) {
-            oauthTokenAllowedHosts.add(h.toLowerCase());
-          }
-        }
-        if (oauthTokenAllowedHosts.size === 0) {
-          return reply.code(400).send({
-            code: 'OAUTH_TOKEN_HOST_REQUIRED',
-            message: 'Unable to determine pinned OAuth token-endpoint hostname for sealing client secret.',
-            requestId: req.id,
-          });
+      if (clientSecretVal) {
+        if (allowedTokenHosts.length === 0) {
+          return {
+            errorReply: {
+              status: 400,
+              code: 'OAUTH_TOKEN_HOST_REQUIRED',
+              message: 'Unable to determine pinned OAuth token-endpoint hostname for sealing client secret.',
+            },
+          };
         }
         let sealAppRes: Response;
         try {
@@ -784,46 +834,82 @@ export function registerConnectionOAuthRoutes(
             method: 'POST',
             body: {
               workspaceId: body.workspaceId,
-              oauthAppId: savedOAuthAppId,
-              clientSecret: body.clientSecret.trim(),
-              allowedHosts: Array.from(oauthTokenAllowedHosts),
+              oauthAppId,
+              clientSecret: clientSecretVal,
+              allowedHosts: allowedTokenHosts,
             },
           });
         } catch (err) {
           req.log.error({ err, executorUrl: config.executorUrl }, 'Executor unreachable while sealing OAuth client secret');
-          return reply.code(503).send({
-            code: 'EXECUTOR_SEAL_FAILED',
-            message: 'Executor service is unavailable to seal OAuth client secret.',
-            requestId: req.id,
-          });
+          return {
+            errorReply: {
+              status: 503,
+              code: 'EXECUTOR_SEAL_FAILED',
+              message: 'Executor service is unavailable to seal OAuth client secret.',
+            },
+          };
         }
         if (!sealAppRes.ok) {
-          return reply.code(503).send({
-            code: 'EXECUTOR_SEAL_FAILED',
-            message: 'Executor service failed to seal OAuth client secret.',
-            requestId: req.id,
-          });
+          return {
+            errorReply: {
+              status: 503,
+              code: 'EXECUTOR_SEAL_FAILED',
+              message: 'Executor service failed to seal OAuth client secret.',
+            },
+          };
         }
       }
+      return { oauthAppId };
     }
-
-    const savedOAuthApp = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
-      const res = await client.query<{ id: string; client_id: string }>(
-        `SELECT id, client_id
-         FROM workspace_oauth_apps
-         WHERE workspace_id = $1 AND provider_key = ANY($2::text[])
-         ORDER BY CASE WHEN provider_key = $3 THEN 0 ELSE 1 END
-         LIMIT 1`,
-        [body.workspaceId, Array.from(new Set([effectiveProvider, oauthKey])), effectiveProvider],
-      );
-      return res.rows[0];
-    }, { role: 'glassgate_app' });
 
     // Use loopback 127.0.0.1 for local OAuth callbacks when publicUrl is a private LAN IP,
     // since upstream OAuth servers (Linear/Google/GitHub) accept loopback redirects (RFC 8252).
     const callbackUrl = resolveOAuthCallbackUrl();
 
     if (template?.authMode === 'oauth_app') {
+      let savedOAuthAppId: string | null = null;
+      if (body.clientId?.trim()) {
+        const oauthTokenAllowedHosts = new Set<string>();
+        if (template.oauthTokenUrl) {
+          try {
+            oauthTokenAllowedHosts.add(new URL(template.oauthTokenUrl).hostname.toLowerCase());
+          } catch {
+            // ignore malformed catalog URL
+          }
+        }
+        if (oauthTokenAllowedHosts.size === 0) {
+          for (const h of template.defaultAllowedHosts ?? []) {
+            oauthTokenAllowedHosts.add(h.toLowerCase());
+          }
+        }
+        const persisted = await persistManualOAuthApp(
+          oauthKey,
+          body.clientId.trim(),
+          body.clientSecret?.trim() || undefined,
+          Array.from(oauthTokenAllowedHosts),
+        );
+        if ('errorReply' in persisted) {
+          return reply.code(persisted.errorReply.status).send({
+            code: persisted.errorReply.code,
+            message: persisted.errorReply.message,
+            requestId: req.id,
+          });
+        }
+        savedOAuthAppId = persisted.oauthAppId;
+      }
+
+      const savedOAuthApp = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
+        const res = await client.query<{ id: string; client_id: string }>(
+          `SELECT id, client_id
+           FROM workspace_oauth_apps
+           WHERE workspace_id = $1 AND provider_key = ANY($2::text[])
+           ORDER BY CASE WHEN provider_key = $3 THEN 0 ELSE 1 END
+           LIMIT 1`,
+          [body.workspaceId, lookupKeys, effectiveProvider],
+        );
+        return res.rows[0];
+      }, { role: 'glassgate_app' });
+
       const clientId =
         body.clientId?.trim() ||
         savedOAuthApp?.client_id ||
@@ -894,10 +980,24 @@ export function registerConnectionOAuthRoutes(
       });
     }
 
+    const savedOAuthApp = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
+      const res = await client.query<{ id: string; client_id: string }>(
+        `SELECT id, client_id
+         FROM workspace_oauth_apps
+         WHERE workspace_id = $1 AND provider_key = ANY($2::text[])
+         ORDER BY CASE WHEN provider_key = $3 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [body.workspaceId, lookupKeys, effectiveProvider],
+      );
+      return res.rows[0];
+    }, { role: 'glassgate_app' });
+
     const preconfiguredClientId =
       body.clientId?.trim() ||
       savedOAuthApp?.client_id ||
       (template?.envClientIdKey ? process.env[template.envClientIdKey] : undefined);
+
+    const cimd = resolveUpstreamClientMetadata(config, callbackUrl);
 
     let discovery;
     try {
@@ -905,6 +1005,22 @@ export function registerConnectionOAuthRoutes(
         allowInsecureLocal: allowLocal,
         clientName: 'Glassgate Connect',
         skipDcr: Boolean(preconfiguredClientId),
+        clientMetadataUrl: cimd.url,
+        cimdUnavailableReason: cimd.unavailableReason,
+        lookupCachedDcrClient: async (authServer) => {
+          const dcrKey = buildDcrCacheKey(authServer, callbackUrl);
+          return withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
+            const res = await client.query<{ id: string; client_id: string }>(
+              `SELECT id, client_id
+               FROM workspace_oauth_apps
+               WHERE workspace_id = $1 AND provider_key = $2
+               LIMIT 1`,
+              [body.workspaceId, dcrKey],
+            );
+            const row = res.rows[0];
+            return row ? { clientId: row.client_id, oauthAppId: row.id } : null;
+          }, { role: 'glassgate_app' });
+        },
       });
     } catch (err) {
       return reply.code(400).send({
@@ -957,20 +1073,72 @@ export function registerConnectionOAuthRoutes(
       });
     }
 
+    // Persist newly supplied manual OAuth credentials AFTER discovery so client_secret
+    // allowedHosts is pinned to the discovered OAuth token_endpoint hostname (e.g. clerk.tldraw.com),
+    // not just the MCP server hostname.
+    let savedOAuthAppId: string | null = null;
+    if (body.clientId?.trim()) {
+      const oauthTokenAllowedHosts = new Set<string>();
+      if (discovery.tokenEndpoint) {
+        try {
+          oauthTokenAllowedHosts.add(new URL(discovery.tokenEndpoint).hostname.toLowerCase());
+        } catch {
+          // ignore malformed URL
+        }
+      }
+      if (oauthTokenAllowedHosts.size === 0 && mcpUrl) {
+        try {
+          oauthTokenAllowedHosts.add(new URL(mcpUrl).hostname.toLowerCase());
+        } catch {
+          // ignore malformed URL
+        }
+      }
+      const persisted = await persistManualOAuthApp(
+        oauthKey,
+        body.clientId.trim(),
+        body.clientSecret?.trim() || undefined,
+        Array.from(oauthTokenAllowedHosts),
+      );
+      if ('errorReply' in persisted) {
+        return reply.code(persisted.errorReply.status).send({
+          code: persisted.errorReply.code,
+          message: persisted.errorReply.message,
+          requestId: req.id,
+        });
+      }
+      savedOAuthAppId = persisted.oauthAppId;
+    }
+
     const effectiveClientId =
       preconfiguredClientId ?? discovery.registeredClientId;
 
     if (!discovery.authorizationEndpoint || !discovery.tokenEndpoint || !effectiveClientId) {
+      const detail =
+        discovery.registrationError ??
+        discovery.cimdUnavailableReason ??
+        'Neither Client ID Metadata Documents (CIMD) nor Dynamic Client Registration is enabled on this endpoint';
       return reply.code(400).send({
         code: 'UPSTREAM_OAUTH_CLIENT_REQUIRED',
-        message: `${displayName} requires OAuth credentials (${discovery.registrationError ?? 'Dynamic Client Registration is not enabled on this endpoint'}). Enter your OAuth Client ID below or connect with an API token.`,
+        message: `${displayName} requires OAuth credentials (${detail}). Enter your OAuth Client ID below or connect with an API token.`,
         callbackUrl,
+        authMode: discovery.clientAuthMode ?? 'manual_required',
+        cimdSupported: Boolean(discovery.clientIdMetadataDocumentSupported),
         requestId: req.id,
       });
     }
 
-    let oauthAppIdForState: string | null = savedOAuthAppId ?? savedOAuthApp?.id ?? null;
-    if (!oauthAppIdForState && discovery.registeredClientSecret && discovery.registeredClientId) {
+    let oauthAppIdForState: string | null =
+      savedOAuthAppId ??
+      (preconfiguredClientId ? (savedOAuthApp?.id ?? null) : (discovery.registeredOAuthAppId ?? null));
+
+    if (
+      !preconfiguredClientId &&
+      discovery.clientAuthMode === 'dcr' &&
+      !discovery.usedCachedDcrClient &&
+      discovery.registeredClientId &&
+      discovery.authorizationServer
+    ) {
+      const dcrKey = buildDcrCacheKey(discovery.authorizationServer, callbackUrl);
       oauthAppIdForState = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
         const res = await client.query<{ id: string }>(
           `INSERT INTO workspace_oauth_apps (workspace_id, provider_key, client_id, updated_by)
@@ -980,36 +1148,39 @@ export function registerConnectionOAuthRoutes(
              updated_by = EXCLUDED.updated_by,
              updated_at = now()
            RETURNING id`,
-          [body.workspaceId, oauthKey, discovery.registeredClientId!, human.userId],
+          [body.workspaceId, dcrKey, discovery.registeredClientId!, human.userId],
         );
         return res.rows[0]!.id;
       }, { role: 'glassgate_app' });
-      let sealAppRes: Response;
-      try {
-        const tokenHost = new URL(discovery.tokenEndpoint!).hostname.toLowerCase();
-        sealAppRes = await fetchExecutor(config, '/internal/oauth/seal-app-secret', {
-          method: 'POST',
-          body: {
-            workspaceId: body.workspaceId,
-            oauthAppId: oauthAppIdForState,
-            clientSecret: discovery.registeredClientSecret,
-            allowedHosts: [tokenHost],
-          },
-        });
-      } catch (err) {
-        req.log.error({ err, executorUrl: config.executorUrl }, 'Executor unreachable while sealing dynamic client secret');
-        return reply.code(503).send({
-          code: 'EXECUTOR_SEAL_FAILED',
-          message: 'Executor service is unavailable to seal dynamic client secret.',
-          requestId: req.id,
-        });
-      }
-      if (!sealAppRes.ok) {
-        return reply.code(503).send({
-          code: 'EXECUTOR_SEAL_FAILED',
-          message: 'Executor service failed to seal dynamic client secret.',
-          requestId: req.id,
-        });
+
+      if (discovery.registeredClientSecret) {
+        let sealAppRes: Response;
+        try {
+          const tokenHost = new URL(discovery.tokenEndpoint!).hostname.toLowerCase();
+          sealAppRes = await fetchExecutor(config, '/internal/oauth/seal-app-secret', {
+            method: 'POST',
+            body: {
+              workspaceId: body.workspaceId,
+              oauthAppId: oauthAppIdForState,
+              clientSecret: discovery.registeredClientSecret,
+              allowedHosts: [tokenHost],
+            },
+          });
+        } catch (err) {
+          req.log.error({ err, executorUrl: config.executorUrl }, 'Executor unreachable while sealing dynamic client secret');
+          return reply.code(503).send({
+            code: 'EXECUTOR_SEAL_FAILED',
+            message: 'Executor service is unavailable to seal dynamic client secret.',
+            requestId: req.id,
+          });
+        }
+        if (!sealAppRes.ok) {
+          return reply.code(503).send({
+            code: 'EXECUTOR_SEAL_FAILED',
+            message: 'Executor service failed to seal dynamic client secret.',
+            requestId: req.id,
+          });
+        }
       }
     }
 
@@ -1022,8 +1193,9 @@ export function registerConnectionOAuthRoutes(
         `INSERT INTO upstream_oauth_states (
            state_hash, workspace_id, user_id, provider, display_name, mcp_url,
            authorization_endpoint, token_endpoint, client_id, oauth_app_id,
-           target_connection_id, code_verifier, redirect_uri, scopes, expires_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15)`,
+           target_connection_id, code_verifier, redirect_uri, scopes,
+           resource, token_endpoint_auth_method, expires_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17)`,
         [
           hashToken(state),
           body.workspaceId,
@@ -1039,6 +1211,8 @@ export function registerConnectionOAuthRoutes(
           verifier,
           callbackUrl,
           JSON.stringify(discovery.scopesSupported),
+          discovery.resource ?? null,
+          discovery.tokenEndpointAuthMethod ?? null,
           expiresAt,
         ],
       );
@@ -1057,9 +1231,15 @@ export function registerConnectionOAuthRoutes(
     telemetry.capture('connection_oauth_started', {
       provider: effectiveProvider,
       is_reconnect: Boolean(existingConn),
+      client_auth_mode: discovery.clientAuthMode ?? 'preconfigured',
     });
 
-    return { requiresAuth: true, authorizeUrl: authUrl.toString(), state };
+    return {
+      requiresAuth: true,
+      authorizeUrl: authUrl.toString(),
+      state,
+      clientAuthMode: discovery.clientAuthMode ?? 'preconfigured',
+    };
   });
 
   app.get('/v1/connections/oauth/callback', async (req, reply) => {
@@ -1084,13 +1264,16 @@ export function registerConnectionOAuthRoutes(
       code_verifier: string;
       redirect_uri: string;
       scopes: string[];
+      resource: string | null;
+      token_endpoint_auth_method: string | null;
       expires_at: Date;
     }>(
       `UPDATE upstream_oauth_states
        SET consumed_at = now()
        WHERE state_hash = $1 AND consumed_at IS NULL
        RETURNING workspace_id, provider, display_name, mcp_url, token_endpoint,
-                 client_id, oauth_app_id, target_connection_id, code_verifier, redirect_uri, scopes, expires_at`,
+                 client_id, oauth_app_id, target_connection_id, code_verifier, redirect_uri, scopes,
+                 resource, token_endpoint_auth_method, expires_at`,
       [hashToken(q.state)],
     );
     const st = stateRes.rows[0];
@@ -1183,6 +1366,8 @@ export function registerConnectionOAuthRoutes(
           clientId: st.client_id,
           codeVerifier: st.code_verifier,
           fallbackEnvSecretKey: template?.envClientSecretKey,
+          tokenEndpointAuthMethod: st.token_endpoint_auth_method ?? undefined,
+          resource: st.resource ?? undefined,
           allowedHosts: pinnedHosts,
           allowInsecureLocal: config.allowLocalMcp,
         },
@@ -1213,6 +1398,16 @@ export function registerConnectionOAuthRoutes(
       if (!isReconnect) {
         await withWorkspaceTransaction(pool, st.workspace_id, async (client) => {
           await client.query('DELETE FROM connections WHERE id = $1 AND workspace_id = $2', [connectionId, st.workspace_id]);
+        }, { role: 'glassgate_app' }).catch(() => {});
+      }
+      // If a cached DCR registration became stale/rejected upstream, evict it so the next attempt re-registers cleanly.
+      if (st.oauth_app_id) {
+        await withWorkspaceTransaction(pool, st.workspace_id, async (client) => {
+          await client.query(
+            `DELETE FROM workspace_oauth_apps
+             WHERE id = $1 AND workspace_id = $2 AND provider_key LIKE 'dcr:%'`,
+            [st.oauth_app_id, st.workspace_id],
+          );
         }, { role: 'glassgate_app' }).catch(() => {});
       }
       const errBody = (await exchangeRes.json().catch(() => ({}))) as { message?: string; code?: string };

@@ -25,6 +25,7 @@ import {
 } from '@glassgate/approvals';
 import {
   MCP_PROTOCOL_2026,
+  UpstreamInsufficientScopeError,
   UpstreamUnauthorizedError,
   buildElicitationInputResponses,
   executeGitHubOperation,
@@ -1284,6 +1285,9 @@ export function registerMcpRoutes(
         return MCP_PROTOCOL_2026;
       }
       if (tool.base_url && isGoogleWorkspaceMcpUrl(tool.base_url)) return MCP_PROTOCOL_2026;
+      if (typeof tool.server_metadata?.protocolVersion === 'string' && tool.server_metadata.protocolVersion.trim()) {
+        return tool.server_metadata.protocolVersion.trim();
+      }
       return undefined;
     }
 
@@ -1324,6 +1328,27 @@ export function registerMcpRoutes(
             { connectionId: tool.connection_id, provider: tool.provider, displayName: tool.display_name },
           );
         }
+        if (execRes.status === 403) {
+          const text = await execRes.text().catch(() => '');
+          let parsedErr: { code?: string; message?: string; requiredScopes?: string[] } | null = null;
+          try {
+            parsedErr = JSON.parse(text) as { code?: string; message?: string; requiredScopes?: string[] };
+          } catch {
+            parsedErr = null;
+          }
+          if (parsedErr?.code === 'UPSTREAM_INSUFFICIENT_SCOPE') {
+            await markConnectionReauthRequired(pool, agent.workspaceId, tool.connection_id);
+            const scopeSuffix =
+              Array.isArray(parsedErr.requiredScopes) && parsedErr.requiredScopes.length > 0
+                ? ` (${parsedErr.requiredScopes.join(' ')})`
+                : '';
+            throw new UpstreamReauthRequiredError(
+              `${tool.display_name} requires additional OAuth permissions${scopeSuffix}. Ask the user to open Glassgate -> Connected Apps -> ${tool.display_name} and click Reconnect.`,
+              { connectionId: tool.connection_id, provider: tool.provider, displayName: tool.display_name },
+            );
+          }
+          throw new Error(`Executor MCP call failed (HTTP 403): ${text}`);
+        }
         if (!execRes.ok) {
           const text = await execRes.text().catch(() => '');
           throw new Error(`Executor MCP call failed (HTTP ${execRes.status}): ${text}`);
@@ -1352,6 +1377,14 @@ export function registerMcpRoutes(
           elicitationContinuation,
         );
       } catch (err) {
+        if (err instanceof UpstreamInsufficientScopeError) {
+          await markConnectionReauthRequired(pool, agent.workspaceId, tool.connection_id);
+          const scopeSuffix = err.requiredScopes.length > 0 ? ` (${err.requiredScopes.join(' ')})` : '';
+          throw new UpstreamReauthRequiredError(
+            `${tool.display_name} requires additional OAuth permissions${scopeSuffix}. Ask the user to open Glassgate -> Connected Apps -> ${tool.display_name} and click Reconnect.`,
+            { connectionId: tool.connection_id, provider: tool.provider, displayName: tool.display_name },
+          );
+        }
         if (err instanceof UpstreamUnauthorizedError || (err instanceof Error && /\bHTTP 401\b/.test(err.message))) {
           await markConnectionReauthRequired(pool, agent.workspaceId, tool.connection_id);
           throw new UpstreamReauthRequiredError(

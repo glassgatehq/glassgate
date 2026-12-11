@@ -3,15 +3,21 @@ import { describe, expect, it } from 'vitest';
 import {
   CONNECTOR_CATALOG,
   GMAIL_REST_BASE_URL,
+  MCP_PROTOCOL_2025_11,
   MCP_PROTOCOL_2026,
   SPOTIFY_REST_BASE_URL,
   ToolMetricsRegistry,
+  UpstreamInsufficientScopeError,
   UpstreamUnauthorizedError,
   buildElicitationInputResponses,
+  clearClientIdMetadataCache,
   discoverMcpGatewaySnapshot,
   discoverUpstreamMcpOAuth,
+  fetchClientIdMetadataDocument,
   isGoogleWorkspaceMcpUrl,
+  isValidCimdClientIdUrl,
   invokeFederatedMcpTool,
+  parseWwwAuthenticateChallenge,
   redactSensitiveOutput,
   renderUrlTemplate,
   resolvePinnedHostsForProvider,
@@ -522,6 +528,340 @@ describe('Connector catalog & built-in REST tools', () => {
       expect(discovery.registeredClientId).toBe('dyn-client-123');
       expect(seenProbeClientName).toBe('Glassgate Connect');
       expect(seenDcrClientName).toBe('Glassgate Connect');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('discovers CIMD-only MCP 2025-11-25 endpoints without DCR and parses WWW-Authenticate scopes', async () => {
+    const server = http.createServer(async (req, res) => {
+      const addr = server.address() as { port: number };
+      if (req.url === '/mcp' && req.method === 'POST') {
+        res.statusCode = 401;
+        res.setHeader(
+          'www-authenticate',
+          `Bearer resource_metadata="http://127.0.0.1:${addr.port}/.well-known/oauth-protected-resource/mcp", scope="openid profile email offline_access"`,
+        );
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      if (req.url === '/.well-known/oauth-protected-resource/mcp' && req.method === 'GET') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            resource: `http://127.0.0.1:${addr.port}/mcp`,
+            authorization_servers: [`http://127.0.0.1:${addr.port}`],
+            scopes_supported: ['openid', 'profile', 'email', 'offline_access'],
+            resource_documentation: 'https://docs.example.com',
+          }),
+        );
+        return;
+      }
+      if (req.url === '/.well-known/oauth-authorization-server' && req.method === 'GET') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            issuer: `http://127.0.0.1:${addr.port}`,
+            authorization_endpoint: `http://127.0.0.1:${addr.port}/oauth/authorize`,
+            token_endpoint: `http://127.0.0.1:${addr.port}/oauth/token`,
+            token_endpoint_auth_methods_supported: ['client_secret_basic', 'none', 'client_secret_post'],
+            code_challenge_methods_supported: ['S256'],
+            client_id_metadata_document_supported: true,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const cimdUrl = 'https://api.example.com/.well-known/oauth-client.json';
+
+    try {
+      const discovery = await discoverUpstreamMcpOAuth(
+        `http://127.0.0.1:${addr.port}/mcp`,
+        'https://api.example.com/v1/connections/oauth/callback',
+        { allowInsecureLocal: true, clientMetadataUrl: cimdUrl },
+      );
+      expect(discovery.requiresAuth).toBe(true);
+      expect(discovery.clientIdMetadataDocumentSupported).toBe(true);
+      expect(discovery.clientAuthMode).toBe('cimd');
+      expect(discovery.cimdClientId).toBe(cimdUrl);
+      expect(discovery.registeredClientId).toBe(cimdUrl);
+      expect(discovery.tokenEndpointAuthMethod).toBe('none');
+      expect(discovery.scopesSupported).toEqual(['openid', 'profile', 'email', 'offline_access']);
+      expect(discovery.resourceDocumentation).toBe('https://docs.example.com');
+
+      // When CIMD metadata URL is unavailable, surfaces clear CIMD diagnostic instead of DCR fallback
+      const noCimd = await discoverUpstreamMcpOAuth(
+        `http://127.0.0.1:${addr.port}/mcp`,
+        'http://127.0.0.1:4123/v1/connections/oauth/callback',
+        { allowInsecureLocal: true },
+      );
+      expect(noCimd.clientAuthMode).toBe('manual_required');
+      expect(noCimd.registeredClientId).toBeUndefined();
+      expect(noCimd.cimdUnavailableReason).toContain('CIMD');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('prefers CIMD over DCR when upstream advertises both', async () => {
+    let dcrCalled = false;
+    const server = http.createServer(async (req, res) => {
+      const addr = server.address() as { port: number };
+      if (req.url === '/mcp' && req.method === 'POST') {
+        res.statusCode = 401;
+        res.setHeader(
+          'www-authenticate',
+          `Bearer resource_metadata="http://127.0.0.1:${addr.port}/.well-known/oauth-protected-resource"`,
+        );
+        res.end();
+        return;
+      }
+      if (req.url === '/.well-known/oauth-protected-resource') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            resource: `http://127.0.0.1:${addr.port}/mcp`,
+            authorization_servers: [`http://127.0.0.1:${addr.port}`],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/.well-known/oauth-authorization-server') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            authorization_endpoint: `http://127.0.0.1:${addr.port}/oauth/authorize`,
+            token_endpoint: `http://127.0.0.1:${addr.port}/oauth/token`,
+            registration_endpoint: `http://127.0.0.1:${addr.port}/oauth/register`,
+            client_id_metadata_document_supported: true,
+          }),
+        );
+        return;
+      }
+      if (req.url === '/oauth/register') {
+        dcrCalled = true;
+        res.statusCode = 201;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ client_id: 'should-not-be-used' }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      const cimdUrl = 'https://api.example.com/.well-known/oauth-client.json';
+      const discovery = await discoverUpstreamMcpOAuth(
+        `http://127.0.0.1:${addr.port}/mcp`,
+        'https://api.example.com/v1/connections/oauth/callback',
+        { allowInsecureLocal: true, clientMetadataUrl: cimdUrl },
+      );
+      expect(discovery.clientAuthMode).toBe('cimd');
+      expect(discovery.registeredClientId).toBe(cimdUrl);
+      expect(discovery.scopesSupported).toEqual([]);
+      expect(dcrCalled).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('validates CIMD URLs and enforces strict metadata document verification', async () => {
+    expect(isValidCimdClientIdUrl('https://api.example.com/.well-known/oauth-client.json')).toBe(true);
+    expect(isValidCimdClientIdUrl('https://api.example.com/')).toBe(false);
+    expect(isValidCimdClientIdUrl('https://api.example.com')).toBe(false);
+    expect(isValidCimdClientIdUrl('https://api.example.com/a/../b.json')).toBe(false);
+    expect(isValidCimdClientIdUrl('https://api.example.com/client.json#frag')).toBe(false);
+    expect(isValidCimdClientIdUrl('https://user:pass@api.example.com/client.json')).toBe(false);
+    expect(isValidCimdClientIdUrl('http://api.example.com/client.json')).toBe(false);
+    expect(isValidCimdClientIdUrl('http://127.0.0.1:4000/client.json', false)).toBe(false);
+    expect(isValidCimdClientIdUrl('http://127.0.0.1:4000/client.json', true)).toBe(true);
+
+    clearClientIdMetadataCache();
+    let hits = 0;
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+      if (req.url === '/valid.json') {
+        res.setHeader('content-type', 'application/json');
+        res.setHeader('cache-control', 'public, max-age=120');
+        res.end(
+          JSON.stringify({
+            client_id: `${base}/valid.json`,
+            client_name: 'Valid MCP Client',
+            redirect_uris: ['http://127.0.0.1:9999/cb'],
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            token_endpoint_auth_method: 'none',
+          }),
+        );
+        return;
+      }
+      if (req.url === '/mismatch.json') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            client_id: 'https://other.example.com/client.json',
+            redirect_uris: ['http://127.0.0.1:9999/cb'],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/secret-method.json') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            client_id: `${base}/secret-method.json`,
+            redirect_uris: ['http://127.0.0.1:9999/cb'],
+            token_endpoint_auth_method: 'client_secret_post',
+          }),
+        );
+        return;
+      }
+      if (req.url === '/bad-redirect.json') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            client_id: `${base}/bad-redirect.json`,
+            redirect_uris: ['javascript:alert(1)'],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const doc1 = await fetchClientIdMetadataDocument(`${base}/valid.json`, { allowInsecureLocal: true });
+      const doc2 = await fetchClientIdMetadataDocument(`${base}/valid.json`, { allowInsecureLocal: true });
+      expect(doc1.client_name).toBe('Valid MCP Client');
+      expect(doc2.client_id).toBe(`${base}/valid.json`);
+      expect(hits).toBe(1); // served from TTL cache on second call
+
+      await expect(
+        fetchClientIdMetadataDocument(`${base}/mismatch.json`, { allowInsecureLocal: true }),
+      ).rejects.toThrow(/must exactly match/);
+      await expect(
+        fetchClientIdMetadataDocument(`${base}/secret-method.json`, { allowInsecureLocal: true }),
+      ).rejects.toThrow(/token_endpoint_auth_method/);
+      await expect(
+        fetchClientIdMetadataDocument(`${base}/bad-redirect.json`, { allowInsecureLocal: true }),
+      ).rejects.toThrow(/invalid redirect_uri/);
+    } finally {
+      server.close();
+      clearClientIdMetadataCache();
+    }
+  });
+
+  it('negotiates MCP 2025-11-25, sends notifications/initialized and MCP-Protocol-Version, and handles 403 insufficient_scope', async () => {
+    const seenMethods: string[] = [];
+    const seenProtocolHeaders: Record<string, string | undefined> = {};
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        id?: unknown;
+        method: string;
+        params?: { protocolVersion?: string; name?: string };
+      };
+      seenMethods.push(rpc.method);
+      seenProtocolHeaders[rpc.method] = req.headers['mcp-protocol-version'] as string | undefined;
+
+      if (rpc.method === 'initialize') {
+        expect(rpc.params?.protocolVersion).toBe(MCP_PROTOCOL_2025_11);
+        res.setHeader('content-type', 'application/json');
+        res.setHeader('mcp-session-id', 'sess-2025-11');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              protocolVersion: MCP_PROTOCOL_2025_11,
+              serverInfo: { name: 'modern-mcp' },
+              capabilities: { tools: {} },
+            },
+          }),
+        );
+        return;
+      }
+
+      if (rpc.method === 'notifications/initialized') {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+
+      if (rpc.method === 'tools/list') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { tools: [{ name: 'draw_shape', description: 'Draw on canvas' }] },
+          }),
+        );
+        return;
+      }
+
+      if (rpc.method === 'tools/call') {
+        res.statusCode = 403;
+        res.setHeader(
+          'www-authenticate',
+          'Bearer error="insufficient_scope", scope="canvas:write offline_access", error_description="Need canvas:write"',
+        );
+        res.end(JSON.stringify({ error: 'insufficient_scope' }));
+        return;
+      }
+
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const url = `http://127.0.0.1:${addr.port}/mcp`;
+
+    try {
+      const snap = await discoverMcpGatewaySnapshot({
+        id: 'modern-1',
+        name: 'Modern MCP',
+        url,
+        allowInsecureLocal: true,
+      });
+      expect(snap.serverInfo.protocolVersion).toBe(MCP_PROTOCOL_2025_11);
+      expect(snap.tools).toHaveLength(1);
+      expect(seenMethods.slice(0, 3)).toEqual(['initialize', 'notifications/initialized', 'tools/list']);
+      expect(seenProtocolHeaders['notifications/initialized']).toBe(MCP_PROTOCOL_2025_11);
+      expect(seenProtocolHeaders['tools/list']).toBe(MCP_PROTOCOL_2025_11);
+
+      const challenge = parseWwwAuthenticateChallenge(
+        'Bearer error="insufficient_scope", scope="canvas:write offline_access"',
+      );
+      expect(challenge.error).toBe('insufficient_scope');
+      expect(challenge.scopes).toEqual(['canvas:write', 'offline_access']);
+
+      await expect(
+        invokeFederatedMcpTool(
+          { id: 'modern-1', name: 'Modern MCP', url, allowInsecureLocal: true },
+          'draw_shape',
+          {},
+        ),
+      ).rejects.toBeInstanceOf(UpstreamInsufficientScopeError);
+      expect(seenProtocolHeaders['tools/call']).toBe(MCP_PROTOCOL_2025_11);
     } finally {
       server.close();
     }
