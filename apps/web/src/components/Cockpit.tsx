@@ -10,6 +10,7 @@ import {
   ChevronsUpDown,
   Command,
   Database,
+  Download,
   Eye,
   Home,
   Laptop,
@@ -20,6 +21,7 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  Smartphone,
   Store,
   Sun,
   User,
@@ -47,9 +49,15 @@ import {
 import { trackWebEvent } from '../lib/telemetry';
 import { computeOnboardingProgress, type OnboardingMode } from '../lib/onboarding-prompts';
 import { formatPasskeyError } from '../lib/webauthn';
+import {
+  detectClientPlatform,
+  prefetchDownloadsInfo,
+  type DetectedPlatform,
+} from '../lib/downloads';
 import { BrandLoadingScreen } from './BrandLoadingScreen';
 import { ClientSnippetModal, type ClientFormat } from './ClientSnippetModal';
 import { CommandPalette } from './CommandPalette';
+import { DownloadAppsModal } from './DownloadAppsModal';
 import { LoginScreen, type PublicAuthConfig } from './LoginScreen';
 import { OnboardingDock, QuickStartProgressRing } from './OnboardingDock';
 import type {
@@ -150,6 +158,8 @@ export function Cockpit({
   const [tab, setTab] = useState<NavTab>(() => resolveInitialTab(initialTab));
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [detectedPlatform, setDetectedPlatform] = useState<DetectedPlatform>('other');
   const [isDark, setIsDark] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
@@ -346,6 +356,7 @@ export function Cockpit({
   useEffect(() => {
     void getRuntimeHostedMode().then(setHostedMode).catch(() => {});
     void getRuntimeVersionInfo().then(setVersionInfo).catch(() => {});
+    setDetectedPlatform(detectClientPlatform());
   }, []);
 
   useEffect(() => {
@@ -1260,7 +1271,7 @@ export function Cockpit({
         </nav>
       </div>
 
-      {/* Bottom Quick Start (shown in sidebar when dismissed) + Profile Dropup Switcher */}
+      {/* Bottom Quick Start (shown in sidebar when dismissed) + Download Apps CTA + Profile Dropup Switcher */}
       <div className="flex flex-col gap-2.5">
         {!onboardingProgress.allDone && onboardingMode === 'hidden' && (
           <button
@@ -1296,6 +1307,50 @@ export function Cockpit({
             </div>
           </button>
         )}
+
+        <button
+          type="button"
+          data-testid="sidebar-download-apps-btn"
+          onMouseEnter={prefetchDownloadsInfo}
+          onFocus={prefetchDownloadsInfo}
+          onClick={() => {
+            setMobileNavOpen(false);
+            setDownloadModalOpen(true);
+            void trackWebEvent('cockpit_download_apps_opened', { kind: detectedPlatform });
+          }}
+          className="group flex w-full items-center justify-between gap-2.5 rounded-xl border border-primary/30 bg-gradient-to-br from-primary/[0.11] via-primary/[0.06] to-background px-2.5 py-2.5 text-left text-foreground shadow-[0_1px_10px_-3px_rgba(109,40,217,0.22)] transition-all hover:border-primary/50 hover:from-primary/[0.16] hover:via-primary/[0.10] hover:to-primary/[0.04] dark:border-primary/45 dark:from-[#261a44] dark:via-[#1c1530] dark:to-[#151220] dark:text-white dark:shadow-[0_1px_12px_-3px_rgba(139,92,246,0.35)] dark:hover:border-primary/70 dark:hover:from-[#302157] dark:hover:via-[#231a3d] dark:hover:to-[#1a152a] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <span className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs ring-1 ring-primary/20 dark:ring-white/15 transition-transform group-hover:scale-105">
+              {detectedPlatform === 'ios' ? (
+                <Smartphone className="size-3.5" />
+              ) : detectedPlatform === 'macos' ? (
+                <Laptop className="size-3.5" />
+              ) : (
+                <Download className="size-3.5" />
+              )}
+            </span>
+            <span className="min-w-0 flex flex-col">
+              <span className="truncate text-xs font-semibold leading-tight text-foreground dark:text-white">
+                {detectedPlatform === 'macos'
+                  ? 'Get Mac app'
+                  : detectedPlatform === 'ios'
+                    ? 'Get iPhone app'
+                    : 'Download apps'}
+              </span>
+              <span className="truncate text-[10.5px] leading-tight text-primary/80 dark:text-violet-200/75">
+                {detectedPlatform === 'macos'
+                  ? 'macOS & iPhone'
+                  : detectedPlatform === 'ios'
+                    ? 'App Store & Mac'
+                    : detectedPlatform === 'windows'
+                      ? 'iPhone · Mac · Win'
+                      : 'Mac & iPhone'}
+              </span>
+            </span>
+          </span>
+          <Download className="size-3.5 shrink-0 text-primary/75 transition-transform group-hover:translate-y-0.5 group-hover:text-primary dark:text-violet-200/80 dark:group-hover:text-white" />
+        </button>
 
       <div data-profile-menu="true" className="relative border-t border-border/60 pt-3">
         {profileMenuOpen && (
@@ -2508,6 +2563,7 @@ export function Cockpit({
                   await refreshAll(token, workspaceId);
                   setBanner(input.name ? `Renamed device to "${input.name}".` : 'Updated device.');
                 }}
+                onOpenDownloadApps={() => setDownloadModalOpen(true)}
               />
             )}
 
@@ -2817,6 +2873,7 @@ export function Cockpit({
         canToggleLockdown={canControlPrimaryLockdown}
         hostedMode={hostedMode}
         onOpenQuickStart={() => handleOnboardingModeChange('dock')}
+        onOpenDownloadApps={() => setDownloadModalOpen(true)}
         onToggleLockdown={() =>
           void (security.lockedDown
             ? restoreAccess()
@@ -2856,6 +2913,13 @@ export function Cockpit({
           setCopiedMemoryPrompt(true);
           persistOnboardingPrefs(workspaceId, { copiedMemoryPrompt: true });
         }}
+      />
+
+      <DownloadAppsModal
+        open={downloadModalOpen}
+        onClose={() => setDownloadModalOpen(false)}
+        detectedPlatform={detectedPlatform}
+        onOpenDevices={() => navigateTab('devices')}
       />
 
       <ClientSnippetModal

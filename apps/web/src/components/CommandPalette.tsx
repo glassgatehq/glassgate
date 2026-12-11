@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Lock, Moon, RefreshCw, Search, Sparkles, Sun, Unlock } from 'lucide-react';
+import { ArrowRight, Download, Lock, Moon, RefreshCw, Search, Sparkles, Sun, Unlock } from 'lucide-react';
 import type { NavTab, SecurityState } from './types';
 import { Input } from './ui/input';
 
@@ -25,6 +25,7 @@ export function CommandPalette({
   hostedMode = false,
   onToggleLockdown,
   onOpenQuickStart,
+  onOpenDownloadApps,
 }: {
   open: boolean;
   onClose: () => void;
@@ -38,6 +39,7 @@ export function CommandPalette({
   hostedMode?: boolean;
   onToggleLockdown: () => void;
   onOpenQuickStart?: () => void;
+  onOpenDownloadApps?: () => void;
 }) {
   const [query, setQuery] = useState('');
   const isPaused = lockedDown ?? security.lockedDown;
@@ -86,6 +88,19 @@ export function CommandPalette({
     }));
 
     list.push(
+      ...(onOpenDownloadApps
+        ? [
+            {
+              id: 'act-downloads',
+              label: 'Download companion apps',
+              hint: 'Mac, iPhone & GitHub Releases',
+              onSelect: () => {
+                onOpenDownloadApps();
+                onClose();
+              },
+            },
+          ]
+        : []),
       ...(onOpenQuickStart
         ? [
             {
@@ -140,6 +155,7 @@ export function CommandPalette({
     isPaused,
     onClose,
     onNavigateTab,
+    onOpenDownloadApps,
     onOpenQuickStart,
     onRefresh,
     onToggleLockdown,
@@ -197,6 +213,8 @@ export function CommandPalette({
                     ) : (
                       <Moon className="size-4 shrink-0 text-muted-foreground" />
                     )
+                  ) : item.id === 'act-downloads' ? (
+                    <Download className="size-4 shrink-0 text-primary" />
                   ) : item.id === 'act-quickstart' ? (
                     <Sparkles className="size-4 shrink-0 text-primary" />
                   ) : item.id === 'act-refresh' ? (

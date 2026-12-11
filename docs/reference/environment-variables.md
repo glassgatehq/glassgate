@@ -53,6 +53,8 @@ Start from [`.env.example`](../../.env.example). **Never commit `.env` files or 
 | `GLASSGATE_GITHUB_MODE` | `api` | `synthetic` | Optional | `synthetic` (default safe demo mode) or `live` |
 | `GLASSGATE_TLS_SPKI_PINS` | `api` | *(empty)* | Optional | Comma-separated RFC 7469 SPKI SHA-256 pins (`sha256/<base64>`) embedded in `glassgate://pair?...&pins=` URIs and enforced by iOS and macOS companions |
 | `GLASSGATE_SOURCE_URL` / `NEXT_PUBLIC_SOURCE_URL` | `web` | `https://github.com/glassgatehq/glassgate` | If modified (AGPL §13) | URL displayed in **Settings -> About & Open-Source Notices** for downloading Corresponding Source |
+| `GLASSGATE_IOS_APP_URL` | `web` | `https://apps.apple.com/us/app/glassgate-companion/id6843949859` | Optional | Optional override for the iPhone companion link in the Cockpit Download Apps modal (set to `none` to hide or point to a custom TestFlight/enterprise URL) |
+| `GLASSGATE_GITHUB_REPO` | `web` | `glassgatehq/glassgate` | Optional | Optional `owner/repo` slug used by `/api/downloads` to resolve latest macOS/Windows installers from GitHub Releases |
 
 ---
 
