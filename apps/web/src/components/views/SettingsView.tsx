@@ -70,9 +70,9 @@ const OSS_NOTICES: Array<{ name: string; license: string; note: string }> = [
     note: 'WebAuthn / Passkey registration and biometric authentication.',
   },
   {
-    name: 'Drizzle ORM, TypeScript & Playwright',
+    name: 'TypeScript & Playwright',
     license: 'Apache-2.0',
-    note: 'Database schema/queries, static typing, and automated browser verification.',
+    note: 'Static typing and automated browser verification.',
   },
   {
     name: 'jose, pino, pg & zod',
