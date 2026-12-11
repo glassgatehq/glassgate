@@ -392,8 +392,9 @@ export function registerFirewallRoutes(
           provider: string;
           display_name: string;
           base_url: string | null;
+          server_metadata: Record<string, unknown> | null;
         }>(
-          "SELECT id, provider, display_name, base_url FROM connections WHERE workspace_id = $1 AND status = 'active' ORDER BY display_name ASC",
+          "SELECT id, provider, display_name, base_url, COALESCE(server_metadata, '{}'::jsonb) AS server_metadata FROM connections WHERE workspace_id = $1 AND status = 'active' ORDER BY display_name ASC",
           [workspaceId],
         );
         const toolStats = await client.query<{
@@ -490,6 +491,8 @@ export function registerFirewallRoutes(
         id: c.id,
         provider: c.provider,
         displayName: c.display_name,
+        baseUrl: c.base_url,
+        serverMetadata: c.server_metadata ?? {},
         defaultBoundary: boundary.defaultBoundary,
         effectiveBoundary: boundary.effectiveBoundary,
         userOverride: boundary.userOverride,

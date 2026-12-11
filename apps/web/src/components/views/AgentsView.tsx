@@ -295,6 +295,9 @@ export function AgentsView({
       const parts = rule.target_id.split(':');
       targetLabel = parts.length > 1 ? parts.slice(1).join(':') : rule.target_id;
     }
+    if (rule.duration_kind === 'lease' && rule.remaining_uses !== null && rule.remaining_uses !== undefined) {
+      return `${targetLabel} (${rule.access_mode}) · ${rule.remaining_uses} ${rule.remaining_uses === 1 ? 'call' : 'calls'} left`;
+    }
     if (rule.duration_kind === 'lease' && rule.expires_at) {
       const minsLeft = Math.max(1, Math.ceil((new Date(rule.expires_at).getTime() - Date.now()) / 60_000));
       return `${targetLabel} (${rule.access_mode}) · ${minsLeft}m left`;

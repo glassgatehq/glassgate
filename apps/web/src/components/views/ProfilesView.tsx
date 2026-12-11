@@ -578,7 +578,7 @@ export function ProfilesView({
                               );
                               return activeRuleCount > 0 ? (
                                 <span className="text-[11px] text-primary">
-                                  +{activeRuleCount} active {activeRuleCount === 1 ? 'override/lease' : 'overrides/leases'}
+                                  +{activeRuleCount} active {activeRuleCount === 1 ? 'rule' : 'rules'}
                                 </span>
                               ) : null;
                             })()}

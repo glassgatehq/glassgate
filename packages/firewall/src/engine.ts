@@ -1,4 +1,5 @@
 import {
+  type FirewallActionImpact,
   type FirewallHook,
   type FirewallOutcome,
   type FirewallProviderKind,
@@ -81,6 +82,8 @@ export interface FirewallEvaluationResult {
   };
   riskScore?: number;
   sinkClass?: FirewallSinkClass;
+  actionImpact?: FirewallActionImpact;
+  lockedHighImpact?: boolean;
   cautionElevated?: boolean;
   modifiedArgs?: Record<string, unknown>;
   sanitizedResult?: unknown;
@@ -950,6 +953,8 @@ export class FirewallEngine {
       ...(effectiveOutcome === 'require_approval' && approvalReason ? { approvalReason } : {}),
       ...(lastRiskScore !== undefined ? { riskScore: lastRiskScore } : {}),
       ...(lastSinkClass !== undefined ? { sinkClass: lastSinkClass } : {}),
+      actionImpact: resolvedCallProfile.impact,
+      lockedHighImpact: resolvedCallProfile.lockedHighImpact,
       ...(JSON.stringify(workingArgs) !== JSON.stringify(params.toolCall.arguments)
         ? { modifiedArgs: workingArgs }
         : {}),

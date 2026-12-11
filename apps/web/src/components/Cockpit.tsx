@@ -66,6 +66,7 @@ import type {
   CockpitScope,
   ConnectionItem,
   DeviceItem,
+  FirewallConnectionBoundary,
   FlaggedToolItem,
   HarnessItem,
   MemoryEntitySummary,
@@ -142,6 +143,7 @@ export function Cockpit({
     userId: string;
     email: string;
     displayName: string;
+    authMethod?: string;
     hasPasskey?: boolean;
     hasGoogleAuth?: boolean;
     googleEmail?: string | null;
@@ -181,6 +183,7 @@ export function Cockpit({
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [userDevices, setUserDevices] = useState<UserDeviceItem[]>([]);
   const [profiles, setProfiles] = useState<PermissionProfileItem[]>([]);
+  const [firewallBoundaries, setFirewallBoundaries] = useState<FirewallConnectionBoundary[]>([]);
   const [workspaceTools, setWorkspaceTools] = useState<WorkspaceToolItem[]>([]);
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [invites, setInvites] = useState<WorkspaceInvite[]>([]);
@@ -507,7 +510,7 @@ export function Cockpit({
           setWorkspaceId(targetWsId);
         }
 
-        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, toolsRes, memsRes, invRes, catRes, instRes] = await Promise.all([
+        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes] = await Promise.all([
           apiFetch<{ agents: AgentItem[] }>(`/v1/agents?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ connections: ConnectionItem[] }>(`/v1/connections?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ approvals: ApprovalItem[] }>(`/v1/approvals?workspaceId=${targetWsId}`, { token: activeToken }),
@@ -530,6 +533,9 @@ export function Cockpit({
           apiFetch<{ profiles: PermissionProfileItem[] }>(`/v1/profiles?workspaceId=${targetWsId}`, {
             token: activeToken,
           }).catch(() => ({ profiles: [] })),
+          apiFetch<{ connections?: FirewallConnectionBoundary[] }>(`/v1/firewall/config?workspaceId=${targetWsId}`, {
+            token: activeToken,
+          }).catch(() => ({ connections: [] })),
           apiFetch<{ tools: WorkspaceToolItem[] }>(`/v1/tools?workspaceId=${targetWsId}`, {
             token: activeToken,
           }).catch(() => ({ tools: [] })),
@@ -573,6 +579,7 @@ export function Cockpit({
         setDevices(devRes.devices);
         setPolicy(polRes.policy);
         setProfiles(profRes.profiles);
+        setFirewallBoundaries(fwCfgRes.connections ?? []);
         setWorkspaceTools(toolsRes.tools);
         setMembers(memsRes.members);
         setInvites(invRes.invites);
@@ -715,6 +722,7 @@ export function Cockpit({
         userId: string;
         email: string;
         displayName: string;
+        authMethod?: string;
         hasPasskey?: boolean;
         hasGoogleAuth?: boolean;
         googleEmail?: string | null;
@@ -905,6 +913,13 @@ export function Cockpit({
           await performGoogleStepUp();
           return fn();
         }
+        if (user?.authMethod === 'dev') {
+          await apiFetch('/v1/auth/dev-session', {
+            method: 'POST',
+            body: JSON.stringify({ email: user.email }),
+          });
+          return fn();
+        }
       }
       throw err;
     }
@@ -929,7 +944,12 @@ export function Cockpit({
       );
       setToken(null);
       await refreshAll(null, workspaceId);
-      setUser({ userId: res.user.id, email: res.user.email, displayName: res.user.display_name });
+      setUser({
+        userId: res.user.id,
+        email: res.user.email,
+        displayName: res.user.display_name,
+        authMethod: 'dev',
+      });
       void trackWebEvent('cockpit_login_completed', { auth_method: 'dev' });
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in failed');
@@ -1114,8 +1134,13 @@ export function Cockpit({
     );
   }
 
-  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
-  const globalPendingApprovals = globalApprovals.filter((a) => a.status === 'pending');
+  const nowMs = Date.now();
+  const pendingApprovals = approvals.filter(
+    (a) => a.status === 'pending' && new Date(a.expires_at).getTime() > nowMs,
+  );
+  const globalPendingApprovals = globalApprovals.filter(
+    (a) => a.status === 'pending' && new Date(a.expires_at).getTime() > nowMs,
+  );
   const globalCoveredToolIds = new Set(
     globalPendingApprovals
       .filter((a) => a.action === 'mcp.tool.trust')
@@ -1595,8 +1620,10 @@ export function Cockpit({
             {tab === 'overview' && (
               <OverviewView
                 workspaceId={workspaceId}
+                currentUserRole={activeWorkspace?.role}
                 harnesses={harnesses}
                 agents={agents}
+                standaloneAgents={globalStandaloneAgents}
                 connections={connections}
                 profiles={profiles}
                 memoryVaults={memoryVaults}
@@ -1625,32 +1652,61 @@ export function Cockpit({
                 onRefresh={() => refreshAll(token, workspaceId)}
                 onLockdown={triggerSpaceLockdown}
                 onRestore={security.lockedDown ? restoreAccess : restoreSpaceLockdown}
-                onApprove={async (id) => {
-                  const res = await withStepUpRetry(() =>
-                    apiFetch<{
-                      status: string;
-                      execution?: { dispatched?: boolean; status?: string; isError?: boolean; message?: string };
-                    }>(`/v1/approvals/${id}/approve`, {
-                      method: 'POST',
-                      token,
-                      body: JSON.stringify({ workspaceId, ownerSessionConfirm: true }),
-                    }),
-                  );
-                  await refreshAll(token, workspaceId);
-                  if (res.execution?.status === 'failed' || res.execution?.isError) {
-                    setBanner(`Approved, but upstream execution failed: ${res.execution.message ?? 'Check Activity Log'}`);
-                  } else if (res.execution?.dispatched && res.execution?.status === 'succeeded') {
-                    setBanner('Approved and executed.');
+                onApprove={async (id, targetWsId, elicitationChoice, grantMode, grantTarget) => {
+                  try {
+                    const res = await withStepUpRetry(() =>
+                      apiFetch<{
+                        status: string;
+                        grantMode?: string;
+                        execution?: { dispatched?: boolean; status?: string; isError?: boolean; message?: string };
+                      }>(`/v1/approvals/${id}/approve`, {
+                        method: 'POST',
+                        token,
+                        body: JSON.stringify({
+                          workspaceId: targetWsId ?? workspaceId,
+                          ownerSessionConfirm: true,
+                          ...(elicitationChoice ? { elicitationChoice } : {}),
+                          ...(grantMode ? { grantMode } : {}),
+                          ...(grantTarget ? { grantTarget } : {}),
+                        }),
+                      }),
+                    );
+                    await refreshAll(token, workspaceId);
+                    if (res.execution?.status === 'failed' || res.execution?.isError) {
+                      setBanner(`Approved, but upstream execution failed: ${res.execution.message ?? 'Check Activity Log'}`);
+                    } else if (res.grantMode === 'lease_calls_5') {
+                      setBanner('Approved — allowed for the next 5 calls.');
+                    } else if (res.grantMode === 'lease_15m') {
+                      setBanner('Approved — allowed for 15 minutes.');
+                    } else if (res.grantMode === 'lease_1h') {
+                      setBanner('Approved — allowed for 1 hour.');
+                    } else if (res.grantMode === 'agent_always') {
+                      setBanner('Approved — always allowed for this agent.');
+                    } else if (res.grantMode === 'profile_always') {
+                      setBanner('Approved — updated Security Profile.');
+                    } else if (res.grantMode === 'tool_always') {
+                      setBanner('Approved — always allowed for this tool.');
+                    } else if (res.grantMode === 'trust_connection') {
+                      setBanner('Approved — marked Private in Firewall.');
+                    } else if (res.execution?.dispatched && res.execution?.status === 'succeeded') {
+                      setBanner('Approved and executed.');
+                    }
+                    void trackWebEvent('cockpit_approval_action', {
+                      decision: 'approved',
+                      grant_mode: res.grantMode ?? 'once',
+                    });
+                  } catch (err) {
+                    if (err instanceof ApiError && err.status === 410) {
+                      await refreshAll(token, workspaceId);
+                    }
+                    throw err;
                   }
-                  void trackWebEvent('cockpit_approval_action', {
-                    decision: 'approved',
-                  });
                 }}
-                onDeny={async (id) => {
+                onDeny={async (id, targetWsId) => {
                   await apiFetch(`/v1/approvals/${id}/deny`, {
                     method: 'POST',
                     token,
-                    body: JSON.stringify({ workspaceId }),
+                    body: JSON.stringify({ workspaceId: targetWsId ?? workspaceId }),
                   });
                   await refreshAll(token, workspaceId);
                   void trackWebEvent('cockpit_approval_action', { decision: 'denied' });
@@ -1705,16 +1761,20 @@ export function Cockpit({
                   await refreshAll(token, workspaceId);
                   if (res.execution?.status === 'failed' || res.execution?.isError) {
                     setBanner(`Approved, but upstream execution failed: ${res.execution.message ?? 'Check Activity Log'}`);
+                  } else if (res.grantMode === 'lease_calls_5') {
+                    setBanner('Approved — allowed for the next 5 calls.');
                   } else if (res.grantMode === 'lease_15m') {
-                    setBanner('Approved and granted a 15-minute Read Lease.');
+                    setBanner('Approved — allowed for 15 minutes.');
                   } else if (res.grantMode === 'lease_1h') {
-                    setBanner('Approved and granted a 1-hour Read Lease.');
+                    setBanner('Approved — allowed for 1 hour.');
                   } else if (res.grantMode === 'agent_always') {
-                    setBanner('Approved and saved persistent agent rule.');
+                    setBanner('Approved — always allowed for this agent.');
                   } else if (res.grantMode === 'profile_always') {
-                    setBanner('Approved and updated shared Security Profile.');
+                    setBanner('Approved — updated Security Profile.');
                   } else if (res.grantMode === 'tool_always') {
-                    setBanner('Approved and allowed this tool going forward.');
+                    setBanner('Approved — always allowed for this tool.');
+                  } else if (res.grantMode === 'trust_connection') {
+                    setBanner('Approved — marked Private in Firewall.');
                   } else if (res.execution?.dispatched && res.execution?.status === 'succeeded') {
                     setBanner('Approved and executed.');
                   }
@@ -1845,7 +1905,7 @@ export function Cockpit({
                     token,
                   });
                   await refreshAll(token, workspaceId);
-                  setBanner('Revoked permission rule / read lease.');
+                  setBanner('Revoked permission rule.');
                 }}
                 onUpdateHarness={async (harnessId, input) => {
                   await apiFetch(`/v1/harnesses/${harnessId}`, {
@@ -2110,8 +2170,28 @@ export function Cockpit({
                 workspaceSlug={activeWorkspace?.slug}
                 connections={connections}
                 profiles={profiles}
+                firewallBoundaries={firewallBoundaries}
                 safetyCeiling={activeWorkspace?.safety_ceiling ?? 'none'}
                 onOpenProfiles={() => navigateTab('profiles')}
+                onSetConnectionBoundary={
+                  isWorkspaceOwner
+                    ? async (connectionId, boundary, name) => {
+                        await apiFetch(`/v1/firewall/connections/${connectionId}/trust`, {
+                          method: 'POST',
+                          token,
+                          body: JSON.stringify({ workspaceId, boundary }),
+                        });
+                        await refreshAll(token, workspaceId);
+                        setBanner(
+                          boundary === 'private'
+                            ? `${name ?? 'App'} marked Private — routine updates run smoothly.`
+                            : boundary === 'external'
+                              ? `${name ?? 'App'} marked Outside — asks after external reads.`
+                              : `Reset ${name ?? 'app'} to default Firewall trust.`,
+                        );
+                      }
+                    : undefined
+                }
                 onUpdateProfile={async (id, input) => {
                   const res = await apiFetch<{ profile: PermissionProfileItem; syncedAgentsCount?: number }>(
                     `/v1/profiles/${id}`,

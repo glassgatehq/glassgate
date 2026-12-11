@@ -866,4 +866,52 @@ describe('Connector catalog & built-in REST tools', () => {
       server.close();
     }
   });
+
+  it('extracts and resolves MCP serverInfo.icons preferring SVG/PNG over ICO and rejecting non-HTTPS URLs', async () => {
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id?: unknown; method: string };
+      res.setHeader('content-type', 'application/json');
+      if (rpc.method === 'initialize') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              protocolVersion: MCP_PROTOCOL_2025_11,
+              serverInfo: {
+                name: 'tldraw-mcp',
+                title: 'tldraw',
+                websiteUrl: 'https://tldraw.com',
+                icons: [
+                  { src: 'http://insecure.example/bad.png', mimeType: 'image/png' },
+                  { src: '/favicon.ico', mimeType: 'image/x-icon' },
+                  { src: '/brand/logo.svg', mimeType: 'image/svg+xml' },
+                ],
+              },
+              capabilities: { tools: {} },
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [] } }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    try {
+      const snap = await discoverMcpGatewaySnapshot({
+        id: 'icon-1',
+        name: 'tldraw',
+        url: `http://127.0.0.1:${addr.port}/mcp`,
+        allowInsecureLocal: true,
+      });
+      expect(snap.serverInfo.iconUrl).toBe('https://tldraw.com/brand/logo.svg');
+      expect(snap.serverInfo.websiteUrl).toBe('https://tldraw.com');
+    } finally {
+      server.close();
+    }
+  });
 });

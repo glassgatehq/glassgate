@@ -286,9 +286,22 @@ private struct ApprovalCardSection: View {
     @State private var selectedGrantMode: GrantMode?
     @State private var confirmProfileUpdate = false
 
+    private var isSpaceOwner: Bool {
+        guard let wsId = item.workspace_id,
+              let ws = client.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
     private var permittedModes: [GrantMode] {
         let raw = item.grant_policy?.permittedGrantModes ?? ["once"]
-        let mapped = raw.compactMap { GrantMode(rawValue: $0) }
+        let mapped = raw.compactMap { GrantMode(rawValue: $0) }.filter { mode in
+            if mode == .profileAlways || mode == .trustConnection {
+                return isSpaceOwner
+            }
+            return true
+        }
         return mapped.isEmpty ? [.once] : mapped
     }
 
@@ -416,7 +429,7 @@ private struct ApprovalCardSection: View {
                         }
                     )) {
                         ForEach(permittedModes, id: \.rawValue) { mode in
-                            Text(mode.label).tag(mode)
+                            Text(mode.label(for: item.grant_policy?.accessMode, appName: appBrand.name)).tag(mode)
                         }
                     }
                     .pickerStyle(.menu)
@@ -537,13 +550,17 @@ private struct ApprovalCardSection: View {
             } else {
                 Image(systemName: "faceid")
                 Text(
-                    effectiveMode == .lease15m
-                        ? "Allow 15m"
-                        : effectiveMode == .lease1h
-                            ? "Allow 1h"
-                            : effectiveMode == .agentAlways || effectiveMode == .profileAlways || effectiveMode == .toolAlways
-                                ? "Always"
-                                : "Approve"
+                    effectiveMode == .leaseCalls5
+                        ? "Allow 5 calls"
+                        : effectiveMode == .lease15m
+                            ? "Allow 15m"
+                            : effectiveMode == .lease1h
+                                ? "Allow 1h"
+                                : effectiveMode == .trustConnection
+                                    ? "Trust App"
+                                    : effectiveMode == .agentAlways || effectiveMode == .profileAlways || effectiveMode == .toolAlways
+                                        ? "Always"
+                                        : "Approve"
                 )
             }
         }
@@ -616,6 +633,38 @@ private struct ApprovalDetailSheet: View {
     @State private var confirmDelete = false
     @State private var isDeleting = false
     @State private var showTechnicalDetails = false
+    @State private var selectedGrantMode: GrantMode?
+
+    private var isSpaceOwner: Bool {
+        guard let wsId = item.workspace_id,
+              let ws = client.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
+    private var permittedModes: [GrantMode] {
+        let raw = item.grant_policy?.permittedGrantModes ?? ["once"]
+        let mapped = raw.compactMap { GrantMode(rawValue: $0) }.filter { mode in
+            if mode == .profileAlways || mode == .trustConnection {
+                return isSpaceOwner
+            }
+            return true
+        }
+        return mapped.isEmpty ? [.once] : mapped
+    }
+
+    private var defaultMode: GrantMode {
+        if let raw = item.grant_policy?.defaultGrantMode, let m = GrantMode(rawValue: raw) {
+            return m
+        }
+        return .once
+    }
+
+    private var effectiveMode: GrantMode {
+        let chosen = selectedGrantMode ?? defaultMode
+        return permittedModes.contains(chosen) ? chosen : defaultMode
+    }
 
     private var isBusy: Bool {
         client.busyApprovalIDs.contains(item.id)
@@ -689,6 +738,19 @@ private struct ApprovalDetailSheet: View {
 
                 if item.status == "pending" && !isExpired {
                     Section {
+                        if permittedModes.count > 1 {
+                            Picker("Allow Duration", selection: Binding(
+                                get: { effectiveMode },
+                                set: { selectedGrantMode = $0 }
+                            )) {
+                                ForEach(permittedModes, id: \.rawValue) { mode in
+                                    Text(mode.label(for: item.grant_policy?.accessMode, appName: appBrand.name)).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .font(.subheadline.weight(.medium))
+                            .tint(.accentColor)
+                        }
                         HStack(spacing: 12) {
                             Button(role: .destructive) {
                                 Task {
@@ -705,8 +767,7 @@ private struct ApprovalDetailSheet: View {
 
                             Button {
                                 Task {
-                                    let mode = GrantMode(rawValue: item.grant_policy?.defaultGrantMode ?? "once") ?? .once
-                                    await client.approve(item: item, grantMode: mode)
+                                    await client.approve(item: item, grantMode: effectiveMode)
                                     dismiss()
                                 }
                             } label: {
@@ -716,7 +777,19 @@ private struct ApprovalDetailSheet: View {
                                         Text("Approving…")
                                     } else {
                                         Image(systemName: "faceid")
-                                        Text("Approve")
+                                        Text(
+                                            effectiveMode == .leaseCalls5
+                                                ? "Allow 5 calls"
+                                                : effectiveMode == .lease15m
+                                                    ? "Allow 15m"
+                                                    : effectiveMode == .lease1h
+                                                        ? "Allow 1h"
+                                                        : effectiveMode == .trustConnection
+                                                            ? "Trust App"
+                                                            : effectiveMode == .agentAlways || effectiveMode == .profileAlways || effectiveMode == .toolAlways
+                                                                ? "Always"
+                                                                : "Approve"
+                                        )
                                     }
                                 }
                                 .font(.body.weight(.semibold))

@@ -1,21 +1,34 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
-  Lock,
+  ShieldAlert,
   Sparkles,
+  Lock,
   Unlock,
   X,
 } from 'lucide-react';
 import { GatewayTopology } from '../GatewayTopology';
-import { ApprovalLogoPair, buildAgentLookup } from './ApprovalsView';
+import {
+  ApprovalLogoPair,
+  buildAgentLookup,
+  describeApproval,
+  formatExpiry,
+  getVisibleGrantModes,
+  grantModeButtonLabel,
+  isApprovalExpired,
+  resolveAgentInfo,
+  resolveToolInfo,
+} from './ApprovalsView';
 import type {
   AgentItem,
   ApprovalItem,
   ConnectionItem,
   DeviceItem,
+  GrantMode,
   HarnessItem,
   MemoryVaultItem,
   NavTab,
@@ -27,6 +40,7 @@ import type {
 } from '../types';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
+import { Dialog, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 import { StatusPill } from '../ui/data-list';
 
 function formatRelativeTime(iso: string): string {
@@ -45,8 +59,10 @@ function friendlyApprovalTitle(a: ApprovalItem): string {
 
 export function OverviewView({
   workspaceId,
+  currentUserRole,
   harnesses = [],
   agents,
+  standaloneAgents = [],
   connections,
   profiles = [],
   memoryVaults = [],
@@ -73,8 +89,10 @@ export function OverviewView({
   onDeny,
 }: {
   workspaceId?: string;
+  currentUserRole?: string;
   harnesses?: HarnessItem[];
   agents: AgentItem[];
+  standaloneAgents?: AgentItem[];
   connections: ConnectionItem[];
   profiles?: PermissionProfileItem[];
   memoryVaults?: MemoryVaultItem[];
@@ -100,9 +118,22 @@ export function OverviewView({
   onRefresh?: () => void;
   onLockdown: () => Promise<void>;
   onRestore: () => Promise<void>;
-  onApprove: (id: string) => Promise<void>;
-  onDeny: (id: string) => Promise<void>;
+  onApprove: (
+    id: string,
+    targetWorkspaceId?: string,
+    elicitationChoice?: string,
+    grantMode?: GrantMode,
+    grantTarget?: string,
+  ) => Promise<void>;
+  onDeny: (id: string, targetWorkspaceId?: string) => Promise<void>;
 }) {
+  const [reviewApproval, setReviewApproval] = useState<ApprovalItem | null>(null);
+  const [selectedMode, setSelectedMode] = useState<GrantMode>('once');
+  const [confirmProfile, setConfirmProfile] = useState(false);
+  const [modalBusy, setModalBusy] = useState<'approve' | 'deny' | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [rowDenyBusyId, setRowDenyBusyId] = useState<string | null>(null);
+
   const activeHarnesses = harnesses.filter(
     (h) =>
       h.status === 'active' &&
@@ -118,9 +149,71 @@ export function OverviewView({
   const reconnectNeededConns = activeConnections.filter(
     (c) => c.upstream_revocation_status && c.upstream_revocation_status !== 'not_revoked',
   );
-  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
-  const agentLookup = useMemo(() => buildAgentLookup(harnesses, agents), [harnesses, agents]);
+  const pendingApprovals = approvals.filter((a) => a.status === 'pending' && !isApprovalExpired(a));
+  const agentLookup = useMemo(
+    () => buildAgentLookup(harnesses, agents, standaloneAgents),
+    [harnesses, agents, standaloneAgents],
+  );
   const isPaused = lockedDown ?? security.lockedDown;
+
+  function openApprovalModal(a: ApprovalItem) {
+    const visible = getVisibleGrantModes(a, currentUserRole);
+    const defaultMode = a.grant_policy?.defaultGrantMode ?? 'once';
+    setSelectedMode(visible.includes(defaultMode) ? defaultMode : (visible[0] ?? 'once'));
+    setConfirmProfile(false);
+    setModalError(null);
+    setReviewApproval(a);
+  }
+
+  function shortGrantLabel(mode: GrantMode, isRead: boolean): string {
+    switch (mode) {
+      case 'lease_calls_5':
+        return '5 calls';
+      case 'lease_15m':
+        return '15 min';
+      case 'lease_1h':
+        return '1 hour';
+      case 'tool_always':
+        return 'Always · tool';
+      case 'agent_always':
+        return isRead ? 'Always · agent' : 'Always · app';
+      case 'profile_always':
+        return 'Always · profile';
+      case 'trust_connection':
+        return 'Always · Mark Private';
+      default:
+        return 'Once';
+    }
+  }
+
+  function grantModeHint(
+    mode: GrantMode,
+    isRead: boolean,
+    appName: string,
+    profileName?: string | null,
+    profileAgentsCount?: number,
+  ): string {
+    switch (mode) {
+      case 'lease_calls_5':
+        return `Allow the next 5 ${isRead ? 'reads' : 'routine actions'} without asking again.`;
+      case 'lease_15m':
+        return `Allow ${isRead ? `${appName} reads` : `routine ${appName} updates`} for 15 minutes.`;
+      case 'lease_1h':
+        return `Allow ${isRead ? `${appName} reads` : `routine ${appName} updates`} for 1 hour.`;
+      case 'tool_always':
+        return 'Always allow this specific tool for this agent.';
+      case 'agent_always':
+        return `Always allow ${isRead ? `${appName} reads` : `routine ${appName} updates`} for this agent.`;
+      case 'profile_always': {
+        const count = profileAgentsCount ?? 1;
+        return `Updates ${profileName ?? 'this Security Profile'} (${count} ${count === 1 ? 'agent' : 'agents'}).`;
+      }
+      case 'trust_connection':
+        return `Marks ${appName} Private in Firewall; deletes and sharing stay guarded.`;
+      default:
+        return 'Approve only this single request.';
+    }
+  }
 
   return (
     <section className="flex flex-col gap-7">
@@ -274,27 +367,60 @@ export function OverviewView({
             </div>
 
             <div className="divide-y divide-border/70 border-t border-b border-border/70">
-              {pendingApprovals.slice(0, 4).map((a) => (
-                <div key={a.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3.5">
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <ApprovalLogoPair approval={a} agentMap={agentLookup} connections={connections} compact />
-                    <div className="flex flex-col gap-0.5 min-w-0">
-                      <span className="text-sm font-medium truncate">{friendlyApprovalTitle(a)}</span>
-                      <span className="text-xs text-muted-foreground">{formatRelativeTime(a.created_at)}</span>
+              {pendingApprovals.slice(0, 4).map((a) => {
+                const isDenying = rowDenyBusyId === a.id;
+                return (
+                  <div
+                    key={a.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openApprovalModal(a)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openApprovalModal(a);
+                      }
+                    }}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3.5 px-1 -mx-1 rounded-lg hover:bg-muted/35 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <ApprovalLogoPair approval={a} agentMap={agentLookup} connections={connections} compact />
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-sm font-medium truncate">{friendlyApprovalTitle(a)}</span>
+                        <span className="text-xs text-muted-foreground">{formatRelativeTime(a.created_at)}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <Button
+                        size="sm"
+                        className="flex-1 sm:flex-initial"
+                        disabled={isDenying}
+                        onClick={() => openApprovalModal(a)}
+                      >
+                        <Check />
+                        Approve
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="flex-1 sm:flex-initial"
+                        disabled={isDenying}
+                        onClick={async () => {
+                          setRowDenyBusyId(a.id);
+                          try {
+                            await onDeny(a.id, a.workspace_id);
+                          } finally {
+                            setRowDenyBusyId(null);
+                          }
+                        }}
+                      >
+                        <X />
+                        {isDenying ? 'Declining...' : 'Decline'}
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <Button size="sm" className="flex-1 sm:flex-initial" onClick={() => onApprove(a.id)}>
-                      <Check />
-                      Approve
-                    </Button>
-                    <Button size="sm" variant="outline" className="flex-1 sm:flex-initial" onClick={() => onDeny(a.id)}>
-                      <X />
-                      Decline
-                    </Button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -355,6 +481,196 @@ export function OverviewView({
           </Button>
         </div>
       )}
+
+      {/* Overview Approval Modal */}
+      <Dialog
+        open={Boolean(reviewApproval)}
+        onOpenChange={(open) => {
+          if (!open && !modalBusy) {
+            setReviewApproval(null);
+            setModalError(null);
+          }
+        }}
+        className="max-w-md"
+      >
+        {reviewApproval && (() => {
+          const agentInfo = resolveAgentInfo(reviewApproval, agentLookup);
+          const toolInfo = resolveToolInfo(reviewApproval, connections);
+          const friendly = describeApproval(reviewApproval, toolInfo);
+          const visibleModes = getVisibleGrantModes(reviewApproval, currentUserRole);
+          const effectiveMode: GrantMode = visibleModes.includes(selectedMode)
+            ? selectedMode
+            : (visibleModes[0] ?? 'once');
+          const isReadGrant = reviewApproval.grant_policy?.accessMode === 'read';
+          const ucOptions = friendly.upstreamConfirmation?.options ?? [];
+          const ucAllowOptions = ucOptions.filter((o) => !o.value.startsWith('DENY'));
+          const ucDenyOption = ucOptions.find((o) => o.value.startsWith('DENY'));
+          const requiresProfileConfirm =
+            effectiveMode === 'profile_always' &&
+            (reviewApproval.profile_agents_count ?? 0) > 1 &&
+            !confirmProfile;
+          const primaryApproveLabel = grantModeButtonLabel(effectiveMode, {
+            isReadGrant,
+            profileName: reviewApproval.profile_name,
+            appName: toolInfo.appName,
+            onceLabel: ucAllowOptions[0]?.label,
+          });
+          const primaryDenyLabel = ucDenyOption?.label ?? 'Decline';
+
+          return (
+            <div className="flex flex-col gap-3.5">
+              <DialogHeader className="pb-0 pr-6">
+                <div className="flex items-center gap-3">
+                  <ApprovalLogoPair
+                    approval={reviewApproval}
+                    agentMap={agentLookup}
+                    connections={connections}
+                    compact
+                  />
+                  <div className="min-w-0">
+                    <DialogTitle className="text-base leading-snug">{friendly.title}</DialogTitle>
+                    <DialogDescription className="mt-0.5 text-xs">
+                      {agentInfo.name} → {toolInfo.appName}
+                      {reviewApproval.destination ? ` · ${reviewApproval.destination}` : ''}
+                      {' · '}
+                      {formatExpiry(reviewApproval.expires_at, reviewApproval.status)}
+                    </DialogDescription>
+                  </div>
+                </div>
+              </DialogHeader>
+
+              {friendly.firewallAlert?.message && (
+                <div
+                  className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed ${
+                    friendly.firewallAlert.softCheck
+                      ? 'border-border/70 bg-muted/30 text-muted-foreground'
+                      : 'border-destructive/30 bg-destructive/5 text-destructive'
+                  }`}
+                >
+                  {friendly.firewallAlert.softCheck ? (
+                    <ShieldAlert className="size-3.5 mt-0.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="size-3.5 mt-0.5 shrink-0" />
+                  )}
+                  <span>{friendly.firewallAlert.message}</span>
+                </div>
+              )}
+
+              {reviewApproval.agent_reported_reason && (
+                <div className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">Agent note (unverified):</span>{' '}
+                  {reviewApproval.agent_reported_reason}
+                </div>
+              )}
+
+              {visibleModes.length > 1 && (
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-foreground">Allow for</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {visibleModes.map((mode) => {
+                      const active = effectiveMode === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          disabled={Boolean(modalBusy)}
+                          onClick={() => {
+                            setSelectedMode(mode);
+                            setConfirmProfile(false);
+                            setModalError(null);
+                          }}
+                          className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            active
+                              ? 'border-primary bg-primary/10 text-primary'
+                              : 'border-border/80 bg-background text-foreground/85 hover:bg-muted/50'
+                          }`}
+                        >
+                          {shortGrantLabel(mode, isReadGrant)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    {grantModeHint(
+                      effectiveMode,
+                      isReadGrant,
+                      toolInfo.appName,
+                      reviewApproval.profile_name,
+                      reviewApproval.profile_agents_count,
+                    )}
+                    {requiresProfileConfirm ? ' Click Confirm to apply.' : ''}
+                  </p>
+                </div>
+              )}
+
+              {modalError && (
+                <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  <AlertTriangle className="size-3.5 mt-0.5 shrink-0" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={Boolean(modalBusy)}
+                  onClick={async () => {
+                    setModalBusy('deny');
+                    setModalError(null);
+                    try {
+                      await onDeny(reviewApproval.id, reviewApproval.workspace_id);
+                      setReviewApproval(null);
+                    } catch (err) {
+                      setModalError(err instanceof Error ? err.message : 'Failed to decline request.');
+                    } finally {
+                      setModalBusy(null);
+                    }
+                  }}
+                >
+                  <X className="size-3.5" />
+                  {modalBusy === 'deny' ? 'Declining...' : primaryDenyLabel}
+                </Button>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={Boolean(modalBusy)}
+                  onClick={async () => {
+                    if (requiresProfileConfirm) {
+                      setConfirmProfile(true);
+                      return;
+                    }
+                    setModalBusy('approve');
+                    setModalError(null);
+                    try {
+                      await onApprove(
+                        reviewApproval.id,
+                        reviewApproval.workspace_id,
+                        ucAllowOptions[0]?.value,
+                        effectiveMode,
+                      );
+                      setReviewApproval(null);
+                    } catch (err) {
+                      setModalError(err instanceof Error ? err.message : 'Failed to approve request.');
+                    } finally {
+                      setModalBusy(null);
+                    }
+                  }}
+                >
+                  <Check className="size-3.5" />
+                  {modalBusy === 'approve'
+                    ? 'Approving...'
+                    : requiresProfileConfirm
+                      ? `Confirm (${reviewApproval.profile_agents_count} agents)`
+                      : primaryApproveLabel}
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Dialog>
     </section>
   );
 }

@@ -51,6 +51,7 @@ export function Select({
   value,
   defaultValue,
   onChange,
+  onClick,
   disabled,
   id,
   name,
@@ -100,7 +101,9 @@ export function Select({
         onChange({
           target: { value: nextVal, name: name ?? '' },
           currentTarget: { value: nextVal, name: name ?? '' },
-        } as React.ChangeEvent<HTMLSelectElement>);
+          stopPropagation: () => {},
+          preventDefault: () => {},
+        } as unknown as React.ChangeEvent<HTMLSelectElement>);
       }
       if (closeMenu) setOpen(false);
     },
@@ -154,6 +157,8 @@ export function Select({
             ref={menuRef}
             role="listbox"
             aria-label={ariaLabel}
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
             style={{
               position: 'fixed',
               top: coords.top,
@@ -208,7 +213,10 @@ export function Select({
         aria-expanded={open}
         aria-haspopup="listbox"
         disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          onClick?.(e as unknown as React.MouseEvent<HTMLSelectElement>);
+          setOpen((v) => !v);
+        }}
         className={cn(
           'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 py-1 text-left text-sm text-foreground shadow-2xs transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer',
           className,

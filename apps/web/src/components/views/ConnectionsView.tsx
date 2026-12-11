@@ -16,6 +16,7 @@ import {
   Globe,
   Layers,
   Loader2,
+  Lock,
   Mail,
   MessageSquare,
   Plug,
@@ -38,8 +39,8 @@ import {
   OAuthIconTile,
 } from '../oauth/OAuthConnectShell';
 import { getApiBase } from '../../lib/api';
-import type { ConnectionItem, PermissionProfileItem } from '../types';
-import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
+import type { ConnectionItem, FirewallConnectionBoundary, PermissionProfileItem } from '../types';
+import { BrandIcon, extractBrandDomainFromUrl, resolveConnectionBrand } from '../ui/BrandIcon';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Dialog, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -1487,9 +1488,11 @@ export function ConnectionsView({
   workspaceSlug,
   connections,
   profiles = [],
+  firewallBoundaries = [],
   safetyCeiling = 'none',
   onOpenProfiles,
   onUpdateProfile,
+  onSetConnectionBoundary,
   oauthCallbackUrl,
   catalogMeta,
   initialConnectProvider = null,
@@ -1509,6 +1512,7 @@ export function ConnectionsView({
   workspaceSlug?: string;
   connections: ConnectionItem[];
   profiles?: PermissionProfileItem[];
+  firewallBoundaries?: FirewallConnectionBoundary[];
   safetyCeiling?: 'none' | 'ask_writes' | 'read_only';
   onOpenProfiles?: () => void;
   onUpdateProfile?: (
@@ -1517,6 +1521,11 @@ export function ConnectionsView({
       basePreset?: 'read-only' | 'balanced' | 'custom';
       allowedScopes?: string[];
     },
+  ) => Promise<void>;
+  onSetConnectionBoundary?: (
+    connectionId: string,
+    boundary: 'private' | 'external' | 'default',
+    displayName?: string,
   ) => Promise<void>;
   oauthCallbackUrl?: string;
   initialConnectProvider?: ConnectorProvider | null;
@@ -1637,7 +1646,9 @@ export function ConnectionsView({
     isNewConnection: boolean;
   } | null>(null);
   const [profileGrantModes, setProfileGrantModes] = useState<Record<string, ProfileAppMode>>({});
+  const [profileGrantBoundary, setProfileGrantBoundary] = useState<'private' | 'external' | 'default' | null>(null);
   const [savingProfileGrants, setSavingProfileGrants] = useState(false);
+  const [savingBoundaryId, setSavingBoundaryId] = useState<string | null>(null);
   const [profileGrantError, setProfileGrantError] = useState<string | null>(null);
 
   const [displayName, setDisplayName] = useState('');
@@ -1775,6 +1786,7 @@ export function ConnectionsView({
         : getProfileAppMode(p.allowed_scopes ?? [], target.provider, p.base_preset, target.id);
     }
     setProfileGrantModes(initial);
+    setProfileGrantBoundary(null);
     setProfileGrantError(null);
     setProfileGrantTarget({ ...target, isNewConnection });
   }
@@ -2357,8 +2369,9 @@ export function ConnectionsView({
                   <OAuthIconTile size="md">
                     <BrandIcon
                       name={shortName}
-                      domain={modalItem.domain}
+                      domain={modalItem.domain ?? extractBrandDomainFromUrl(baseUrlInput)}
                       simpleIconSlug={modalItem.simpleIconSlug}
+                      iconUrl={discoveredMeta?.iconUrl}
                       fallbackIcon={modalItem.fallbackIcon}
                       className="size-6"
                     />
@@ -3232,6 +3245,103 @@ export function ConnectionsView({
                 );
               })()}
 
+              {(() => {
+                const boundary = firewallBoundaries.find((b) => b.id === detailsConn.id);
+                if (!boundary) return null;
+                const isOverridden = Boolean(boundary.userOverride || boundary.provenance === 'owner_override');
+                const badge = isOverridden
+                  ? { label: 'Changed by you', tone: 'warning' as const }
+                  : boundary.provenance === 'glassgate_verified'
+                    ? { label: 'Verified by Glassgate', tone: 'accent' as const }
+                    : boundary.provenance === 'organization_pack'
+                      ? { label: 'Organization pack', tone: 'neutral' as const }
+                      : { label: 'Unknown app', tone: 'warning' as const };
+                const subtitle = boundary.lockedHighImpact
+                  ? 'High-impact app — always asks after external reads.'
+                  : boundary.effectiveBoundary === 'private'
+                    ? 'Private — updates run smoothly even after reading emails or web pages (deletes & sharing still ask).'
+                    : 'Outside — Firewall asks before acting after reading emails, docs, or web pages.';
+                const busyBoundary = savingBoundaryId === detailsConn.id;
+                return (
+                  <div
+                    className="flex flex-col gap-2 rounded-xl border border-border bg-background p-3.5 text-xs"
+                    data-testid="connection-safety-boundary-card"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-medium text-foreground">Firewall trust</span>
+                        <RowTag tone={badge.tone}>{badge.label}</RowTag>
+                        {isOverridden && onSetConnectionBoundary && (
+                          <button
+                            type="button"
+                            disabled={busyBoundary}
+                            onClick={async () => {
+                              setSavingBoundaryId(detailsConn.id);
+                              try {
+                                await onSetConnectionBoundary(detailsConn.id, 'default', detailsConn.display_name);
+                              } finally {
+                                setSavingBoundaryId(null);
+                              }
+                            }}
+                            className="text-[11px] text-muted-foreground underline underline-offset-2 hover:text-foreground cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      {boundary.lockedHighImpact ? (
+                        <RowTag tone="neutral">
+                          <Lock className="size-3" />
+                          Always asks
+                        </RowTag>
+                      ) : onSetConnectionBoundary ? (
+                        <TabsList aria-label={`Firewall trust for ${detailsConn.display_name}`}>
+                          <TabsTrigger
+                            type="button"
+                            active={boundary.effectiveBoundary === 'private'}
+                            disabled={busyBoundary}
+                            onClick={async () => {
+                              if (boundary.effectiveBoundary === 'private') return;
+                              setSavingBoundaryId(detailsConn.id);
+                              try {
+                                await onSetConnectionBoundary(detailsConn.id, 'private', detailsConn.display_name);
+                              } finally {
+                                setSavingBoundaryId(null);
+                              }
+                            }}
+                            className="px-2.5 py-0.5 text-[11px]"
+                          >
+                            Private
+                          </TabsTrigger>
+                          <TabsTrigger
+                            type="button"
+                            active={boundary.effectiveBoundary === 'external'}
+                            disabled={busyBoundary}
+                            onClick={async () => {
+                              if (boundary.effectiveBoundary === 'external') return;
+                              setSavingBoundaryId(detailsConn.id);
+                              try {
+                                await onSetConnectionBoundary(detailsConn.id, 'external', detailsConn.display_name);
+                              } finally {
+                                setSavingBoundaryId(null);
+                              }
+                            }}
+                            className="px-2.5 py-0.5 text-[11px]"
+                          >
+                            Outside
+                          </TabsTrigger>
+                        </TabsList>
+                      ) : (
+                        <RowTag tone="neutral">
+                          {boundary.effectiveBoundary === 'private' ? 'Private' : 'Outside'}
+                        </RowTag>
+                      )}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">{subtitle}</p>
+                  </div>
+                );
+              })()}
+
               {onUpdateConnection && showAccountSettings && (
                 <form
                   onSubmit={async (e) => {
@@ -3834,6 +3944,59 @@ export function ConnectionsView({
                 </div>
               )}
 
+              {onSetConnectionBoundary && (() => {
+                const boundary = firewallBoundaries.find((b) => b.id === profileGrantTarget.id);
+                if (boundary?.lockedHighImpact) return null;
+                const currentDefault: 'private' | 'external' = boundary?.effectiveBoundary ?? 'external';
+                const effectiveBoundary =
+                  profileGrantBoundary && profileGrantBoundary !== 'default'
+                    ? profileGrantBoundary
+                    : currentDefault;
+                const isUnknownOrCustom =
+                  boundary?.provenance === 'unknown' ||
+                  profileGrantTarget.provider.toLowerCase() === 'remote_mcp';
+                return (
+                  <div
+                    className="flex flex-col gap-2 rounded-xl border border-border bg-muted/20 px-3.5 py-3 text-xs"
+                    data-testid="post-connect-firewall-trust"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-foreground">Firewall trust</span>
+                        {isUnknownOrCustom && effectiveBoundary === 'external' && (
+                          <RowTag tone="warning">Unknown app</RowTag>
+                        )}
+                      </div>
+                      <TabsList aria-label={`Firewall trust for ${profileGrantTarget.displayName}`}>
+                        <TabsTrigger
+                          type="button"
+                          active={effectiveBoundary === 'private'}
+                          onClick={() => setProfileGrantBoundary('private')}
+                          className="px-2.5 py-0.5 text-[11px]"
+                        >
+                          Private
+                        </TabsTrigger>
+                        <TabsTrigger
+                          type="button"
+                          active={effectiveBoundary === 'external'}
+                          onClick={() => setProfileGrantBoundary('external')}
+                          className="px-2.5 py-0.5 text-[11px]"
+                        >
+                          Outside
+                        </TabsTrigger>
+                      </TabsList>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {effectiveBoundary === 'private'
+                        ? 'Routine updates run smoothly even after reading emails or web pages (deletes & sharing still ask).'
+                        : isUnknownOrCustom
+                          ? 'Custom apps default to Outside and ask before acting after external reads. Switch to Private for personal tools like whiteboards or notes.'
+                          : 'Asks you before acting after reading emails, docs, or web pages.'}
+                    </p>
+                  </div>
+                );
+              })()}
+
               {profileGrantError && (
                 <Alert variant="destructive" className="py-2 text-xs flex items-start gap-2">
                   <AlertTriangle className="size-4 shrink-0 mt-0.5" />
@@ -3897,6 +4060,19 @@ export function ConnectionsView({
                           basePreset: nextPreset,
                           allowedScopes: nextScopes,
                         });
+                      }
+                      if (profileGrantBoundary && onSetConnectionBoundary) {
+                        const existingBoundary = firewallBoundaries.find((b) => b.id === profileGrantTarget.id);
+                        if (
+                          !existingBoundary?.lockedHighImpact &&
+                          profileGrantBoundary !== existingBoundary?.effectiveBoundary
+                        ) {
+                          await onSetConnectionBoundary(
+                            profileGrantTarget.id,
+                            profileGrantBoundary,
+                            profileGrantTarget.displayName,
+                          );
+                        }
                       }
                       setProfileGrantTarget(null);
                     } catch (err) {

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Call-Count Permission Leases, Connection Trust Approvals & Custom MCP Icons:**
+  - Added `lease_calls_5` (allow next 5 calls with atomic use countdown) and `trust_connection` approval grant modes across `@glassgate/contracts`, `@glassgate/approvals`, `@glassgate/firewall`, `apps/api`, `apps/web`, `apps/macos`, and `apps/ios`, backed by additive migration `0029_permission_rule_call_leases.sql` (`agent_permission_rules.remaining_uses`).
+  - Improved custom MCP icon discovery (`@glassgate/integrations`) with safe HTTPS relative URL resolution, SVG/PNG preference, and OAuth callback/cockpit favicon fallbacks (`apps/api`, `apps/web`).
+  - Added `docs/getting-started/permissions-and-firewall.md` explaining the two-gate Security Profile + Tool Firewall model and upgraded Overview, Approvals, and Connections UI.
+
 ## [0.1.3] - 2026-12-11
 
 ### Added

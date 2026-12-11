@@ -22,6 +22,7 @@
     "@glassgate/auth": "workspace:*",
     "@glassgate/contracts": "workspace:*",
     "@glassgate/database": "workspace:*",
+    "@glassgate/firewall": "workspace:*",
     "@glassgate/policy": "workspace:*",
     "pg": "8.23.1"
   },

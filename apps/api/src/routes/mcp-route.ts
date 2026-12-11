@@ -282,6 +282,7 @@ interface ActiveAgentRule {
   access_mode: 'read' | 'propose' | 'write';
   effect: 'allow' | 'deny';
   duration_kind: 'lease' | 'persistent';
+  remaining_uses: number | null;
   security_epoch: number;
   expires_at: string | null;
   created_at_ms: number;
@@ -1100,16 +1101,19 @@ export function registerMcpRoutes(
             access_mode: 'read' | 'propose' | 'write';
             effect: 'allow' | 'deny';
             duration_kind: 'lease' | 'persistent';
+            remaining_uses: number | null;
             security_epoch: string;
             expires_at: Date | null;
             created_at: Date;
           }>(
-            `SELECT id, target_kind, target_id, access_mode, effect, duration_kind, security_epoch, expires_at, created_at
+            `SELECT id, target_kind, target_id, access_mode, effect, duration_kind,
+                    remaining_uses, security_epoch, expires_at, created_at
              FROM agent_permission_rules
              WHERE workspace_id = $1
                AND agent_id = $2
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > now())
+               AND (remaining_uses IS NULL OR remaining_uses > 0)
                AND (duration_kind = 'persistent' OR security_epoch = $3)
              ORDER BY created_at DESC`,
             [agent.workspaceId, agent.agentId, epoch],
@@ -1121,10 +1125,35 @@ export function registerMcpRoutes(
             access_mode: r.access_mode,
             effect: r.effect,
             duration_kind: r.duration_kind,
+            remaining_uses: r.remaining_uses ?? null,
             security_epoch: Number(r.security_epoch),
             expires_at: r.expires_at ? r.expires_at.toISOString() : null,
             created_at_ms: r.created_at.getTime(),
           }));
+        },
+        { role: 'glassgate_app' },
+      );
+    }
+
+    async function consumeCallLeaseUse(ruleId: string): Promise<boolean> {
+      return withWorkspaceTransaction(
+        pool,
+        agent.workspaceId,
+        async (client) => {
+          const res = await client.query<{ remaining_uses: number }>(
+            `UPDATE agent_permission_rules
+             SET remaining_uses = remaining_uses - 1,
+                 revoked_at = CASE WHEN remaining_uses - 1 <= 0 THEN now() ELSE NULL END
+             WHERE id = $1
+               AND workspace_id = $2
+               AND revoked_at IS NULL
+               AND remaining_uses IS NOT NULL
+               AND remaining_uses > 0
+               AND (expires_at IS NULL OR expires_at > now())
+             RETURNING remaining_uses`,
+            [ruleId, agent.workspaceId],
+          );
+          return (res.rowCount ?? 0) > 0;
         },
         { role: 'glassgate_app' },
       );
@@ -1590,16 +1619,6 @@ export function registerMcpRoutes(
           (decision.effect !== 'require_approval' || ruleMatch.allowRule.created_at_ms >= policyCtx.policyCreatedAtMs),
       );
       const effectiveAskWritesCeiling = agent.safetyCeiling === 'ask_writes' || safetyCeiling === 'ask_writes';
-      const writeToolAlwaysSatisfied = Boolean(
-        tool.access_mode === 'write' &&
-          agent.safetyCeiling === 'none' &&
-          safetyCeiling === 'none' &&
-          !matchedSpecificRule &&
-          !matchedAgentSpecificRule &&
-          ruleMatch.allowRule &&
-          ruleMatch.allowRule.target_kind === 'tool' &&
-          ruleMatch.allowRule.access_mode === 'write',
-      );
 
       const canBypassWithAllow =
         !toolExplicitAsk &&
@@ -1617,12 +1636,6 @@ export function registerMcpRoutes(
               !appAllowAll &&
               !matchedSpecificRule &&
               !matchedAgentSpecificRule)));
-      let needsApproval =
-        readLeaseSatisfied || writeToolAlwaysSatisfied || canBypassWithAllow
-          ? false
-          : decision.effect === 'require_approval' ||
-            profileRequiresApproval ||
-            (tool.access_mode === 'write' && decision.effect !== 'allow');
 
       // Semantic & Content Firewall (before_execute)
       const toolAnnotations =
@@ -1686,8 +1699,55 @@ export function registerMcpRoutes(
         };
       }
 
+      const isRoutineWrite =
+        !fwBefore.lockedHighImpact && (!fwBefore.actionImpact || fwBefore.actionImpact === 'low');
+      const writeRuleSatisfied = Boolean(
+        tool.access_mode === 'write' &&
+          agent.safetyCeiling === 'none' &&
+          safetyCeiling === 'none' &&
+          !matchedSpecificRule &&
+          !matchedAgentSpecificRule &&
+          ruleMatch.allowRule &&
+          ruleMatch.allowRule.access_mode === 'write' &&
+          (ruleMatch.allowRule.target_kind === 'tool' ||
+            (ruleMatch.allowRule.target_kind === 'connection' && isRoutineWrite)),
+      );
+      let needsApproval =
+        readLeaseSatisfied || writeRuleSatisfied || canBypassWithAllow
+          ? false
+          : decision.effect === 'require_approval' ||
+            profileRequiresApproval ||
+            (tool.access_mode === 'write' && decision.effect !== 'allow');
+
+      let bypassedSoftFirewallWithLease = false;
       if (fwBefore.effectiveOutcome === 'require_approval') {
-        needsApproval = true;
+        const isSoftTaintWithRule = Boolean(
+          fwBefore.approvalReason?.softCheck === true &&
+            fwBefore.approvalReason?.canTrustConnection === true &&
+            agent.safetyCeiling === 'none' &&
+            safetyCeiling === 'none' &&
+            ruleMatch.allowRule &&
+            ruleMatch.allowRule.access_mode === 'write' &&
+            (ruleMatch.allowRule.target_kind === 'tool' ||
+              (ruleMatch.allowRule.target_kind === 'connection' && isRoutineWrite)),
+        );
+        if (isSoftTaintWithRule) {
+          bypassedSoftFirewallWithLease = true;
+        } else {
+          needsApproval = true;
+        }
+      }
+
+      if (
+        !needsApproval &&
+        ruleMatch.allowRule &&
+        ruleMatch.allowRule.remaining_uses !== null &&
+        (readLeaseSatisfied || writeRuleSatisfied || bypassedSoftFirewallWithLease)
+      ) {
+        const consumed = await consumeCallLeaseUse(ruleMatch.allowRule.id);
+        if (!consumed) {
+          needsApproval = true;
+        }
       }
       const effectiveArgs = fwBefore.modifiedArgs ?? rawArgs;
 
@@ -1771,6 +1831,8 @@ export function registerMcpRoutes(
               connectionId: tool.connection_id,
               tool: rawName,
               argsPreview: effectiveArgs,
+              actionImpact: fwBefore.actionImpact ?? 'low',
+              lockedHighImpact: Boolean(fwBefore.lockedHighImpact),
               ...(fwBefore.approvalReason
                 ? {
                     firewallAlert: {
@@ -2724,7 +2786,16 @@ export function registerMcpRoutes(
             content: [{ type: 'text', text: JSON.stringify({ error: 'RULE_DENIED_FOR_AGENT:github' }) }],
           };
         }
-        const ghReadLeaseSatisfied = Boolean(ghRuleMatch.allowRule);
+        let ghReadLeaseSatisfied = Boolean(ghRuleMatch.allowRule);
+        if (
+          ghReadLeaseSatisfied &&
+          ghRuleMatch.allowRule?.remaining_uses !== null &&
+          ghRuleMatch.allowRule
+        ) {
+          if (!(await consumeCallLeaseUse(ghRuleMatch.allowRule.id))) {
+            ghReadLeaseSatisfied = false;
+          }
+        }
 
         if (
           !ghReadLeaseSatisfied &&
@@ -3631,7 +3702,18 @@ export function registerMcpRoutes(
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
         }
         const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
-        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+        let memCoreNeedsApproval = decision.effect === 'require_approval' && !memRuleMatch.allowRule;
+        if (
+          !memCoreNeedsApproval &&
+          decision.effect === 'require_approval' &&
+          memRuleMatch.allowRule?.remaining_uses !== null &&
+          memRuleMatch.allowRule
+        ) {
+          if (!(await consumeCallLeaseUse(memRuleMatch.allowRule.id))) {
+            memCoreNeedsApproval = true;
+          }
+        }
+        if (memCoreNeedsApproval) {
           return enqueueBuiltinApproval({
             toolName: 'memory_core',
             action: 'memory.search',
@@ -3687,7 +3769,18 @@ export function registerMcpRoutes(
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
         }
         const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
-        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+        let memSearchNeedsApproval = decision.effect === 'require_approval' && !memRuleMatch.allowRule;
+        if (
+          !memSearchNeedsApproval &&
+          decision.effect === 'require_approval' &&
+          memRuleMatch.allowRule?.remaining_uses !== null &&
+          memRuleMatch.allowRule
+        ) {
+          if (!(await consumeCallLeaseUse(memRuleMatch.allowRule.id))) {
+            memSearchNeedsApproval = true;
+          }
+        }
+        if (memSearchNeedsApproval) {
           return enqueueBuiltinApproval({
             toolName: 'memory_search',
             action: 'memory.search',
@@ -3741,7 +3834,18 @@ export function registerMcpRoutes(
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
         }
         const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
-        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+        let memGetNeedsApproval = decision.effect === 'require_approval' && !memRuleMatch.allowRule;
+        if (
+          !memGetNeedsApproval &&
+          decision.effect === 'require_approval' &&
+          memRuleMatch.allowRule?.remaining_uses !== null &&
+          memRuleMatch.allowRule
+        ) {
+          if (!(await consumeCallLeaseUse(memRuleMatch.allowRule.id))) {
+            memGetNeedsApproval = true;
+          }
+        }
+        if (memGetNeedsApproval) {
           return enqueueBuiltinApproval({
             toolName: 'memory_get',
             action: 'memory.search',
@@ -3899,7 +4003,18 @@ export function registerMcpRoutes(
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
         }
         const maxClassification = decision.constraints?.maxClassification ?? 'sensitive';
-        if (decision.effect === 'require_approval' && !memRuleMatch.allowRule) {
+        let memBankNeedsApproval = decision.effect === 'require_approval' && !memRuleMatch.allowRule;
+        if (
+          !memBankNeedsApproval &&
+          decision.effect === 'require_approval' &&
+          memRuleMatch.allowRule?.remaining_uses !== null &&
+          memRuleMatch.allowRule
+        ) {
+          if (!(await consumeCallLeaseUse(memRuleMatch.allowRule.id))) {
+            memBankNeedsApproval = true;
+          }
+        }
+        if (memBankNeedsApproval) {
           return enqueueBuiltinApproval({
             toolName: 'memory_bank_read',
             action: 'memory.search',

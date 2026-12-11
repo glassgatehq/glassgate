@@ -196,7 +196,7 @@ For trust boundaries, database isolation, and full request lifecycles, read [`AR
 
 | Topic | Guides |
 | --- | --- |
-| **Getting Started** | [`Quickstart`](./docs/getting-started/quickstart.md) · [`AI Clients & Connectors`](./docs/integrations/mcp-clients-and-connectors.md) |
+| **Getting Started** | [`Quickstart`](./docs/getting-started/quickstart.md) · [`Profiles, Firewall & Approvals`](./docs/getting-started/permissions-and-firewall.md) · [`AI Clients & Connectors`](./docs/integrations/mcp-clients-and-connectors.md) |
 | **Self-Hosting** | [`Deployment Guide`](./docs/self-hosting/deployment.md) · [`Environment Variables`](./docs/reference/environment-variables.md) |
 | **Architecture & Security** | [`ARCHITECTURE.md`](./ARCHITECTURE.md) · [`SECURITY.md`](./SECURITY.md) · [`THREAT_MODEL.md`](./THREAT_MODEL.md) · [`PRIVACY.md`](./PRIVACY.md) |
 | **Product & Contributing** | [`VISION.md`](./VISION.md) · [`ROADMAP.md`](./ROADMAP.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SUPPORT.md`](./SUPPORT.md) |

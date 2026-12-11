@@ -114,20 +114,33 @@ public struct PairingPayload: Equatable, Sendable {
 
 public enum GrantMode: String, Codable, CaseIterable, Sendable {
     case once
+    case leaseCalls5 = "lease_calls_5"
     case lease15m = "lease_15m"
     case lease1h = "lease_1h"
     case agentAlways = "agent_always"
     case profileAlways = "profile_always"
     case toolAlways = "tool_always"
+    case trustConnection = "trust_connection"
 
     public var label: String {
+        label(for: nil, appName: nil)
+    }
+
+    public func label(for accessMode: String?, appName: String? = nil) -> String {
+        let isRead = accessMode == "read"
         switch self {
         case .once: return "Once only"
-        case .lease15m: return "Allow Reads · 15 min"
-        case .lease1h: return "Allow Reads · 1 hour"
-        case .agentAlways: return "Always (this agent)"
+        case .leaseCalls5: return "Next 5 calls"
+        case .lease15m: return isRead ? "Reads · 15 min" : "Allow · 15 min"
+        case .lease1h: return isRead ? "Reads · 1 hour" : "Allow · 1 hour"
+        case .agentAlways: return isRead ? "Always (this agent)" : "Always (this app · agent)"
         case .profileAlways: return "Always (Profile)"
         case .toolAlways: return "Always (this tool)"
+        case .trustConnection:
+            if let appName, !appName.isEmpty {
+                return "Always · Trust \(appName)"
+            }
+            return "Always · Mark Private"
         }
     }
 }
@@ -137,6 +150,7 @@ public struct ApprovalGrantPolicy: Codable, Sendable {
     public let permittedGrantModes: [String]
     public let defaultGrantMode: String
     public let recoverableWhenExpired: Bool
+    public let accessMode: String?
 }
 
 public struct ApprovalTrustedFacts: Codable, Sendable {
@@ -1894,16 +1908,21 @@ public final class GlassgateClient: ObservableObject {
                 jsonBody: body
             )
             lastError = nil
-            if grantMode == .lease15m {
-                statusNotice = "Reads allowed for 15 min"
+            let isRead = item.grant_policy?.accessMode == "read"
+            if grantMode == .leaseCalls5 {
+                statusNotice = "Allowed for next 5 calls"
+            } else if grantMode == .lease15m {
+                statusNotice = isRead ? "Reads allowed for 15 min" : "Allowed for 15 min"
             } else if grantMode == .lease1h {
-                statusNotice = "Reads allowed for 1 hour"
+                statusNotice = isRead ? "Reads allowed for 1 hour" : "Allowed for 1 hour"
             } else if grantMode == .agentAlways {
-                statusNotice = "Saved persistent rule for this agent"
+                statusNotice = "Always allowed for this agent"
             } else if grantMode == .profileAlways {
                 statusNotice = "Updated Security Profile"
             } else if grantMode == .toolAlways {
                 statusNotice = "Allowed tool going forward"
+            } else if grantMode == .trustConnection {
+                statusNotice = "Approved and marked Private in Firewall"
             } else {
                 statusNotice = "Approved"
             }

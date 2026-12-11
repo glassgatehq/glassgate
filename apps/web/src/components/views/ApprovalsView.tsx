@@ -107,7 +107,7 @@ function formatPendingAge(iso: string): string {
   return `${Math.floor(sec / 86400)}d ago`;
 }
 
-function isApprovalExpired(a: ApprovalItem): boolean {
+export function isApprovalExpired(a: ApprovalItem): boolean {
   if (a.status !== 'pending') return false;
   return new Date(a.expires_at).getTime() <= Date.now();
 }
@@ -122,7 +122,7 @@ function isStalePending(a: ApprovalItem): boolean {
   return Date.now() - new Date(a.created_at).getTime() >= 15 * 60_000;
 }
 
-function formatExpiry(expiresAt: string, status: string): string {
+export function formatExpiry(expiresAt: string, status: string): string {
   if (status !== 'pending') return status === 'denied' ? 'Declined' : status.charAt(0).toUpperCase() + status.slice(1);
   const diffMin = Math.round((new Date(expiresAt).getTime() - Date.now()) / 60_000);
   if (diffMin <= 0) return 'Expired';
@@ -170,7 +170,7 @@ function inferProviderFromDestination(dest: string): string | null {
   return null;
 }
 
-function resolveAgentInfo(
+export function resolveAgentInfo(
   a: ApprovalItem,
   agentMap: Map<string, { name: string; clientType: string | null }>,
 ): ResolvedAgentInfo {
@@ -208,7 +208,7 @@ function resolveAgentInfo(
   };
 }
 
-function resolveToolInfo(a: ApprovalItem, connections: ConnectionItem[]): ResolvedToolInfo {
+export function resolveToolInfo(a: ApprovalItem, connections: ConnectionItem[]): ResolvedToolInfo {
   const facts = a.trusted_facts ?? {};
   const factProvider = typeof facts.provider === 'string' && facts.provider.trim() ? facts.provider.trim() : null;
   const factService = typeof facts.service === 'string' && facts.service.trim() ? facts.service.trim() : null;
@@ -253,11 +253,20 @@ function resolveToolInfo(a: ApprovalItem, connections: ConnectionItem[]): Resolv
     providerKey = inferProviderFromDestination(a.destination) ?? a.destination;
   }
 
-  const matchedConn = connections.find(
-    (c) =>
-      c.provider.toLowerCase() === providerKey!.toLowerCase() ||
-      (factService && c.display_name.toLowerCase() === factService.toLowerCase()),
-  );
+  const factConnectionId =
+    typeof facts.connectionId === 'string' && facts.connectionId
+      ? facts.connectionId
+      : typeof (facts.firewallAlert as Record<string, unknown> | undefined)?.connectionId === 'string'
+        ? String((facts.firewallAlert as Record<string, unknown>).connectionId)
+        : null;
+
+  const matchedConn =
+    (factConnectionId ? connections.find((c) => c.id === factConnectionId) : undefined) ??
+    connections.find(
+      (c) =>
+        c.provider.toLowerCase() === providerKey!.toLowerCase() ||
+        (factService && c.display_name.toLowerCase() === factService.toLowerCase()),
+    );
 
   const brand = matchedConn
     ? { ...getConnectorBrand(providerKey), ...resolveConnectionBrand(matchedConn) }
@@ -284,7 +293,7 @@ function resolveToolInfo(a: ApprovalItem, connections: ConnectionItem[]): Resolv
   };
 }
 
-function describeApproval(a: ApprovalItem, toolInfo: ResolvedToolInfo): FriendlyApproval {
+export function describeApproval(a: ApprovalItem, toolInfo: ResolvedToolInfo): FriendlyApproval {
   const facts = a.trusted_facts ?? {};
   const str = (key: string): string | null => {
     const val = facts[key];
@@ -490,6 +499,67 @@ export function buildAgentLookup(
   return map;
 }
 
+export function getVisibleGrantModes(a: ApprovalItem, currentUserRole?: string): GrantMode[] {
+  const permittedModes = a.grant_policy?.permittedGrantModes ?? ['once'];
+  const wsRole = currentUserRole ?? 'owner';
+  return permittedModes.filter((m) => {
+    if (m === 'profile_always') return wsRole === 'owner' && Boolean(a.profile_id);
+    if (m === 'trust_connection') return wsRole === 'owner';
+    return true;
+  });
+}
+
+export function grantModeOptionLabel(
+  mode: GrantMode,
+  opts: { isReadGrant?: boolean; profileName?: string | null } = {},
+): string {
+  const { isReadGrant = false, profileName } = opts;
+  switch (mode) {
+    case 'lease_calls_5':
+      return 'Next 5 calls';
+    case 'lease_15m':
+      return isReadGrant ? 'Reads · 15 min' : 'Allow · 15 min';
+    case 'lease_1h':
+      return isReadGrant ? 'Reads · 1 hour' : 'Allow · 1 hour';
+    case 'agent_always':
+      return isReadGrant ? 'Always (this agent)' : 'Always (this app · agent)';
+    case 'profile_always':
+      return `Always (${profileName ?? 'Profile'})`;
+    case 'tool_always':
+      return 'Always (this tool)';
+    case 'trust_connection':
+      return 'Always · Mark Private';
+    default:
+      return 'Once only';
+  }
+}
+
+export function grantModeButtonLabel(
+  mode: GrantMode,
+  opts: { isReadGrant?: boolean; profileName?: string | null; appName?: string; onceLabel?: string } = {},
+): string {
+  const { isReadGrant = false, profileName, appName = 'app', onceLabel } = opts;
+  if (onceLabel && mode === 'once') return onceLabel;
+  switch (mode) {
+    case 'lease_calls_5':
+      return 'Allow (5 calls)';
+    case 'lease_15m':
+      return isReadGrant ? 'Allow Reads (15 min)' : 'Allow (15 min)';
+    case 'lease_1h':
+      return isReadGrant ? 'Allow Reads (1 hour)' : 'Allow (1 hour)';
+    case 'agent_always':
+      return isReadGrant ? 'Always (this agent)' : 'Always (this app)';
+    case 'profile_always':
+      return `Always (${profileName ?? 'Profile'})`;
+    case 'tool_always':
+      return 'Always (this tool)';
+    case 'trust_connection':
+      return `Approve & trust ${appName}`;
+    default:
+      return 'Approve once';
+  }
+}
+
 export function ApprovalLogoPair({
   approval,
   agentMap,
@@ -581,16 +651,20 @@ function ToolLogoBadge({
 
 function formatGrantModeLabel(mode: GrantMode | undefined): string | null {
   switch (mode) {
+    case 'lease_calls_5':
+      return '5 calls';
     case 'lease_15m':
-      return '15m lease';
+      return '15 min';
     case 'lease_1h':
-      return '1h lease';
+      return '1 hour';
     case 'agent_always':
       return 'Always (this agent)';
     case 'profile_always':
       return 'Always (Profile)';
     case 'tool_always':
       return 'Always (this tool)';
+    case 'trust_connection':
+      return 'Marked Private';
     default:
       return null;
   }
@@ -689,7 +763,7 @@ export function ApprovalsView({
   const counts = useMemo(
     () => ({
       all: approvals.length,
-      pending: approvals.filter((a) => a.status === 'pending').length,
+      pending: approvals.filter((a) => a.status === 'pending' && !isApprovalExpired(a)).length,
       approved: approvals.filter((a) => a.status === 'approved').length,
       denied: approvals.filter((a) => a.status === 'denied').length,
     }),
@@ -700,8 +774,8 @@ export function ApprovalsView({
     if (filter !== 'all') {
       return [{ label: null as string | null, items: filtered }];
     }
-    const pendingItems = filtered.filter((a) => a.status === 'pending');
-    const resolvedItems = filtered.filter((a) => a.status !== 'pending');
+    const pendingItems = filtered.filter((a) => a.status === 'pending' && !isApprovalExpired(a));
+    const resolvedItems = filtered.filter((a) => a.status !== 'pending' || isApprovalExpired(a));
     if (pendingItems.length > 0 && resolvedItems.length > 0) {
       return [
         { label: `Waiting on you (${pendingItems.length})`, items: pendingItems },
@@ -756,32 +830,21 @@ export function ApprovalsView({
     const isLockedOnce =
       permittedModes.length === 1 && permittedModes[0] === 'once';
     const wsRole = currentUserRole ?? 'owner';
-    const visibleModes = permittedModes.filter(
-      (m) => m !== 'profile_always' || (wsRole === 'owner' && Boolean(a.profile_id)),
-    );
+    const visibleModes = getVisibleGrantModes(a, wsRole);
+    const isReadGrant = grantPolicy?.accessMode === 'read';
     const defaultMode: GrantMode = grantPolicy?.defaultGrantMode ?? 'once';
     const chosenMode: GrantMode = selectedGrantModes[a.id] ?? defaultMode;
     const effectiveMode: GrantMode = visibleModes.includes(chosenMode) ? chosenMode : defaultMode;
 
-    const grantModeButtonLabel = (mode: GrantMode): string => {
-      if (ucAllowOptions[0]?.label && mode === 'once') return ucAllowOptions[0].label;
-      switch (mode) {
-        case 'lease_15m':
-          return 'Allow Reads (15 min)';
-        case 'lease_1h':
-          return 'Allow Reads (1 hour)';
-        case 'agent_always':
-          return 'Always (this agent)';
-        case 'profile_always':
-          return `Always (${a.profile_name ?? 'Profile'})`;
-        case 'tool_always':
-          return 'Always (this tool)';
-        default:
-          return 'Approve once';
-      }
-    };
+    const optionLabel = (mode: GrantMode): string =>
+      grantModeOptionLabel(mode, { isReadGrant, profileName: a.profile_name });
 
-    const primaryApproveLabel = grantModeButtonLabel(effectiveMode);
+    const primaryApproveLabel = grantModeButtonLabel(effectiveMode, {
+      isReadGrant,
+      profileName: a.profile_name,
+      appName: toolInfo.appName,
+      onceLabel: ucAllowOptions[0]?.label,
+    });
     const primaryDenyLabel = ucDenyOption?.label ?? 'Deny';
     const approvedModeBadge = a.status === 'approved' ? formatGrantModeLabel(a.grant_mode) : null;
     const canRecoverExpiredRead = Boolean(expired && grantPolicy?.recoverableWhenExpired && onRecoverLease);
@@ -877,14 +940,16 @@ export function ApprovalsView({
           {/* Right: Quick Approve / Deny or Status Badge + Expand */}
           <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
             {isPending ? (
-              <div className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial">
+              <div
+                className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial"
+                onClick={(e) => e.stopPropagation()}
+              >
                 {visibleModes.length > 1 ? (
                   <Select
                     aria-label="Grant duration"
                     value={effectiveMode}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => {
-                      e.stopPropagation();
                       const nextMode = e.target.value as GrantMode;
                       setSelectedGrantModes((prev) => ({ ...prev, [a.id]: nextMode }));
                       setProfileConfirmIds((prev) => ({ ...prev, [a.id]: false }));
@@ -893,17 +958,7 @@ export function ApprovalsView({
                   >
                     {visibleModes.map((m) => (
                       <option key={m} value={m}>
-                        {m === 'lease_15m'
-                          ? 'Reads · 15 min'
-                          : m === 'lease_1h'
-                            ? 'Reads · 1 hour'
-                            : m === 'once'
-                              ? 'Once only'
-                              : m === 'agent_always'
-                                ? 'Always (this agent)'
-                                : m === 'profile_always'
-                                  ? `Always (${a.profile_name ?? 'Profile'})`
-                                  : 'Always (this tool)'}
+                        {optionLabel(m)}
                       </option>
                     ))}
                   </Select>
@@ -999,7 +1054,7 @@ export function ApprovalsView({
                 <Clock className="size-3.5 mt-0.5 shrink-0" />
                 <span>
                   {grantPolicy?.accessMode === 'read'
-                    ? `Requested ${pendingAgeLabel}. The agent session may have moved on — approving with a Read Lease lets it retry without waiting again.`
+                    ? `Requested ${pendingAgeLabel}. The agent session may have moved on — allowing reads for 15 min or 1 hour lets it retry without waiting again.`
                     : `Requested ${pendingAgeLabel}. Double-check that this action is still relevant — approving now will execute it immediately.`}
                 </span>
               </div>
@@ -1050,15 +1105,26 @@ export function ApprovalsView({
 
             {friendly.firewallAlert?.message && (
               <div
-                className={`flex flex-col gap-2 rounded-lg border px-3 py-2.5 text-xs ${
+                className={`flex flex-col gap-2.5 rounded-xl border px-4 py-3 text-xs ${
                   friendly.firewallAlert.softCheck
-                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    ? 'border-border/70 bg-background/80 text-foreground'
                     : 'border-destructive/30 bg-destructive/5 text-destructive'
                 }`}
               >
-                <div className="flex items-start gap-2">
-                  <AlertTriangle className="size-3.5 mt-0.5 shrink-0" />
-                  <span>{friendly.firewallAlert.message}</span>
+                <div className="flex items-start gap-2.5">
+                  {friendly.firewallAlert.softCheck ? (
+                    <ShieldAlert className="size-4 mt-0.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <AlertTriangle className="size-4 mt-0.5 shrink-0" />
+                  )}
+                  <div className="flex flex-col gap-1 min-w-0">
+                    {friendly.firewallAlert.softCheck && (
+                      <span className="font-medium text-foreground">Safety check</span>
+                    )}
+                    <span className={friendly.firewallAlert.softCheck ? 'text-muted-foreground leading-relaxed' : ''}>
+                      {friendly.firewallAlert.message}
+                    </span>
+                  </div>
                 </div>
                 {(() => {
                   const trustConnId = friendly.firewallAlert.connectionId;
@@ -1074,13 +1140,13 @@ export function ApprovalsView({
                   }
                   const confirmedConnId: string = trustConnId;
                   return (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/20 pt-2">
-                      <span className="text-[11px] opacity-85">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-2.5">
+                      <span className="text-[11px] text-muted-foreground">
                         If {toolInfo.appName} is private, you can allow routine updates without asking again (deletes, sharing &amp; hidden tricks still stay guarded).
                       </span>
                       <Button
                         size="sm"
-                        variant="secondary"
+                        variant="outline"
                         disabled={Boolean(busy)}
                         onClick={async (e) => {
                           e.stopPropagation();

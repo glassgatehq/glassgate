@@ -60,11 +60,13 @@ export function computeOperationDigest(payload: {
 
 export type ApprovalGrantMode =
   | 'once'
+  | 'lease_calls_5'
   | 'lease_15m'
   | 'lease_1h'
   | 'agent_always'
   | 'profile_always'
-  | 'tool_always';
+  | 'tool_always'
+  | 'trust_connection';
 
 export interface ApprovalChallengePayload {
   approvalId: string;

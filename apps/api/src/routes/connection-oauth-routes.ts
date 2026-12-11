@@ -1447,6 +1447,8 @@ export function registerConnectionOAuthRoutes(
 
     // Ask executor to list tools using the sealed token (API never exposes plaintext token)
     let toolsCount = 0;
+    let discoveredIconUrl: string | undefined;
+    let discoveredWebsiteUrl: string | undefined;
     if (st.mcp_url.startsWith('http')) {
       try {
         const discRes = await fetchExecutor(config, '/internal/execute/mcp-discover', {
@@ -1462,6 +1464,8 @@ export function registerConnectionOAuthRoutes(
         });
         if (discRes.ok) {
           const discJson = (await discRes.json()) as Partial<McpDiscoverySnapshot>;
+          if (discJson.serverInfo?.iconUrl) discoveredIconUrl = discJson.serverInfo.iconUrl;
+          if (discJson.serverInfo?.websiteUrl) discoveredWebsiteUrl = discJson.serverInfo.websiteUrl;
           if (Array.isArray(discJson.tools) || Array.isArray(discJson.resources) || Array.isArray(discJson.prompts)) {
             const counts = await persistDiscoveredSnapshot(
               pool,
@@ -1524,6 +1528,8 @@ export function registerConnectionOAuthRoutes(
           displayName: st.display_name,
           toolsCount,
           reconnected: isReconnect,
+          ...(discoveredIconUrl ? { iconUrl: discoveredIconUrl } : {}),
+          ...(discoveredWebsiteUrl || st.mcp_url ? { mcpUrl: discoveredWebsiteUrl ?? st.mcp_url } : {}),
         },
       ),
     );
@@ -1604,6 +1610,19 @@ const GLASSGATE_BRAND_SVG = `<svg viewBox="0 0 24 24" fill="none" xmlns="http://
   <path fill-rule="evenodd" clip-rule="evenodd" d="M8.5 9H15.5V15H8.5V9ZM10.1 11V12.9H11.3V11H10.1ZM12.7 11V12.9H13.9V11H12.7Z" fill="currentColor"/>
 </svg>`;
 
+function resolveCallbackFavicon(mcpUrl?: unknown): string | null {
+  if (typeof mcpUrl !== 'string' || !mcpUrl.trim()) return null;
+  try {
+    const parsed = new URL(mcpUrl);
+    if (parsed.protocol !== 'https:') return null;
+    const domain = parsed.hostname.replace(/^(mcp|api|app|docs)\./i, '').toLowerCase();
+    if (!domain.includes('.')) return null;
+    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`;
+  } catch {
+    return null;
+  }
+}
+
 function renderCallbackHtml(
   ok: boolean,
   message: string,
@@ -1615,7 +1634,16 @@ function renderCallbackHtml(
   const rawDisplayName = typeof detail?.displayName === 'string' ? detail.displayName.trim() : '';
   const safeDisplayName = escapeHtml(rawDisplayName);
   const isReconnect = Boolean(detail?.reconnected);
-  const providerIconUrl = CALLBACK_PROVIDER_ICONS[rawProvider] ?? null;
+  const rawDiscoveredIcon =
+    typeof detail?.iconUrl === 'string' &&
+    (detail.iconUrl.startsWith('https://') || detail.iconUrl.startsWith('data:image/'))
+      ? detail.iconUrl
+      : null;
+  const providerIconUrl =
+    rawDiscoveredIcon ??
+    CALLBACK_PROVIDER_ICONS[rawProvider] ??
+    resolveCallbackFavicon(detail?.mcpUrl) ??
+    null;
   const fallbackMonogram = escapeHtml((rawDisplayName || rawProvider || 'AP').slice(0, 2).toUpperCase());
 
   const payload = serializeInlineScriptJson({
@@ -1645,7 +1673,7 @@ function renderCallbackHtml(
     : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
 
   const rightTileInner = providerIconUrl
-    ? `<img src="${providerIconUrl}" alt="${safeDisplayName || 'App'} icon" class="provider-img" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" /><span class="provider-fallback" style="display:none">${fallbackMonogram}</span>`
+    ? `<img src="${escapeHtml(providerIconUrl)}" alt="${safeDisplayName || 'App'} icon" class="provider-img" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" /><span class="provider-fallback" style="display:none">${fallbackMonogram}</span>`
     : `<span class="provider-fallback">${fallbackMonogram}</span>`;
 
   return `<!doctype html>
