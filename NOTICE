@@ -25,7 +25,7 @@ Key Node.js / TypeScript dependencies:
   @fastify/websocket, Next.js, React, React DOM, Tailwind CSS,
   @modelcontextprotocol/sdk, @simplewebauthn/browser,
   @simplewebauthn/server, zod, jose, pino, pg, vitest (MIT)
-- Drizzle ORM, TypeScript, Playwright (Apache-2.0)
+- TypeScript, Playwright (Apache-2.0)
 - Lucide React (ISC)
 - Transitive build/runtime dependencies with copyleft or attribution terms:
   - lightningcss (MPL-2.0) — CSS minifier/bundler used via Tailwind CSS

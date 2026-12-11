@@ -8,6 +8,13 @@ updates:
     groups:
       dev-dependencies:
         dependency-type: "development"
+    ignore:
+      # Keep @types/node aligned with Node 22 LTS runtime used in CI and Docker images
+      - dependency-name: "@types/node"
+        versions: [">=23"]
+      # Defer TypeScript 6/7 native-compiler migration to a dedicated PR
+      - dependency-name: "typescript"
+        versions: [">=6"]
 
   - package-ecosystem: "pip"
     directory: "/apps/firewall"
@@ -20,6 +27,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # Track even-numbered Node LTS images only (skip odd non-LTS majors like 25-alpine)
+      - dependency-name: "node"
+        versions: [">=25, <26"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
