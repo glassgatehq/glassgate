@@ -16,7 +16,7 @@
   "dependencies": {
     "@glassgate/database": "workspace:*",
     "@glassgate/telemetry": "workspace:*",
-    "jose": "6.2.19",
+    "jose": "6.3.0",
     "pg": "8.23.1",
     "pino": "10.4.0"
   },
