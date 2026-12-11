@@ -1,4 +1,4 @@
-FROM node:22-alpine AS builder
+FROM node:23-alpine AS builder
 # See Dockerfile.node: Node's 250 ms per-address connect attempt breaks registry installs on high-latency links.
 ENV NODE_OPTIONS=--network-family-autoselection-attempt-timeout=1000
 RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
@@ -17,7 +17,7 @@ COPY apps/executor/package.json ./apps/executor/package.json
 RUN pnpm install --frozen-lockfile || pnpm install
 RUN pnpm --filter @glassgate/contracts --filter @glassgate/telemetry build && pnpm --filter @glassgate/web build
 
-FROM node:22-alpine AS runner
+FROM node:23-alpine AS runner
 WORKDIR /app
 ARG GLASSGATE_VERSION=0.1.1
 ARG GLASSGATE_COMMIT_SHA=""
