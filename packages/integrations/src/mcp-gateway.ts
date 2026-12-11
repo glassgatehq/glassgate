@@ -1142,19 +1142,44 @@ export function buildElicitationInputResponses(
   return responses;
 }
 
-function extractSafeIconUrl(icons: unknown): string | undefined {
-  if (Array.isArray(icons)) {
-    for (const item of icons) {
-      const src =
-        item && typeof item === 'object' && typeof (item as { src?: unknown }).src === 'string'
-          ? (item as { src: string }).src.trim()
-          : '';
-      if (src.startsWith('https://') || src.startsWith('data:image/')) {
-        return src;
+function resolveSafeIconSrc(rawSrc: string, baseUrl?: string): string | undefined {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('https://') || trimmed.startsWith('data:image/')) {
+    return trimmed;
+  }
+  if (baseUrl) {
+    try {
+      const resolved = new URL(trimmed, baseUrl);
+      if (resolved.protocol === 'https:') {
+        return resolved.toString();
       }
+    } catch {
+      return undefined;
     }
   }
   return undefined;
+}
+
+function extractSafeIconUrl(icons: unknown, baseUrl?: string): string | undefined {
+  if (!Array.isArray(icons)) return undefined;
+  const candidates: Array<{ src: string; mimeType: string }> = [];
+  for (const item of icons) {
+    if (!item || typeof item !== 'object') continue;
+    const rawSrc = typeof (item as { src?: unknown }).src === 'string' ? (item as { src: string }).src : '';
+    const safeSrc = resolveSafeIconSrc(rawSrc, baseUrl);
+    if (!safeSrc) continue;
+    const mimeType =
+      typeof (item as { mimeType?: unknown }).mimeType === 'string'
+        ? (item as { mimeType: string }).mimeType.toLowerCase()
+        : '';
+    candidates.push({ src: safeSrc, mimeType });
+  }
+  const preferred =
+    candidates.find((c) => c.mimeType === 'image/svg+xml' || c.src.toLowerCase().endsWith('.svg')) ??
+    candidates.find((c) => c.mimeType === 'image/png' || c.src.toLowerCase().endsWith('.png')) ??
+    candidates[0];
+  return preferred?.src;
 }
 
 export async function discoverMcpGatewaySnapshot(
@@ -1206,7 +1231,7 @@ export async function discoverMcpGatewaySnapshot(
           title: typeof metaInfo.title === 'string' ? metaInfo.title : undefined,
           version: typeof metaInfo.version === 'string' ? metaInfo.version : undefined,
           websiteUrl,
-          iconUrl: extractSafeIconUrl(metaInfo.icons),
+          iconUrl: extractSafeIconUrl(metaInfo.icons, websiteUrl ?? gateway.url),
           instructions: typeof discRes.instructions === 'string' ? discRes.instructions : undefined,
           capabilities: capObj,
           protocolVersion: MCP_PROTOCOL_2026,
@@ -1237,7 +1262,7 @@ export async function discoverMcpGatewaySnapshot(
           title: typeof si.title === 'string' ? si.title : undefined,
           version: typeof si.version === 'string' ? si.version : undefined,
           websiteUrl,
-          iconUrl: extractSafeIconUrl(si.icons),
+          iconUrl: extractSafeIconUrl(si.icons, websiteUrl ?? gateway.url),
           instructions: typeof initRes.instructions === 'string' ? initRes.instructions : undefined,
           capabilities: capObj,
           ...(typeof initRes.protocolVersion === 'string' ? { protocolVersion: initRes.protocolVersion } : {}),

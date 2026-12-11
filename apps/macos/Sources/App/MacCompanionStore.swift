@@ -708,16 +708,21 @@ final class MacCompanionStore: ObservableObject {
                 jsonBody: body
             )
             lastError = nil
-            if grantMode == .lease15m {
-                statusNotice = "Reads allowed for 15 min"
+            let isRead = item.grant_policy?.accessMode == "read"
+            if grantMode == .leaseCalls5 {
+                statusNotice = "Allowed for next 5 calls"
+            } else if grantMode == .lease15m {
+                statusNotice = isRead ? "Reads allowed for 15 min" : "Allowed for 15 min"
             } else if grantMode == .lease1h {
-                statusNotice = "Reads allowed for 1 hour"
+                statusNotice = isRead ? "Reads allowed for 1 hour" : "Allowed for 1 hour"
             } else if grantMode == .agentAlways {
-                statusNotice = "Saved persistent rule for this agent"
+                statusNotice = "Always allowed for this agent"
             } else if grantMode == .profileAlways {
                 statusNotice = "Updated Security Profile"
             } else if grantMode == .toolAlways {
                 statusNotice = "Allowed tool going forward"
+            } else if grantMode == .trustConnection {
+                statusNotice = "Approved and marked Private in Firewall"
             } else {
                 statusNotice = requireTouchID ? "Approved with Touch ID" : "Approved"
             }

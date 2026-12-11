@@ -117,6 +117,7 @@ pnpm dev:firewall
 
 ## Next Steps
 
+- Understand how Profiles, the Tool Firewall (`Private` vs `Outside`), and Approvals interact: [`docs/getting-started/permissions-and-firewall.md`](./permissions-and-firewall.md)
 - Deploy to production with TLS and encrypted backups: [`docs/self-hosting/deployment.md`](../self-hosting/deployment.md)
 - Connect external MCP servers and OAuth apps: [`docs/integrations/mcp-clients-and-connectors.md`](../integrations/mcp-clients-and-connectors.md)
 - Review every security boundary before exposing to the internet: [`SECURITY.md`](../../SECURITY.md) and [`THREAT_MODEL.md`](../../THREAT_MODEL.md)

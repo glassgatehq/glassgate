@@ -226,11 +226,13 @@ export type ApprovalProof = z.infer<typeof ApprovalProofSchema>;
 
 export const GrantModeSchema = z.enum([
   'once',
+  'lease_calls_5',
   'lease_15m',
   'lease_1h',
   'agent_always',
   'profile_always',
   'tool_always',
+  'trust_connection',
 ]);
 export type GrantMode = z.infer<typeof GrantModeSchema>;
 
@@ -246,6 +248,7 @@ export const AgentPermissionRuleSchema = z.object({
   accessMode: z.enum(['read', 'propose', 'write']),
   effect: z.enum(['allow', 'deny']),
   durationKind: z.enum(['lease', 'persistent']),
+  remainingUses: z.number().int().nonnegative().nullable().optional(),
   securityEpoch: z.number().int().nonnegative(),
   sourceApprovalId: UuidSchema.nullable().optional(),
   createdByUserId: UuidSchema.nullable().optional(),

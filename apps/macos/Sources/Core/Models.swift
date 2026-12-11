@@ -87,20 +87,33 @@ public struct StoredMacConfig: Codable, Sendable, Equatable {
 
 public enum MacGrantMode: String, Codable, CaseIterable, Sendable {
     case once
+    case leaseCalls5 = "lease_calls_5"
     case lease15m = "lease_15m"
     case lease1h = "lease_1h"
     case agentAlways = "agent_always"
     case profileAlways = "profile_always"
     case toolAlways = "tool_always"
+    case trustConnection = "trust_connection"
 
     public var label: String {
+        label(for: nil, appName: nil)
+    }
+
+    public func label(for accessMode: String?, appName: String? = nil) -> String {
+        let isRead = accessMode == "read"
         switch self {
         case .once: return "Once only"
-        case .lease15m: return "Allow Reads · 15 min"
-        case .lease1h: return "Allow Reads · 1 hour"
-        case .agentAlways: return "Always (this agent)"
+        case .leaseCalls5: return "Next 5 calls"
+        case .lease15m: return isRead ? "Reads · 15 min" : "Allow · 15 min"
+        case .lease1h: return isRead ? "Reads · 1 hour" : "Allow · 1 hour"
+        case .agentAlways: return isRead ? "Always (this agent)" : "Always (this app · agent)"
         case .profileAlways: return "Always (Profile)"
         case .toolAlways: return "Always (this tool)"
+        case .trustConnection:
+            if let appName, !appName.isEmpty {
+                return "Always · Trust \(appName)"
+            }
+            return "Always · Mark Private"
         }
     }
 }
@@ -110,6 +123,7 @@ public struct MacApprovalGrantPolicy: Codable, Sendable, Equatable {
     public let permittedGrantModes: [String]
     public let defaultGrantMode: String
     public let recoverableWhenExpired: Bool
+    public let accessMode: String?
 }
 
 public struct MacApprovalChallengeResponse: Codable, Sendable {

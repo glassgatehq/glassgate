@@ -9,6 +9,7 @@ import {
   KeyRound,
   Lock,
   Play,
+  Plug,
   Plus,
   ScanSearch,
   Send,
@@ -25,7 +26,7 @@ import { Dialog, DialogDescription, DialogHeader, DialogTitle } from '../ui/dial
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { CopyButton, TabsList, TabsTrigger } from '../ui/primitives-extra';
-import { BrandIcon, getConnectorBrand } from '../ui/BrandIcon';
+import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
 import { RowTag } from '../ui/resource-list';
 import { Select } from '../ui/select';
 import { Skeleton } from '../ui/skeleton';
@@ -137,6 +138,8 @@ interface ConnectionBoundary {
   id: string;
   provider: string;
   displayName: string;
+  baseUrl?: string | null;
+  serverMetadata?: { websiteUrl?: string; iconUrl?: string } | null;
   defaultBoundary: 'private' | 'external';
   effectiveBoundary: 'private' | 'external';
   userOverride: 'private' | 'external' | null;
@@ -1912,7 +1915,11 @@ export function FirewallView({
             ) : (
               <div className="divide-y divide-border/70 border-t border-b border-border/70">
                 {visibleApps.map((conn) => {
-                  const brand = getConnectorBrand(conn.provider);
+                  const brand = resolveConnectionBrand({
+                    provider: conn.provider,
+                    base_url: conn.baseUrl,
+                    server_metadata: conn.serverMetadata,
+                  });
                   const provenanceBadge =
                     conn.userOverride || conn.provenance === 'owner_override'
                       ? { label: 'Changed by you', tone: 'warning' as const }
@@ -1941,6 +1948,7 @@ export function FirewallView({
                             domain={brand.domain}
                             simpleIconSlug={brand.simpleIconSlug}
                             iconUrl={brand.iconUrl}
+                            fallbackIcon={<Plug className="size-4" />}
                             className="size-4"
                           />
                         </div>

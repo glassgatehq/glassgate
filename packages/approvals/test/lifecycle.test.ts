@@ -156,4 +156,99 @@ describe('Approval TTL resolution & grant expiry decoupling', () => {
     expect(EXECUTION_GRANT_TTL_SECONDS).toBe(120);
     expect(Date.parse(grantExpiry) - nowMs).toBe(120_000);
   });
+
+  it('determines flexible grant modes for routine mcp writes and soft firewall taint alerts while locking high-risk calls to once', () => {
+    const routineMcpWrite = determineGrantPolicy({
+      action: 'mcp.remote_mcp.create_shapes',
+      trustedFacts: {
+        provider: 'remote_mcp',
+        connectionId: '11111111-1111-4111-8111-111111111111',
+        tool: 'create_shapes',
+        actionImpact: 'low',
+        lockedHighImpact: false,
+      },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_shapes' },
+      safetyCeiling: 'none',
+    });
+    expect(routineMcpWrite.category).toBe('write_mutation');
+    expect(routineMcpWrite.permittedGrantModes).toEqual([
+      'once',
+      'lease_calls_5',
+      'lease_15m',
+      'lease_1h',
+      'tool_always',
+      'agent_always',
+      'profile_always',
+    ]);
+
+    const destructiveWrite = determineGrantPolicy({
+      action: 'mcp.remote_mcp.delete_canvas',
+      trustedFacts: {
+        provider: 'remote_mcp',
+        connectionId: '11111111-1111-4111-8111-111111111111',
+        tool: 'delete_canvas',
+        actionImpact: 'destructive',
+        lockedHighImpact: false,
+      },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'delete_canvas' },
+      safetyCeiling: 'none',
+    });
+    expect(destructiveWrite.permittedGrantModes).toEqual(['once']);
+
+    const ceilingAskWrites = determineGrantPolicy({
+      action: 'mcp.remote_mcp.create_shapes',
+      trustedFacts: {
+        provider: 'remote_mcp',
+        connectionId: '11111111-1111-4111-8111-111111111111',
+        tool: 'create_shapes',
+        actionImpact: 'low',
+        lockedHighImpact: false,
+      },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_shapes' },
+      safetyCeiling: 'ask_writes',
+    });
+    expect(ceilingAskWrites.permittedGrantModes).toEqual(['once']);
+
+    const softFirewall = determineGrantPolicy({
+      action: 'mcp.remote_mcp.create_shapes',
+      trustedFacts: {
+        provider: 'remote_mcp',
+        connectionId: '11111111-1111-4111-8111-111111111111',
+        tool: 'create_shapes',
+        firewallAlert: {
+          code: 'FIREWALL_TAINT_UNTRUSTED_ESCALATION',
+          softCheck: true,
+          canTrustConnection: true,
+          connectionId: '11111111-1111-4111-8111-111111111111',
+        },
+      },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_shapes' },
+      safetyCeiling: 'none',
+    });
+    expect(softFirewall.category).toBe('firewall_flagged');
+    expect(softFirewall.permittedGrantModes).toEqual([
+      'once',
+      'lease_calls_5',
+      'lease_15m',
+      'lease_1h',
+      'trust_connection',
+    ]);
+
+    const hardFirewall = determineGrantPolicy({
+      action: 'mcp.remote_mcp.create_shapes',
+      trustedFacts: {
+        provider: 'remote_mcp',
+        connectionId: '11111111-1111-4111-8111-111111111111',
+        tool: 'create_shapes',
+        firewallAlert: {
+          code: 'FIREWALL_PROMPT_INJECTION_SUSPECTED',
+          softCheck: false,
+          canTrustConnection: false,
+        },
+      },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'create_shapes' },
+      safetyCeiling: 'none',
+    });
+    expect(hardFirewall.permittedGrantModes).toEqual(['once']);
+  });
 });

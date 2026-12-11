@@ -264,6 +264,9 @@ importers:
       '@glassgate/database':
         specifier: workspace:*
         version: link:../database
+      '@glassgate/firewall':
+        specifier: workspace:*
+        version: link:../firewall
       '@glassgate/policy':
         specifier: workspace:*
         version: link:../policy

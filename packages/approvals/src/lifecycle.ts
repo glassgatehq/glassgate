@@ -4,12 +4,19 @@ import {
   serializeApprovalChallenge,
   type ApprovalChallengePayload,
   type ApprovalProof,
+  type FirewallHook,
   type GrantMode,
   type GrantTargetKind,
   type MemoryRoutingRule,
 } from '@glassgate/contracts';
 import { verifyApprovalSignature } from '@glassgate/auth';
 import { withWorkspaceTransaction } from '@glassgate/database';
+import {
+  defaultWorkspaceHooks,
+  describeConnectionBoundary,
+  extractEndpointHost,
+  mergeDefaultSemanticHooks,
+} from '@glassgate/firewall';
 import { analyzeProfileChange, type WorkspaceSafetyCeiling } from '@glassgate/policy';
 
 export interface SecurityState {
@@ -264,19 +271,46 @@ export function determineGrantPolicy(input: {
             ? 'memory'
             : undefined;
   const connectionId =
-    typeof summary.connectionId === 'string' ? summary.connectionId : undefined;
+    typeof facts.connectionId === 'string' && facts.connectionId
+      ? facts.connectionId
+      : typeof summary.connectionId === 'string' && summary.connectionId
+        ? summary.connectionId
+        : undefined;
 
   if (facts.firewallAlert) {
+    const alertObj =
+      typeof facts.firewallAlert === 'object' && facts.firewallAlert !== null
+        ? (facts.firewallAlert as Record<string, unknown>)
+        : null;
+    const fwConnId =
+      connectionId ??
+      (alertObj && typeof alertObj.connectionId === 'string' && alertObj.connectionId
+        ? alertObj.connectionId
+        : undefined);
+    const isSoftTrustable = Boolean(
+      ceiling === 'none' &&
+        alertObj?.softCheck === true &&
+        alertObj?.canTrustConnection === true &&
+        fwConnId,
+    );
+    const permittedGrantModes: GrantMode[] = isSoftTrustable
+      ? ['once', 'lease_calls_5', 'lease_15m', 'lease_1h', 'trust_connection']
+      : ['once'];
     return {
       category: 'firewall_flagged',
-      permittedGrantModes: ['once'],
+      permittedGrantModes,
       defaultGrantMode: 'once',
       recoverableWhenExpired: false,
-      targetKind: 'tool',
-      defaultTargetId: connectionId && toolName ? `${connectionId}:${toolName}` : input.action,
+      targetKind: isSoftTrustable && fwConnId ? 'connection' : 'tool',
+      defaultTargetId:
+        isSoftTrustable && fwConnId
+          ? fwConnId
+          : fwConnId && toolName
+            ? `${fwConnId}:${toolName}`
+            : input.action,
       accessMode: summary.accessMode === 'read' ? 'read' : 'write',
       provider,
-      connectionId,
+      connectionId: fwConnId,
       toolName,
     };
   }
@@ -342,7 +376,7 @@ export function determineGrantPolicy(input: {
           : '*';
     return {
       category: 'gated_read',
-      permittedGrantModes: ['once', 'lease_15m', 'lease_1h', 'agent_always', 'profile_always'],
+      permittedGrantModes: ['once', 'lease_calls_5', 'lease_15m', 'lease_1h', 'agent_always', 'profile_always'],
       defaultGrantMode: 'lease_15m',
       recoverableWhenExpired: true,
       targetKind: 'memory_vault',
@@ -369,7 +403,7 @@ export function determineGrantPolicy(input: {
         : connectionId ?? provider ?? input.action;
     return {
       category: 'gated_read',
-      permittedGrantModes: ['once', 'lease_15m', 'lease_1h', 'agent_always', 'profile_always'],
+      permittedGrantModes: ['once', 'lease_calls_5', 'lease_15m', 'lease_1h', 'agent_always', 'profile_always'],
       defaultGrantMode: 'lease_15m',
       recoverableWhenExpired: true,
       targetKind,
@@ -382,8 +416,18 @@ export function determineGrantPolicy(input: {
   }
 
   // Write / mutation
+  const lockedHighImpact = facts.lockedHighImpact === true;
+  const actionImpact = typeof facts.actionImpact === 'string' ? facts.actionImpact : undefined;
+  const isRoutineMcpWrite =
+    ceiling === 'none' &&
+    input.action.startsWith('mcp.') &&
+    !lockedHighImpact &&
+    (!actionImpact || actionImpact === 'low');
   const canToolAlways =
     ceiling === 'none' &&
+    !lockedHighImpact &&
+    actionImpact !== 'destructive' &&
+    actionImpact !== 'financial_or_infra' &&
     (input.action.startsWith('mcp.') || input.action === 'github.issue.create');
   const writeTargetId =
     connectionId && toolName
@@ -391,13 +435,25 @@ export function determineGrantPolicy(input: {
       : provider && toolName
         ? `${provider}:${toolName}`
         : input.action;
+  const permittedWriteModes: GrantMode[] = isRoutineMcpWrite
+    ? [
+        'once',
+        'lease_calls_5',
+        'lease_15m',
+        'lease_1h',
+        'tool_always',
+        ...(connectionId ? (['agent_always', 'profile_always'] as GrantMode[]) : []),
+      ]
+    : canToolAlways
+      ? ['once', 'tool_always']
+      : ['once'];
   return {
     category: 'write_mutation',
-    permittedGrantModes: canToolAlways ? ['once', 'tool_always'] : ['once'],
+    permittedGrantModes: permittedWriteModes,
     defaultGrantMode: 'once',
     recoverableWhenExpired: false,
-    targetKind: 'tool',
-    defaultTargetId: writeTargetId,
+    targetKind: isRoutineMcpWrite && connectionId ? 'connection' : 'tool',
+    defaultTargetId: isRoutineMcpWrite && connectionId ? connectionId : writeTargetId,
     accessMode: 'write',
     provider,
     connectionId,
@@ -444,6 +500,16 @@ export function resolveGrantTargetString(
         grantTarget: requestedGrantTarget,
       };
     }
+  }
+
+  if (grantMode === 'trust_connection') {
+    const id = policy.connectionId ?? policy.defaultTargetId;
+    return {
+      targetKind: 'connection',
+      targetId: id,
+      accessMode: policy.accessMode,
+      grantTarget: `firewall_private:${id}`,
+    };
   }
 
   if (grantMode === 'tool_always') {
@@ -551,13 +617,20 @@ export async function buildApprovalChallenge(
       }
     }
 
-    if (requestedGrantMode === 'profile_always' && options.userId) {
-      const memRes = await client.query<{ role: string }>(
-        'SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
-        [workspaceId, options.userId],
-      );
-      if (memRes.rows[0]?.role !== 'owner') {
-        throw new ApprovalError('FORBIDDEN', 'Only workspace owners can update shared Security Profiles');
+    if (requestedGrantMode === 'profile_always' || requestedGrantMode === 'trust_connection') {
+      if (options.userId) {
+        const memRes = await client.query<{ role: string }>(
+          'SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
+          [workspaceId, options.userId],
+        );
+        if (memRes.rows[0]?.role !== 'owner') {
+          throw new ApprovalError(
+            'FORBIDDEN',
+            requestedGrantMode === 'trust_connection'
+              ? 'Only workspace owners can mark connections as Private in the Firewall'
+              : 'Only workspace owners can update shared Security Profiles',
+          );
+        }
       }
     }
 
@@ -576,7 +649,11 @@ export async function buildApprovalChallenge(
       } else if (row.status !== 'expired') {
         throw new ApprovalError('INVALID_STATE', `Approval is ${row.status}, not expired`);
       }
-      if (requestedGrantMode === 'once' || requestedGrantMode === 'profile_always' || requestedGrantMode === 'tool_always') {
+      if (
+        requestedGrantMode !== 'lease_15m' &&
+        requestedGrantMode !== 'lease_1h' &&
+        requestedGrantMode !== 'agent_always'
+      ) {
         throw new ApprovalError('GRANT_MODE_NOT_PERMITTED', 'Expired read recovery requires lease_15m, lease_1h, or agent_always');
       }
       if (Number(row.security_epoch) !== sec.securityEpoch) {
@@ -718,6 +795,142 @@ export async function applyApprovalGrantRule(
 
   const resolved = resolveGrantTargetString(params.grantPolicy, effectiveMode, params.grantTarget);
 
+  if (effectiveMode === 'trust_connection') {
+    if (params.userId) {
+      const memRes = await client.query<{ role: string }>(
+        'SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2',
+        [params.workspaceId, params.userId],
+      );
+      if (memRes.rows[0]?.role !== 'owner') {
+        throw new ApprovalError('FORBIDDEN', 'Only workspace owners can mark connections as Private in the Firewall');
+      }
+    }
+    const targetConnId = params.grantPolicy.connectionId ?? resolved.targetId;
+    const connRes = await client.query<{
+      id: string;
+      provider: string;
+      display_name: string;
+      base_url: string | null;
+    }>(
+      "SELECT id, provider, display_name, base_url FROM connections WHERE id = $1 AND workspace_id = $2 AND status = 'active'",
+      [targetConnId, params.workspaceId],
+    );
+    const connRow = connRes.rows[0];
+    if (!connRow) {
+      throw new ApprovalError('NOT_FOUND', 'Connection not found');
+    }
+    const boundaryInfo = describeConnectionBoundary({
+      provider: connRow.provider,
+      endpointHost: extractEndpointHost(connRow.base_url),
+      connectionId: connRow.id,
+    });
+    if (boundaryInfo.lockedHighImpact) {
+      throw new ApprovalError(
+        'GRANT_MODE_NOT_PERMITTED',
+        `${connRow.display_name} performs high-impact changes and cannot be marked Private`,
+      );
+    }
+
+    const fwRes = await client.query<{
+      enabled: boolean;
+      mode: string;
+      provider: string;
+      sidecar_url: string | null;
+      cloudflare_account_id: string | null;
+      cloudflare_model: string | null;
+      webhook_url: string | null;
+      webhook_secret_hmac: string | null;
+      zdr_mode: boolean;
+      task_scope: unknown;
+      hooks: FirewallHook[];
+    }>(
+      `SELECT enabled, mode, provider, sidecar_url, cloudflare_account_id, cloudflare_model,
+              webhook_url, webhook_secret_hmac, zdr_mode, task_scope, hooks
+       FROM workspace_firewall_configs
+       WHERE workspace_id = $1
+       FOR UPDATE`,
+      [params.workspaceId],
+    );
+    const fwRow = fwRes.rows[0];
+    const baseHooks: FirewallHook[] = fwRow?.hooks?.length
+      ? mergeDefaultSemanticHooks(fwRow.hooks)
+      : defaultWorkspaceHooks();
+    let foundTaint = false;
+    const nextHooks = baseHooks.map((h) => {
+      if (h.handler.type !== 'taint_flow_check') return h;
+      foundTaint = true;
+      const trusted = new Set((h.handler.trustedConnections ?? []).filter((id) => id !== targetConnId));
+      const strict = new Set((h.handler.strictConnections ?? []).filter((id) => id !== targetConnId));
+      trusted.add(targetConnId);
+      return {
+        ...h,
+        handler: {
+          ...h.handler,
+          trustedConnections: Array.from(trusted),
+          strictConnections: Array.from(strict),
+        },
+      };
+    });
+    if (!foundTaint) {
+      const defTaint = defaultWorkspaceHooks().find((h) => h.id === 'builtin_taint_escalation');
+      if (defTaint && defTaint.handler.type === 'taint_flow_check') {
+        nextHooks.push({
+          ...defTaint,
+          handler: {
+            ...defTaint.handler,
+            trustedConnections: [targetConnId],
+            strictConnections: [],
+          },
+        });
+      }
+    }
+
+    await client.query(
+      `INSERT INTO workspace_firewall_configs (
+         workspace_id, enabled, mode, provider, sidecar_url, cloudflare_account_id,
+         cloudflare_model, webhook_url, webhook_secret_hmac, zdr_mode, task_scope, hooks, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, now())
+       ON CONFLICT (workspace_id) DO UPDATE SET
+         hooks = EXCLUDED.hooks,
+         updated_at = now()`,
+      [
+        params.workspaceId,
+        fwRow?.enabled ?? true,
+        fwRow?.mode ?? 'enforce',
+        fwRow?.provider ?? 'hybrid',
+        fwRow?.sidecar_url ?? null,
+        fwRow?.cloudflare_account_id ?? null,
+        fwRow?.cloudflare_model ?? null,
+        fwRow?.webhook_url ?? null,
+        fwRow?.webhook_secret_hmac ?? null,
+        fwRow?.zdr_mode ?? true,
+        fwRow?.task_scope ? JSON.stringify(fwRow.task_scope) : null,
+        JSON.stringify(nextHooks),
+      ],
+    );
+
+    await client.query(
+      `INSERT INTO outbox_events (workspace_id, event_type, payload)
+       VALUES ($1, 'firewall.connection_trusted', $2::jsonb)`,
+      [
+        params.workspaceId,
+        JSON.stringify({
+          connectionId: targetConnId,
+          provider: connRow.provider,
+          boundary: 'private',
+          approvalId: params.approvalId,
+        }),
+      ],
+    );
+
+    return {
+      ruleId: null,
+      appliedGrantMode: 'trust_connection',
+      grantScope: `firewall_private:${targetConnId}`,
+    };
+  }
+
   if (effectiveMode === 'profile_always') {
     if (params.userId) {
       const memRes = await client.query<{ role: string }>(
@@ -790,6 +1003,25 @@ export async function applyApprovalGrantRule(
       }
       nextSet.delete(`app:${provider}:off`);
       nextSet.delete(`app:${provider}:read`);
+    } else if (params.grantPolicy.category === 'write_mutation' && (provider || connectionId)) {
+      if (!nextSet.has('mcp:tools')) nextSet.add('mcp:tools');
+      const matchingConns = connectionId
+        ? connRes.rows.filter((c) => c.id === connectionId)
+        : connRes.rows.filter((c) => c.provider === provider);
+      for (const c of matchingConns) {
+        nextSet.delete(`conn:${c.id}:off`);
+        nextSet.delete(`conn:${c.id}:read`);
+        nextSet.delete(`conn:${c.id}:write`);
+        nextSet.delete(`conn:${c.id}:ask`);
+        nextSet.add(`conn:${c.id}:allow`);
+      }
+      if (provider && !connectionId) {
+        nextSet.delete(`app:${provider}:off`);
+        nextSet.delete(`app:${provider}:read`);
+        nextSet.delete(`app:${provider}:write`);
+        nextSet.delete(`app:${provider}:ask`);
+        nextSet.add(`app:${provider}:allow`);
+      }
     } else if (provider || connectionId) {
       if (!nextSet.has('mcp:tools')) nextSet.add('mcp:tools');
       const matchingConns = connectionId
@@ -813,7 +1045,8 @@ export async function applyApprovalGrantRule(
 
     const nextScopes = Array.from(nextSet);
     const nextPreset: 'read-only' | 'balanced' | 'custom' =
-      prof.base_preset === 'read-only' && params.grantPolicy.category === 'access_request_write'
+      params.grantPolicy.category === 'write_mutation' ||
+      (prof.base_preset === 'read-only' && params.grantPolicy.category === 'access_request_write')
         ? 'custom'
         : prof.base_preset;
 
@@ -874,13 +1107,18 @@ export async function applyApprovalGrantRule(
   }
 
   const durationKind: 'lease' | 'persistent' =
-    effectiveMode === 'lease_15m' || effectiveMode === 'lease_1h' ? 'lease' : 'persistent';
+    effectiveMode === 'lease_calls_5' || effectiveMode === 'lease_15m' || effectiveMode === 'lease_1h'
+      ? 'lease'
+      : 'persistent';
+  const remainingUses = effectiveMode === 'lease_calls_5' ? 5 : null;
   const expiresAt =
     effectiveMode === 'lease_15m'
       ? new Date(Date.now() + 15 * 60_000).toISOString()
       : effectiveMode === 'lease_1h'
         ? new Date(Date.now() + 60 * 60_000).toISOString()
-        : null;
+        : effectiveMode === 'lease_calls_5'
+          ? new Date(Date.now() + 24 * 60 * 60_000).toISOString()
+          : null;
 
   // Determine target IDs (for provider-level access_request with multiple connections, cover all active connections of that provider)
   const targetIds: string[] = [resolved.targetId];
@@ -917,8 +1155,8 @@ export async function applyApprovalGrantRule(
       `INSERT INTO agent_permission_rules (
          workspace_id, agent_id, target_kind, target_id, access_mode, effect,
          duration_kind, security_epoch, source_approval_id, created_by_user_id,
-         created_by_device_id, expires_at
-       ) VALUES ($1,$2,$3,$4,$5,'allow',$6,$7,$8,$9,$10,$11)
+         created_by_device_id, expires_at, remaining_uses
+       ) VALUES ($1,$2,$3,$4,$5,'allow',$6,$7,$8,$9,$10,$11,$12)
        RETURNING id`,
       [
         params.workspaceId,
@@ -932,6 +1170,7 @@ export async function applyApprovalGrantRule(
         params.userId ?? null,
         params.deviceId ?? null,
         expiresAt,
+        remainingUses,
       ],
     );
     if (!primaryRuleId) primaryRuleId = ins.rows[0]!.id;
@@ -951,6 +1190,7 @@ export async function applyApprovalGrantRule(
         durationKind,
         grantMode: effectiveMode,
         expiresAt,
+        remainingUses,
       }),
     ],
   );

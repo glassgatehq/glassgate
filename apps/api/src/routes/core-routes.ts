@@ -1177,17 +1177,19 @@ export function registerCoreRoutes(
         access_mode: string;
         effect: string;
         duration_kind: string;
+        remaining_uses: number | null;
         security_epoch: string;
         source_approval_id: string | null;
         expires_at: string | null;
         created_at: string;
       }>(
         `SELECT id, agent_id, target_kind, target_id, access_mode, effect, duration_kind,
-                security_epoch, source_approval_id, expires_at, created_at
+                remaining_uses, security_epoch, source_approval_id, expires_at, created_at
          FROM agent_permission_rules
          WHERE workspace_id = $1
            AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > now())
+           AND (remaining_uses IS NULL OR remaining_uses > 0)
            AND (duration_kind = 'persistent' OR security_epoch = $2)
          ORDER BY created_at DESC`,
         [workspaceId, sec.securityEpoch],
@@ -1219,7 +1221,7 @@ export function registerCoreRoutes(
     const rules = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
       const res = await client.query(
         `SELECT r.id, r.workspace_id, r.agent_id, r.target_kind, r.target_id, r.access_mode,
-                r.effect, r.duration_kind, r.security_epoch, r.source_approval_id,
+                r.effect, r.duration_kind, r.remaining_uses, r.security_epoch, r.source_approval_id,
                 r.created_by_user_id, r.created_by_device_id, r.expires_at, r.revoked_at, r.created_at
          FROM agent_permission_rules r
          WHERE r.workspace_id = $1
@@ -1229,6 +1231,7 @@ export function registerCoreRoutes(
              OR (
                r.revoked_at IS NULL
                AND (r.expires_at IS NULL OR r.expires_at > now())
+               AND (r.remaining_uses IS NULL OR r.remaining_uses > 0)
                AND (r.duration_kind = 'persistent' OR r.security_epoch = $4)
              )
            )

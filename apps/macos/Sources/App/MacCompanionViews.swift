@@ -527,9 +527,22 @@ struct MacApprovalCard: View {
     @State private var selectedGrantMode: MacGrantMode?
     @State private var confirmProfileUpdate = false
 
+    private var isSpaceOwner: Bool {
+        let wsId = item.workspace_id ?? store.activeWorkspaceID
+        guard let ws = store.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
     private var permittedModes: [MacGrantMode] {
         let raw = item.grant_policy?.permittedGrantModes ?? ["once"]
-        let mapped = raw.compactMap { MacGrantMode(rawValue: $0) }
+        let mapped = raw.compactMap { MacGrantMode(rawValue: $0) }.filter { mode in
+            if mode == .profileAlways || mode == .trustConnection {
+                return isSpaceOwner
+            }
+            return true
+        }
         return mapped.isEmpty ? [.once] : mapped
     }
 
@@ -688,7 +701,7 @@ struct MacApprovalCard: View {
                     }
                 )) {
                     ForEach(permittedModes, id: \.rawValue) { mode in
-                        Text(mode.label).tag(mode)
+                        Text(mode.label(for: item.grant_policy?.accessMode, appName: appBrand.name)).tag(mode)
                     }
                 }
                 .labelsHidden()
@@ -769,13 +782,17 @@ struct MacApprovalCard: View {
             } else {
                 Image(systemName: store.requireTouchID ? "touchid" : "checkmark.circle.fill")
                 Text(
-                    effectiveMode == .lease15m
-                        ? "Allow Reads (15m)"
-                        : effectiveMode == .lease1h
-                            ? "Allow Reads (1h)"
-                            : effectiveMode == .agentAlways || effectiveMode == .profileAlways || effectiveMode == .toolAlways
-                                ? "Always Allow"
-                                : "Approve"
+                    effectiveMode == .leaseCalls5
+                        ? "Allow 5 calls"
+                        : effectiveMode == .lease15m
+                            ? (item.grant_policy?.accessMode == "read" ? "Allow Reads (15m)" : "Allow (15m)")
+                            : effectiveMode == .lease1h
+                                ? (item.grant_policy?.accessMode == "read" ? "Allow Reads (1h)" : "Allow (1h)")
+                                : effectiveMode == .trustConnection
+                                    ? "Trust App"
+                                    : effectiveMode == .agentAlways || effectiveMode == .profileAlways || effectiveMode == .toolAlways
+                                        ? "Always Allow"
+                                        : "Approve"
                 )
             }
         }
@@ -826,11 +843,13 @@ private struct MacApprovalHistoryRow: View {
     private var grantTag: String? {
         guard item.status == "approved" else { return nil }
         switch item.grant_mode {
-        case "lease_15m": return "15m lease"
-        case "lease_1h": return "1h lease"
+        case "lease_calls_5": return "5 calls"
+        case "lease_15m": return "15 min"
+        case "lease_1h": return "1 hour"
         case "agent_always": return "Agent rule"
         case "profile_always": return "Profile rule"
         case "tool_always": return "Tool rule"
+        case "trust_connection": return "Marked Private"
         default: return nil
         }
     }

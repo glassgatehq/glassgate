@@ -34,7 +34,7 @@ Configure integrations once under **Connected Apps** (`/connections`, or `/w/<wo
 
 - **Official OAuth MCP servers:** Connect remote MCP servers supporting OAuth 2.1 / DCR (for example, Linear, Notion, PostHog, Cloudflare, and other catalog entries in `packages/integrations/src/catalog.ts`).
 - **OAuth App / REST-virtualized connectors:** Connect SaaS APIs (Gmail, Google Calendar, GitHub, Slack, Outlook/Microsoft, Figma, Vercel, Dropbox, Spotify, etc.) using workspace-configured or environment-configured OAuth client credentials. Tokens are exchanged and sealed inside `apps/executor` and pinned to explicit `allowedHosts`.
-- **Custom Remote MCP servers:** Register any HTTPS Streamable HTTP MCP URL. Glassgate validates the URL against SSRF/redirect rules, runs tool-poisoning heuristics during **Check actions** (`sync-tools`), and lets you enable or disable individual tools per Security Profile.
+- **Custom Remote MCP servers:** Register any HTTPS Streamable HTTP MCP URL. Glassgate validates the URL against SSRF/redirect rules, runs tool-poisoning heuristics during **Check actions** (`sync-tools`), and lets you enable or disable individual tools per Security Profile. By default, custom MCP servers start with an **Outside** boundary in the Tool Firewall (`untrusted_external` / `external_egress`) until you mark trusted personal tools **Private** under **Firewall → Apps & Rules**—see [`Profiles, Firewall & Approvals`](../getting-started/permissions-and-firewall.md).
 
 ---
 

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import crypto from 'node:crypto';
+import http from 'node:http';
 import type { Pool } from 'pg';
 import Fastify from '../../apps/api/node_modules/fastify/fastify.js';
 import { Client } from '../../apps/api/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
@@ -547,5 +548,303 @@ describe('Scoped Permission Rules, Read Leases, Expired Read Recovery, and macOS
 
     // Ensure clean state
     await restoreFromLockdown(pool, '10000000-0000-4000-8000-000000000001').catch(() => {});
+  });
+
+  it('supports call-count write leases (lease_calls_5), blocks destructive writes under connection leases, and trusts custom MCP via trust_connection proof', async () => {
+    let createdCount = 0;
+    const upstreamMcp = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        id: string;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      res.setHeader('content-type', 'application/json');
+      if (rpc.method === 'initialize') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              protocolVersion: '2025-11-25',
+              serverInfo: {
+                name: 'canvas-mcp',
+                title: 'Canvas Board',
+                websiteUrl: 'https://canvas.example',
+                icons: [{ src: '/logo.svg', mimeType: 'image/svg+xml' }],
+              },
+              capabilities: { tools: {} },
+            },
+          }),
+        );
+        return;
+      }
+      if (rpc.method === 'notifications/initialized') {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }));
+        return;
+      }
+      if (rpc.method === 'tools/list') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: 'read_board',
+                  description: 'Read canvas shapes',
+                  annotations: { readOnlyHint: true },
+                  inputSchema: { type: 'object', properties: {} },
+                },
+                {
+                  name: 'create_shape',
+                  description: 'Add shape to canvas',
+                  annotations: { destructiveHint: false },
+                  inputSchema: { type: 'object', properties: { label: { type: 'string' } } },
+                },
+                {
+                  name: 'delete_board',
+                  description: 'Delete entire canvas',
+                  annotations: { destructiveHint: true },
+                  inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (rpc.method === 'tools/call') {
+        createdCount += 1;
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ ok: true, seq: createdCount, tool: rpc.params?.name }) }],
+            },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    await new Promise<void>((resolve) => upstreamMcp.listen(0, '127.0.0.1', resolve));
+    const mcpPort = (upstreamMcp.address() as { port: number }).port;
+
+    try {
+      const loginRes = await fetch(`${apiBaseUrl}/v1/auth/dev-session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'founder@glassgate.local' }),
+      });
+      const { token: humanToken } = (await loginRes.json()) as { token: string };
+      const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${humanToken}` };
+
+      const wsRes = await fetch(`${apiBaseUrl}/v1/workspaces`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'Write Lease Space', slug: `write-lease-${Date.now()}`, profile: 'personal' }),
+      });
+      const { id: wsId } = (await wsRes.json()) as { id: string };
+
+      const connRes = await fetch(`${apiBaseUrl}/v1/connections`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          workspaceId: wsId,
+          provider: 'remote_mcp',
+          displayName: 'Canvas Board',
+          credentialKind: 'encrypted_secret',
+          baseUrl: `http://127.0.0.1:${mcpPort}/mcp`,
+          secretValue: 'canvas-secret-token',
+        }),
+      });
+      expect(connRes.status).toBe(201);
+      const { connectionId } = (await connRes.json()) as { connectionId: string };
+
+      const syncRes = await fetch(`${apiBaseUrl}/v1/connections/${connectionId}/sync-tools`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ workspaceId: wsId }),
+      });
+      expect(syncRes.status).toBe(200);
+
+      // Verify firewall config exposes baseUrl & serverMetadata (with resolved iconUrl) for BrandIcon
+      const fwCfgRes = await fetch(`${apiBaseUrl}/v1/firewall/config?workspaceId=${wsId}`, { headers: authHeaders });
+      expect(fwCfgRes.status).toBe(200);
+      const fwCfg = (await fwCfgRes.json()) as {
+        connections: Array<{
+          id: string;
+          effectiveBoundary: string;
+          baseUrl?: string | null;
+          serverMetadata?: { iconUrl?: string; websiteUrl?: string };
+        }>;
+      };
+      const fwConn = fwCfg.connections.find((c) => c.id === connectionId);
+      expect(fwConn?.effectiveBoundary).toBe('external');
+      expect(fwConn?.baseUrl).toBe(`http://127.0.0.1:${mcpPort}/mcp`);
+      expect(fwConn?.serverMetadata?.iconUrl).toBe('https://canvas.example/logo.svg');
+
+      // Pair an approval device
+      const pairRes = await fetch(`${apiBaseUrl}/v1/devices/pairing-challenge`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ workspaceId: wsId, deviceName: 'Owner Phone', platform: 'ios' }),
+      });
+      const { pairingToken } = (await pairRes.json()) as { pairingToken: string };
+      const devKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const pubPem = devKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const pairSig = crypto.sign('sha256', Buffer.from(pairingToken), devKeys.privateKey).toString('base64');
+      const enrollRes = await fetch(`${apiBaseUrl}/v1/devices/enroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairingToken,
+          publicKeyPem: pubPem,
+          algorithm: 'ecdsa-p256-sha256',
+          purpose: 'approval',
+          possessionSignatureBase64: pairSig,
+        }),
+      });
+      const { deviceId } = (await enrollRes.json()) as { deviceId: string };
+
+      const agRes = await fetch(`${apiBaseUrl}/v1/agents`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: 'Canvas Agent',
+          clientType: 'chatgpt',
+          workspaceId: wsId,
+          preset: 'balanced',
+          allowedScopes: ['mcp:tools', `conn:${connectionId}:write`],
+        }),
+      });
+      const { id: agentId, accessToken } = (await agRes.json()) as { id: string; accessToken: string };
+
+      const mcpClient = new Client({ name: 'canvas-client', version: '0.1.0' });
+      await mcpClient.connect(
+        new StreamableHTTPClientTransport(new URL(`${apiBaseUrl}/w/${wsId}/mcp?toolMode=direct`), {
+          requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+        }),
+      );
+
+      const approveWithProof = async (approvalId: string, grantMode: string) => {
+        const chRes = await fetch(`${apiBaseUrl}/v1/approvals/${approvalId}/challenge`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ workspaceId: wsId, grantMode }),
+        });
+        expect(chRes.status).toBe(200);
+        const ch = (await chRes.json()) as {
+          challenge: { nonce: string };
+          canonicalChallenge: string;
+          revision: number;
+        };
+        const sig = crypto.sign('sha256', Buffer.from(ch.canonicalChallenge), devKeys.privateKey).toString('base64');
+        const apRes = await fetch(`${apiBaseUrl}/v1/approvals/${approvalId}/approve`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            workspaceId: wsId,
+            grantMode,
+            proof: {
+              deviceId,
+              algorithm: 'ecdsa-p256-sha256',
+              signatureBase64: sig,
+              challengeNonce: ch.challenge.nonce,
+              userVerified: true,
+              expectedRevision: ch.revision,
+            },
+          }),
+        });
+        expect(apRes.status).toBe(200);
+      };
+
+      // 1. Call create_shape -> requires approval -> approve with lease_calls_5
+      const w1 = await mcpClient.callTool({ name: 'remote_mcp__create_shape', arguments: { label: 'box-1' } });
+      const gate1 = JSON.parse((w1.content[0] as { text: string }).text) as { status: string; approvalId: string };
+      expect(gate1.status).toBe('approval_required');
+      await approveWithProof(gate1.approvalId, 'lease_calls_5');
+
+      // 2. Next 5 routine create_shape calls run automatically without prompting!
+      for (let i = 2; i <= 6; i += 1) {
+        const res = await mcpClient.callTool({ name: 'remote_mcp__create_shape', arguments: { label: `box-${i}` } });
+        expect(res.isError).toBeFalsy();
+      }
+
+      // 3. Destructive write (delete_board) MUST STILL ask even with active connection lease!
+      //    (And let's verify grant_policy on destructive write stays locked to 'once')
+      const delCall = await mcpClient.callTool({ name: 'remote_mcp__delete_board', arguments: { id: 'main' } });
+      const delGate = JSON.parse((delCall.content[0] as { text: string }).text) as {
+        status: string;
+        approvalId: string;
+      };
+      expect(delGate.status).toBe('approval_required');
+      const badDestructiveLease = await fetch(`${apiBaseUrl}/v1/approvals/${delGate.approvalId}/challenge`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ workspaceId: wsId, grantMode: 'lease_15m' }),
+      });
+      expect(badDestructiveLease.status).toBe(400);
+
+      // 4. 6th routine call after the 5-call lease ran out asks again!
+      const w7 = await mcpClient.callTool({ name: 'remote_mcp__create_shape', arguments: { label: 'box-7' } });
+      const gate7 = JSON.parse((w7.content[0] as { text: string }).text) as { status: string; approvalId: string };
+      expect(gate7.status).toBe('approval_required');
+
+      // 5. Switch profile to Allow, read_board (taints session on unknown remote_mcp), then create_shape triggers soft firewall prompt.
+      //    Approve with trust_connection -> marks Canvas Board Private in Firewall!
+      await fetch(`${apiBaseUrl}/v1/agents/${agentId}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({
+          workspaceId: wsId,
+          preset: 'custom',
+          allowedScopes: ['mcp:tools', `conn:${connectionId}:allow`],
+        }),
+      });
+      const rBoard = await mcpClient.callTool({ name: 'remote_mcp__read_board', arguments: {} });
+      expect(rBoard.isError).toBeFalsy();
+
+      const taintedWrite = await mcpClient.callTool({
+        name: 'remote_mcp__create_shape',
+        arguments: { label: 'after-read' },
+      });
+      const taintGate = JSON.parse((taintedWrite.content[0] as { text: string }).text) as {
+        status: string;
+        approvalId: string;
+        firewallAlert?: { softCheck?: boolean; canTrustConnection?: boolean };
+      };
+      expect(taintGate.status).toBe('approval_required');
+      expect(taintGate.firewallAlert?.softCheck).toBe(true);
+      expect(taintGate.firewallAlert?.canTrustConnection).toBe(true);
+
+      await approveWithProof(taintGate.approvalId, 'trust_connection');
+
+      // Verify connection is now marked Private in Firewall!
+      const fwCfgAfter = (await (
+        await fetch(`${apiBaseUrl}/v1/firewall/config?workspaceId=${wsId}`, { headers: authHeaders })
+      ).json()) as {
+        connections: Array<{ id: string; effectiveBoundary: string; provenance: string }>;
+      };
+      const updatedFwConn = fwCfgAfter.connections.find((c) => c.id === connectionId);
+      expect(updatedFwConn?.effectiveBoundary).toBe('private');
+      expect(updatedFwConn?.provenance).toBe('owner_override');
+
+      // Subsequent routine write after reading runs smoothly without prompting!
+      const smoothWrite = await mcpClient.callTool({
+        name: 'remote_mcp__create_shape',
+        arguments: { label: 'smooth-after-trust' },
+      });
+      expect(smoothWrite.isError).toBeFalsy();
+
+      await mcpClient.close();
+    } finally {
+      upstreamMcp.close();
+    }
   });
 });

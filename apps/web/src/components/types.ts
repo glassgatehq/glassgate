@@ -125,11 +125,28 @@ export interface MemoryVaultItem {
 
 export type GrantMode =
   | 'once'
+  | 'lease_calls_5'
   | 'lease_15m'
   | 'lease_1h'
   | 'agent_always'
   | 'profile_always'
-  | 'tool_always';
+  | 'tool_always'
+  | 'trust_connection';
+
+export interface FirewallConnectionBoundary {
+  id: string;
+  provider: string;
+  displayName: string;
+  baseUrl?: string | null;
+  serverMetadata?: { websiteUrl?: string; iconUrl?: string } | null;
+  defaultBoundary: 'private' | 'external';
+  effectiveBoundary: 'private' | 'external';
+  userOverride: 'private' | 'external' | null;
+  lockedHighImpact: boolean;
+  provenance: 'glassgate_verified' | 'organization_pack' | 'owner_override' | 'unknown';
+  verifiedEndpoint: boolean;
+  mixedSummary: string | null;
+}
 
 export interface AgentPermissionRuleItem {
   id: string;
@@ -140,6 +157,7 @@ export interface AgentPermissionRuleItem {
   access_mode: 'read' | 'propose' | 'write';
   effect: 'allow' | 'deny';
   duration_kind: 'lease' | 'persistent';
+  remaining_uses?: number | null;
   security_epoch: number | string;
   source_approval_id?: string | null;
   expires_at?: string | null;

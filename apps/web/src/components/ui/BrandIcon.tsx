@@ -103,7 +103,7 @@ const CONNECTOR_BRANDS: Record<string, { name: string; domain?: string; simpleIc
   context7: { name: 'Context7', domain: 'context7.com' },
   filesystem: { name: 'Files', domain: 'apple.com' },
   git: { name: 'Git', domain: 'git-scm.com', simpleIconSlug: 'git' },
-  remote_mcp: { name: 'Custom App', domain: 'modelcontextprotocol.io' },
+  remote_mcp: { name: 'Custom App' },
 };
 
 const DOMAIN_ICON_OVERRIDES: Record<string, string> = {
@@ -134,6 +134,20 @@ export function getConnectorBrand(provider: string): {
   return CONNECTOR_BRANDS[key] ?? CONNECTOR_BRANDS[provider] ?? { name: provider };
 }
 
+export function extractBrandDomainFromUrl(urlCandidate?: string | null): string | undefined {
+  if (!urlCandidate) return undefined;
+  try {
+    const parsed = new URL(urlCandidate);
+    const host = parsed.hostname.replace(/^(mcp|api|app|docs)\./i, '').toLowerCase();
+    if (!host || host === 'localhost' || /^\d+(?:\.\d+){3}$/.test(host) || !host.includes('.')) {
+      return undefined;
+    }
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveConnectionBrand(
   conn: {
     provider: string;
@@ -147,18 +161,10 @@ export function resolveConnectionBrand(
   iconUrl?: string;
 } {
   const brand = getConnectorBrand(conn.provider);
-  let domain = override?.domain ?? brand.domain;
-  if (!domain) {
-    const urlCandidate = conn.server_metadata?.websiteUrl || conn.base_url;
-    if (urlCandidate) {
-      try {
-        const host = new URL(urlCandidate).hostname.replace(/^(mcp|api|app|docs)\./i, '');
-        if (host.includes('.')) domain = host;
-      } catch {
-        // ignore invalid url
-      }
-    }
-  }
+  const domain =
+    override?.domain ??
+    brand.domain ??
+    extractBrandDomainFromUrl(conn.server_metadata?.websiteUrl || conn.base_url);
   const simpleIconSlug = override?.simpleIconSlug ?? brand.simpleIconSlug;
   const rawServerIcon = conn.server_metadata?.iconUrl;
   const safeServerIcon =
