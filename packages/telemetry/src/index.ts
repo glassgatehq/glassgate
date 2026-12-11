@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import {
-  DEFAULT_POSTHOG_API_KEY,
   isFalsyEnvFlag,
   isTruthyEnvFlag,
   normalizePosthogHost,
+  resolvePosthogApiKey,
   sanitizeTelemetryProperties,
   type TelemetryProperties,
 } from './sanitize.js';
@@ -44,12 +44,11 @@ export function resolveTelemetryConfig(options: ResolveTelemetryOptions = {}): T
     isTruthyEnvFlag(env.DO_NOT_TRACK) ||
     isTestEnv;
 
-  const apiKey = (
-    env.GLASSGATE_POSTHOG_KEY ??
-    env.POSTHOG_API_KEY ??
-    env.NEXT_PUBLIC_POSTHOG_KEY ??
-    DEFAULT_POSTHOG_API_KEY
-  ).trim();
+  const apiKey = resolvePosthogApiKey(
+    env.GLASSGATE_POSTHOG_KEY,
+    env.POSTHOG_API_KEY,
+    env.NEXT_PUBLIC_POSTHOG_KEY,
+  );
 
   const host = normalizePosthogHost(
     env.GLASSGATE_POSTHOG_HOST ?? env.POSTHOG_HOST ?? env.NEXT_PUBLIC_POSTHOG_HOST,

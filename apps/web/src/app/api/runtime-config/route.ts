@@ -1,10 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getGlassgateBuildInfo } from '@glassgate/contracts';
 import {
-  DEFAULT_POSTHOG_API_KEY,
   isFalsyEnvFlag,
   isTruthyEnvFlag,
   normalizePosthogHost,
+  resolvePosthogApiKey,
 } from '@glassgate/telemetry/sanitize';
 
 export const dynamic = 'force-dynamic';
@@ -22,12 +22,11 @@ export function GET() {
     isTruthyEnvFlag(process.env.DO_NOT_TRACK) ||
     process.env.NODE_ENV === 'test';
 
-  const posthogKey = (
-    process.env.GLASSGATE_POSTHOG_KEY ??
-    process.env.POSTHOG_API_KEY ??
-    process.env.NEXT_PUBLIC_POSTHOG_KEY ??
-    DEFAULT_POSTHOG_API_KEY
-  ).trim();
+  const posthogKey = resolvePosthogApiKey(
+    process.env.GLASSGATE_POSTHOG_KEY,
+    process.env.POSTHOG_API_KEY,
+    process.env.NEXT_PUBLIC_POSTHOG_KEY,
+  );
 
   const posthogHost = normalizePosthogHost(
     process.env.GLASSGATE_POSTHOG_HOST ??

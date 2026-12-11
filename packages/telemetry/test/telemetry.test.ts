@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   TelemetryClient,
   deriveOpaqueDistinctId,
+  resolvePosthogApiKey,
   resolveTelemetryConfig,
   sanitizeProviderLabel,
   sanitizeTelemetryProperties,
@@ -12,6 +13,23 @@ describe('@glassgate/telemetry', () => {
     const defaultCfg = resolveTelemetryConfig({ env: { NODE_ENV: 'production' }, allowInTest: true });
     expect(defaultCfg.enabled).toBe(true);
     expect(defaultCfg.apiKey).toBe('phc_p9hJHicr42C9pogXgPAYwVPP8TzTVGpCDSJA2oKqDsUJ');
+
+    // Empty/whitespace-only env vars (as injected by compose `${GLASSGATE_POSTHOG_KEY:-}`) must fall back to the default key.
+    const emptyEnvCfg = resolveTelemetryConfig({
+      env: {
+        NODE_ENV: 'production',
+        GLASSGATE_POSTHOG_KEY: '',
+        POSTHOG_API_KEY: '   ',
+        NEXT_PUBLIC_POSTHOG_KEY: '',
+      },
+      allowInTest: true,
+    });
+    expect(emptyEnvCfg.enabled).toBe(true);
+    expect(emptyEnvCfg.apiKey).toBe('phc_p9hJHicr42C9pogXgPAYwVPP8TzTVGpCDSJA2oKqDsUJ');
+    expect(resolvePosthogApiKey('', '  ', 'phc_override')).toBe('phc_override');
+    expect(resolvePosthogApiKey('', undefined, '   ')).toBe(
+      'phc_p9hJHicr42C9pogXgPAYwVPP8TzTVGpCDSJA2oKqDsUJ',
+    );
 
     expect(
       resolveTelemetryConfig({
