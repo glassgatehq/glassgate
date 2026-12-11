@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
-export const UuidSchema = z.string().uuid();
+// Use z.guid() so Zod v4 preserves Zod v3 / PostgreSQL `uuid` acceptance (including
+// non-RFC-9562 test/legacy UUIDs from older clients) while still emitting format: "uuid".
+export const UuidSchema = z.guid();
 export const IsoTimestampSchema = z.string().datetime({ offset: true });
 
 export const PolicyEffectSchema = z.enum(['allow', 'require_approval', 'deny']);
@@ -339,7 +341,7 @@ export const ApiErrorSchema = z.object({
   code: z.string(),
   message: z.string(),
   requestId: z.string(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
@@ -537,7 +539,7 @@ export const FirewallEvaluateRequestSchema = z.object({
     tool: z.string().min(1).max(160),
     accessMode: z.enum(['read', 'write']).default('write'),
     destination: z.string().max(255).optional(),
-    arguments: z.record(z.unknown()).default({}),
+    arguments: z.record(z.string(), z.unknown()).default({}),
     description: z.string().max(2000).optional(),
     annotations: z
       .object({
@@ -836,7 +838,7 @@ export const ConnectionSummarySchema = z.object({
   allowed_scopes: z.array(z.string()),
   allowed_resources: z.array(z.string()),
   upstream_revocation_status: z.string().nullable().optional(),
-  server_metadata: z.record(z.unknown()).optional(),
+  server_metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string(),
   credential_ref_id: UuidSchema.nullable().optional(),
   credential_kind: CredentialKindSchema.nullable().optional(),
@@ -861,14 +863,14 @@ export type DiscoverGateway = z.infer<typeof DiscoverGatewaySchema>;
 
 export const DiscoverGatewayResponseSchema = z.object({
   gatewayId: z.string(),
-  tools: z.array(z.record(z.unknown())),
-  resources: z.array(z.record(z.unknown())),
-  resourceTemplates: z.array(z.record(z.unknown())),
-  prompts: z.array(z.record(z.unknown())),
-  serverInfo: z.record(z.unknown()).optional(),
+  tools: z.array(z.record(z.string(), z.unknown())),
+  resources: z.array(z.record(z.string(), z.unknown())),
+  resourceTemplates: z.array(z.record(z.string(), z.unknown())),
+  prompts: z.array(z.record(z.string(), z.unknown())),
+  serverInfo: z.record(z.string(), z.unknown()).optional(),
   firewallScan: z.object({
     clean: z.boolean(),
-    findings: z.array(z.record(z.unknown())),
+    findings: z.array(z.record(z.string(), z.unknown())),
   }),
 });
 
@@ -945,7 +947,7 @@ export const ApproveApprovalResponseSchema = z.object({
   status: z.literal('approved'),
   grantMode: GrantModeSchema,
   ruleId: UuidSchema.nullable().optional(),
-  execution: z.record(z.unknown()),
+  execution: z.record(z.string(), z.unknown()),
 });
 
 export const RecoverExpiredReadLeaseResponseSchema = z.object({

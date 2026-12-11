@@ -32,7 +32,7 @@ import {
   validateOutboundUrl,
 } from '@glassgate/integrations';
 import { TelemetryClient, resolveTelemetryConfig } from '@glassgate/telemetry';
-import { getGlassgateBuildInfo } from '@glassgate/contracts';
+import { UuidSchema, getGlassgateBuildInfo } from '@glassgate/contracts';
 
 /**
  * Hardcoded allowlist of upstream OAuth client-secret env vars mapped to their
@@ -475,8 +475,8 @@ export function buildExecutorApp(options?: {
       });
     }
     const body = z.object({
-      workspaceId: z.string().uuid(),
-      credentialRefId: z.string().uuid(),
+      workspaceId: UuidSchema,
+      credentialRefId: UuidSchema,
       plaintext: z.string().min(1),
       allowedHosts: z.array(z.string().min(1)).optional(),
     }).parse(req.body);
@@ -534,7 +534,7 @@ export function buildExecutorApp(options?: {
       });
     }
     const body = z.object({
-      workspaceId: z.string().uuid(),
+      workspaceId: UuidSchema,
       force: z.boolean().optional(),
     }).parse(req.body);
 
@@ -727,8 +727,8 @@ export function buildExecutorApp(options?: {
       });
     }
     const body = z.object({
-      workspaceId: z.string().uuid(),
-      oauthAppId: z.string().uuid(),
+      workspaceId: UuidSchema,
+      oauthAppId: UuidSchema,
       clientSecret: z.string().min(1),
       allowedHosts: z.array(z.string().min(1)).min(1),
     }).parse(req.body);
@@ -791,7 +791,7 @@ export function buildExecutorApp(options?: {
       });
     }
     const body = z.object({
-      workspaceId: z.string().uuid(),
+      workspaceId: UuidSchema,
       provider: z.enum(['cloudflare_clef', 'typesafe_jev']),
       plaintext: z.string().min(4).max(4096),
     }).parse(req.body);
@@ -840,7 +840,7 @@ export function buildExecutorApp(options?: {
 
   app.post('/internal/firewall/delete-provider-secret', async (req) => {
     const body = z.object({
-      workspaceId: z.string().uuid(),
+      workspaceId: UuidSchema,
       provider: z.enum(['cloudflare_clef', 'typesafe_jev']),
     }).parse(req.body);
 
@@ -862,7 +862,7 @@ export function buildExecutorApp(options?: {
       });
     }
     const body = z.object({
-      workspaceId: z.string().uuid(),
+      workspaceId: UuidSchema,
       provider: z.enum(['cloudflare_clef', 'typesafe_jev']),
       cloudflareAccountId: z.string().min(4).max(128).optional(),
       cloudflareModel: z.string().min(3).max(120).optional(),
@@ -1037,9 +1037,9 @@ export function buildExecutorApp(options?: {
       });
     }
     const body = z.object({
-      workspaceId: z.string().uuid(),
-      credentialRefId: z.string().uuid(),
-      oauthAppId: z.string().uuid().optional(),
+      workspaceId: UuidSchema,
+      credentialRefId: UuidSchema,
+      oauthAppId: UuidSchema.optional(),
       provider: z.string().min(1).optional(),
       tokenEndpoint: z.string().url(),
       code: z.string().min(1),
@@ -1371,10 +1371,10 @@ export function buildExecutorApp(options?: {
 
   app.post('/internal/execute/github', async (req, reply) => {
     const body = z.object({
-      workspaceId: z.string().uuid(),
-      grantId: z.string().uuid(),
+      workspaceId: UuidSchema,
+      grantId: UuidSchema,
       operationDigest: z.string().min(32),
-      credentialRefId: z.string().uuid().optional(),
+      credentialRefId: UuidSchema.optional(),
       action: z.enum(['github.repo.read', 'github.issue.create']),
       repo: z.string(),
       path: z.string().optional(),
@@ -1413,13 +1413,13 @@ export function buildExecutorApp(options?: {
 
   app.post('/internal/execute/mcp-tool', async (req, reply) => {
     const body = z.object({
-      workspaceId: z.string().uuid(),
-      connectionId: z.string().uuid(),
+      workspaceId: UuidSchema,
+      connectionId: UuidSchema,
       mcpUrl: z.string().url(),
       toolName: z.string().min(1),
-      args: z.record(z.unknown()).default({}),
-      credentialRefId: z.string().uuid().optional(),
-      grantId: z.string().uuid().optional(),
+      args: z.record(z.string(), z.unknown()).default({}),
+      credentialRefId: UuidSchema.optional(),
+      grantId: UuidSchema.optional(),
       operationDigest: z.string().min(32).optional(),
       traceId: z.string().optional(),
       allowInsecureLocal: z.boolean().optional(),
@@ -1427,7 +1427,7 @@ export function buildExecutorApp(options?: {
       elicitationContinuation: z
         .object({
           requestState: z.unknown().optional(),
-          inputResponses: z.record(z.unknown()).optional(),
+          inputResponses: z.record(z.string(), z.unknown()).optional(),
         })
         .optional(),
     }).parse(req.body);
@@ -1587,10 +1587,10 @@ export function buildExecutorApp(options?: {
 
   app.post('/internal/execute/mcp-discover', async (req, reply) => {
     const body = z.object({
-      workspaceId: z.string().uuid(),
-      connectionId: z.string().uuid(),
+      workspaceId: UuidSchema,
+      connectionId: UuidSchema,
       mcpUrl: z.string().url(),
-      credentialRefId: z.string().uuid().optional(),
+      credentialRefId: UuidSchema.optional(),
       traceId: z.string().optional(),
       allowInsecureLocal: z.boolean().optional(),
     }).parse(req.body);
@@ -1664,11 +1664,11 @@ export function buildExecutorApp(options?: {
   app.post('/internal/execute/mcp-resource', async (req, reply) => {
     const body = z
       .object({
-        workspaceId: z.string().uuid(),
-        connectionId: z.string().uuid(),
+        workspaceId: UuidSchema,
+        connectionId: UuidSchema,
         mcpUrl: z.string().url(),
         uri: z.string().min(1),
-        credentialRefId: z.string().uuid().optional(),
+        credentialRefId: UuidSchema.optional(),
         traceId: z.string().optional(),
         allowInsecureLocal: z.boolean().optional(),
       })
@@ -1737,12 +1737,12 @@ export function buildExecutorApp(options?: {
   app.post('/internal/execute/mcp-prompt', async (req, reply) => {
     const body = z
       .object({
-        workspaceId: z.string().uuid(),
-        connectionId: z.string().uuid(),
+        workspaceId: UuidSchema,
+        connectionId: UuidSchema,
         mcpUrl: z.string().url(),
         promptName: z.string().min(1),
-        args: z.record(z.string()).default({}),
-        credentialRefId: z.string().uuid().optional(),
+        args: z.record(z.string(), z.string()).default({}),
+        credentialRefId: UuidSchema.optional(),
         traceId: z.string().optional(),
         allowInsecureLocal: z.boolean().optional(),
       })
