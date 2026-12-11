@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Connected Apps Catalog Alignment (`apps/web`):** Removed 9 unbacked placeholder entries (`filesystem`, `playwright`, `firecrawl`, `brave_search`, `postgres`, `dbt`, `snowflake`, `bigquery`, `datadog`) from `ConnectionsView` so the Connected Apps directory matches the backend `CONNECTOR_CATALOG` (`@glassgate/integrations`) 1-to-1.
+- **PostHog Default MCP URL (`@glassgate/integrations`):** Updated the PostHog connector catalog `defaultMcpUrl` to `https://mcp.posthog.com/mcp?mode=tools` so PostHog exposes individual MCP tools instead of its single CLI-mode `exec` tool, enabling per-tool read/write classification, approvals, and firewall rules.
 
 ## [0.1.3] - 2026-12-11
 
