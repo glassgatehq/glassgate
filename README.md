@@ -31,7 +31,7 @@
   <a href="https://glassgate.org">Website</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#see-it-in-action">Screenshots</a> ·
-  <a href="./ARCHITECTURE.md">Architecture</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="./SECURITY.md">Security</a> ·
   <a href="#documentation">Docs</a>
 </p>
@@ -50,20 +50,15 @@
 
 ## Why Glassgate
 
-Every new AI assistant asks you to copy API keys again, rebuild context inside another vendor silo, and accept all-or-nothing permissions. **The AI you use will change. Your digital life shouldn't have to.**
+Every new AI assistant asks you to copy API keys again, rebuild context in another vendor silo, and accept all-or-nothing permissions. **The AI you use will change. Your digital life shouldn't have to.**
 
-Glassgate is a self-hosted control plane for AI clients and agents — **not a model proxy**. Ordinary chats stay directly between you and your AI provider; Glassgate only mediates explicit MCP tool calls and memory operations.
+Glassgate is a self-hosted control plane for AI clients and agents — **not a model proxy**. Ordinary chats stay directly with your AI provider; Glassgate only mediates explicit MCP tool calls and memory operations.
 
-<p align="center">
-  <img src="./docs/assets/how-it-works-sketch.jpg" alt="Glassgate Overview — Your AI tools on the left, Glassgate in the middle, your apps, keys, notes, and memory on the right" width="680" />
-</p>
-
-- **Connect once, use with any AI:** Wire apps and remote MCP servers once, then connect **ChatGPT, Claude, OpenCode, Cursor, Codex CLI, VS Code, Grok, Gemini, JetBrains**, or any Streamable HTTP MCP client via OAuth 2.1 + PKCE or bearer token ([setup guide](./docs/integrations/mcp-clients-and-connectors.md)).
-- **Per-AI profiles & human approvals:** Run scoped reads automatically while sensitive writes pause for explicit approval in the Web Cockpit or native macOS/iOS companions (*Experimental*).
-- **Isolated credentials:** Upstream tokens and OAuth secrets are envelope-encrypted (`AES-256-GCM`) and unwrapped only inside the isolated `apps/executor` process into host-pinned `SecretHandle`s — never exposed to `apps/api`, `apps/web`, or AI models.
-- **Defense-in-depth Tool Firewall:** Layer 0 obfuscation normalization, hidden HTML stripping, DLP/PII redaction, session taint escalation, verified app boundaries, and an optional local CPU ONNX sidecar (`apps/firewall`).
-- **Portable Memory Vaults & Skills:** Organize memory into server-enforced vaults (`read`, `propose`, `write`, or `stateless`), share inert `SKILL.md` playbooks, and export anytime to `JSON` or `Markdown`.
-- **Strong isolation & instant lockdown:** PostgreSQL 17+ `FORCE ROW LEVEL SECURITY`, zero-data-retention activity receipts by default, and one-click global lockdown (`security_epoch`).
+- **Connect once, switch AI freely:** Wire your apps and remote MCP servers once, then connect **ChatGPT, Claude, OpenCode, Cursor, Codex CLI, VS Code, Grok, Gemini, JetBrains**, or any Streamable HTTP MCP client ([setup guide](./docs/integrations/mcp-clients-and-connectors.md)).
+- **Per-AI profiles & human approvals:** Let scoped reads run automatically while sensitive writes pause for approval in the Web Cockpit or native macOS/iOS companions (*Experimental*).
+- **Isolated credentials:** Upstream API keys and OAuth secrets stay encrypted in an isolated executor and are never exposed to the web UI, API gateway, or AI models.
+- **Tool Firewall & instant lockdown:** Defense-in-depth filtering for hidden prompt injections, leaked secrets/PII, and untrusted sessions — plus one-click global pause for all AI access.
+- **Portable Memory Vaults & Skills:** Share scoped memory and inert `SKILL.md` playbooks across assistants, and export anytime to `JSON` or `Markdown`.
 
 ---
 
@@ -71,7 +66,7 @@ Glassgate is a self-hosted control plane for AI clients and agents — **not a m
 
 ### Self-Host with Docker (Recommended)
 
-Pulls prebuilt `amd64`/`arm64` images from GHCR — no `git clone` or local build needed:
+Pulls prebuilt `amd64`/`arm64` images from GHCR — no `git clone` or local build required:
 
 ```bash
 # Local (opens at http://localhost:3000):
@@ -82,9 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/glassgatehq/glassgate/main/scripts/
   --domain glassgate.example.com --email you@example.com
 ```
 
-Open `http://localhost:3000` (or your domain) to register with a WebAuthn Passkey, then point your MCP clients to `http://localhost:4000/mcp` (or `https://glassgate.example.com/mcp`).
-
-> Want Docker Compose directly, local source builds, Tailscale Serve, or a custom reverse proxy? See [`docs/self-hosting/deployment.md`](./docs/self-hosting/deployment.md).
+Open `http://localhost:3000` (or your domain) to register with a passkey, then connect MCP clients to `http://localhost:4000/mcp` (or `https://glassgate.example.com/mcp`). See [`docs/self-hosting/deployment.md`](./docs/self-hosting/deployment.md) for Docker Compose, local builds, Tailscale, and reverse-proxy setups.
 
 ### Local Development
 
@@ -96,7 +89,7 @@ pnpm install
 make dev          # Postgres, migrations & hot-reload stack (web :3100, api :4100)
 ```
 
-Run `make db-seed` for a synthetic demo workspace, `make check` for typecheck/tests/hygiene, `make test-security` for the RLS security suite, or `make help` for all targets. See [`docs/getting-started/quickstart.md`](./docs/getting-started/quickstart.md) for the full walkthrough.
+Run `make db-seed` for a demo workspace, `make check` / `make test-security` to verify locally, or `make help` for all targets. Full walkthrough in [`docs/getting-started/quickstart.md`](./docs/getting-started/quickstart.md).
 
 ---
 
@@ -159,12 +152,43 @@ Run `make db-seed` for a synthetic demo workspace, `make check` for typecheck/te
 
 ---
 
-## Status & Privacy
+## Architecture
 
-- **Shipped:** Streamable HTTP `/mcp` gateway (OAuth 2.1 + PKCE + DCR), Spaces with PostgreSQL `FORCE RLS`, Profiles & deterministic default-deny policy engine, isolated Executor (`SecretHandle` + SSRF guard), durable approvals & lockdown, Tool Firewall (heuristics, DLP, taint tracking, optional CPU ONNX sidecar), Memory Vaults & inert `SKILL.md` skills, WebAuthn/OIDC auth, and metadata-first receipts.
-- **Experimental:** Native SwiftUI macOS & iOS companions (`apps/macos`, `apps/ios`), opt-in BYOK System One NL firewall scoring.
-- **Planned:** A2A protocol routing and sandbox runners ([`ROADMAP.md`](./ROADMAP.md)).
-- **Privacy by default:** Zero-data-retention receipts record metadata only, never raw prompts or tool payloads. Optional metadata-only telemetry can be disabled via `GLASSGATE_TELEMETRY=false` or `DO_NOT_TRACK=1` ([`PRIVACY.md`](./PRIVACY.md)).
+```mermaid
+flowchart LR
+  subgraph Clients["AI Clients & Interfaces"]
+    AI["Any Personal AI, Coding Agent, or Bot\n(ChatGPT, Claude, OpenCode, Cursor, Grok, MCP)"]
+    Web["Web Cockpit\n(apps/web · Next.js 16)"]
+    iOS["iOS Companion\n(apps/ios · SwiftUI)"]
+    Mac["macOS Menu Bar\n(apps/macos · SwiftUI)"]
+  end
+
+  subgraph ControlPlane["Glassgate Control Plane"]
+    API["Control API & MCP Gateway\n(apps/api · Fastify)"]
+    DB[("PostgreSQL 17+\nFORCE RLS + Outbox")]
+    FW["Firewall Sidecar\n(apps/firewall · ONNX)"]
+    EX["Isolated Executor\n(apps/executor)\nRoot Key + SSRF Guard"]
+    WK["Outbox Worker\n(apps/worker)\nOpaque APNs + Retention"]
+  end
+
+  subgraph Upstream["Upstream Services"]
+    UP["Connected Apps &\nRemote MCP Servers"]
+  end
+
+  AI -->|"OAuth 2.1 + PKCE\nStreamable HTTP /mcp"| API
+  Web -->|"WebAuthn / OIDC + SSE"| API
+  iOS -->|"P-256 Biometric Proofs"| API
+  Mac -->|"P-256 Biometric Proofs + SSE"| API
+
+  API -->|"glassgate_app role"| DB
+  API -->|"internal_mesh HTTP"| FW
+  API -->|"internal_mesh HTTP"| EX
+  DB -->|"glassgate_worker role"| WK
+  EX -->|"glassgate_executor role"| DB
+  EX -->|"HTTPS + Host-Pinned SecretHandle"| UP
+```
+
+For trust boundaries, database isolation, and full request lifecycles, read [`ARCHITECTURE.md`](./ARCHITECTURE.md) and [`THREAT_MODEL.md`](./THREAT_MODEL.md). Native macOS/iOS companions and opt-in BYOK firewall scoring are currently **experimental**; A2A routing and sandbox runners are **planned** ([`ROADMAP.md`](./ROADMAP.md)). Activity receipts are metadata-only by default, and optional anonymous telemetry can be disabled via `GLASSGATE_TELEMETRY=false` or `DO_NOT_TRACK=1` ([`PRIVACY.md`](./PRIVACY.md)).
 
 ---
 
