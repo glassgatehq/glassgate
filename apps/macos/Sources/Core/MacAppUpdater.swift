@@ -625,7 +625,7 @@ public final class MacAppUpdater: ObservableObject {
         feedURLString: String? = nil
     ) {
         self.currentVersionString = currentVersionString
-        self.currentVersion = GlassgateSemVer(currentVersionString) ?? GlassgateSemVer("0.1.3")!
+        self.currentVersion = GlassgateSemVer(currentVersionString) ?? GlassgateSemVer("0.2.0")!
 
         let envFeed = ProcessInfo.processInfo.environment["GLASSGATE_UPDATE_FEED_URL"]
         let resolvedFeedStr = (feedURLString ?? envFeed ?? Self.defaultFeedURLString).trimmingCharacters(in: .whitespacesAndNewlines)

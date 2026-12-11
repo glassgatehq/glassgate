@@ -8,7 +8,7 @@
  */
 
 export const TELEMETRY_LIB_NAME = 'glassgate-telemetry';
-export const TELEMETRY_LIB_VERSION = '0.1.3';
+export const TELEMETRY_LIB_VERSION = '0.2.0';
 export const DEFAULT_POSTHOG_HOST = 'https://eu.i.posthog.com';
 
 /**

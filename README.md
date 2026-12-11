@@ -36,7 +36,7 @@
   <a href="#documentation">Docs</a>
 </p>
 
-> **Status:** `v0.1.3` — Self-hostable alpha (`AGPL-3.0-only`). Not yet independently security-audited for public multi-tenant SaaS. See [`SECURITY.md`](./SECURITY.md) and [`THREAT_MODEL.md`](./THREAT_MODEL.md).
+> **Status:** `v0.2.0` — Self-hostable alpha (`AGPL-3.0-only`). Not yet independently security-audited for public multi-tenant SaaS. See [`SECURITY.md`](./SECURITY.md) and [`THREAT_MODEL.md`](./THREAT_MODEL.md).
 
 <p align="center">
   <picture>

@@ -6,16 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Added
-- **Call-Count Permission Leases, Connection Trust Approvals & Custom MCP Icons:**
+- **Call-Count Permission Leases, Connection Trust Approvals & Custom MCP Icons (`#42`):**
   - Added `lease_calls_5` (allow next 5 calls with atomic use countdown) and `trust_connection` approval grant modes across `@glassgate/contracts`, `@glassgate/approvals`, `@glassgate/firewall`, `apps/api`, `apps/web`, `apps/macos`, and `apps/ios`, backed by additive migration `0029_permission_rule_call_leases.sql` (`agent_permission_rules.remaining_uses`).
   - Improved custom MCP icon discovery (`@glassgate/integrations`) with safe HTTPS relative URL resolution, SVG/PNG preference, and OAuth callback/cockpit favicon fallbacks (`apps/api`, `apps/web`).
-  - Added `docs/getting-started/permissions-and-firewall.md` explaining the two-gate Security Profile + Tool Firewall model and upgraded Overview, Approvals, and Connections UI.
+  - Added [`docs/getting-started/permissions-and-firewall.md`](docs/getting-started/permissions-and-firewall.md) explaining the two-gate Security Profile + Tool Firewall model and upgraded Overview, Approvals, and Connections UI.
 
 ### Fixed
-- **Anonymous Usage Telemetry default key fallback:** Fixed `resolveTelemetryConfig()` in `@glassgate/telemetry` and `/api/runtime-config` in `apps/web` treating empty-string `GLASSGATE_POSTHOG_KEY=""` values injected by Docker Compose (`${GLASSGATE_POSTHOG_KEY:-}`) as an explicit key instead of falling back to the built-in OSS PostHog key unless opted out.
-- **Connected Apps Catalog Alignment (`apps/web`):** Removed 9 unbacked placeholder entries (`filesystem`, `playwright`, `firecrawl`, `brave_search`, `postgres`, `dbt`, `snowflake`, `bigquery`, `datadog`) from `ConnectionsView` so the Connected Apps directory matches the backend `CONNECTOR_CATALOG` (`@glassgate/integrations`) 1-to-1.
-- **PostHog Default MCP URL (`@glassgate/integrations`):** Updated the PostHog connector catalog `defaultMcpUrl` to `https://mcp.posthog.com/mcp?mode=tools` so PostHog exposes individual MCP tools instead of its single CLI-mode `exec` tool, enabling per-tool read/write classification, approvals, and firewall rules.
+- **PostHog Default MCP URL (`#40`):** Updated the PostHog connector catalog `defaultMcpUrl` (`@glassgate/integrations`) to `https://mcp.posthog.com/mcp?mode=tools` so PostHog exposes individual MCP tools instead of its single CLI-mode `exec` tool, enabling per-tool read/write classification, approvals, and firewall rules.
+- **Connected Apps Catalog Alignment (`#39`):** Removed 9 unbacked placeholder entries (`filesystem`, `playwright`, `firecrawl`, `brave_search`, `postgres`, `dbt`, `snowflake`, `bigquery`, `datadog`) from `ConnectionsView` (`apps/web`) so the Connected Apps directory matches the backend `CONNECTOR_CATALOG` (`@glassgate/integrations`) 1-to-1.
+- **Anonymous Usage Telemetry Default Key Fallback (`#41`):** Fixed `resolveTelemetryConfig()` in `@glassgate/telemetry` and `/api/runtime-config` in `apps/web` treating empty-string `GLASSGATE_POSTHOG_KEY=""` values injected by Docker Compose (`${GLASSGATE_POSTHOG_KEY:-}`) as an explicit key instead of falling back to the built-in OSS PostHog key unless opted out.
+
+### Upgrade Notes
+- **Forward-only database migration (`0029_permission_rule_call_leases.sql`):** Adds nullable `remaining_uses` (`CHECK (remaining_uses IS NULL OR remaining_uses >= 0)`) to `agent_permission_rules`. Docker Compose runs `migrate` automatically on startup; take an encrypted backup (`scripts/backup-restore.sh`) before upgrading.
+- **Existing PostHog connections:** Connections created before `0.2.0` retain their saved `https://mcp.posthog.com/mcp` URL. Disconnect and reconnect PostHog after upgrading to switch existing connections to `https://mcp.posthog.com/mcp?mode=tools`.
+- **Backward compatible:** Existing macOS, iOS, Web, and MCP clients continue working without modification.
 
 ## [0.1.3] - 2026-12-11
 
