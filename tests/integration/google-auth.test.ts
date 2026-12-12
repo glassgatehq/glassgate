@@ -588,7 +588,7 @@ describe('Google Web Sign-In / Sign-Up (OIDC + PKCE + CSRF + Linking)', () => {
       turnstileFetchImpl: async (_url, init) => {
         const parsed = JSON.parse(String(init?.body ?? '{}')) as { response?: string };
         if (parsed.response === 'valid-google-signup-turnstile') {
-          return new Response(JSON.stringify({ success: true, action: 'signup' }), {
+          return new Response(JSON.stringify({ success: true, action: 'signup', hostname: 'localhost' }), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });

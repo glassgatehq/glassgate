@@ -37,8 +37,31 @@ export interface ApiConfig {
   googleAuthFetchImpl?: typeof fetch;
   tlsSpkiPins: string[];
   trustProxy: boolean | string | string[] | ((address: string, hop: number) => boolean);
+  trustCfConnectingIp: boolean;
   telemetry?: TelemetryClient;
   telemetryDisabled?: boolean;
+}
+
+/**
+ * Resolves the effective client IP for rate limiting and Turnstile verification.
+ * Only honors `CF-Connecting-IP` when `GLASSGATE_TRUST_CF_CONNECTING_IP=true`
+ * (must only be enabled when origin ingress is strictly restricted to Cloudflare
+ * via Cloudflare Tunnel, Cloudflare IP allowlists, or Authenticated Origin Pulls).
+ */
+export function resolveClientIp(
+  req: { ip: string; headers: Record<string, string | string[] | undefined> },
+  config: Pick<ApiConfig, 'trustCfConnectingIp'>,
+): string {
+  if (config.trustCfConnectingIp) {
+    const rawHeader = req.headers['cf-connecting-ip'];
+    if (typeof rawHeader === 'string') {
+      const candidate = rawHeader.trim().replace(/^\[|\]$/g, '');
+      if (candidate && net.isIP(candidate) !== 0) {
+        return candidate;
+      }
+    }
+  }
+  return req.ip;
 }
 
 export function parseTrustProxy(
@@ -258,6 +281,8 @@ export function loadConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
     googleAuthFetchImpl: overrides.googleAuthFetchImpl,
     tlsSpkiPins: overrides.tlsSpkiPins ?? rawTlsSpkiPins,
     trustProxy: overrides.trustProxy ?? parseTrustProxy(process.env.GLASSGATE_TRUST_PROXY),
+    trustCfConnectingIp:
+      overrides.trustCfConnectingIp ?? isTruthyEnvFlag(process.env.GLASSGATE_TRUST_CF_CONNECTING_IP),
     telemetry: overrides.telemetry,
     telemetryDisabled: overrides.telemetryDisabled,
   };

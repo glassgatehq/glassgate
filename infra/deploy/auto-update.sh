@@ -9,7 +9,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="${GLASSGATE_DEPLOY_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 LOCK_FILE="${GLASSGATE_AUTODEPLOY_LOCK:-/tmp/glassgate-autoupdate.lock}"
-COMPOSE_FILES=(-f compose.yaml -f compose.ghcr.yaml -f compose.traefik.yaml)
 
 cd "${REPO_DIR}"
 
@@ -25,6 +24,28 @@ if [[ -f .env ]]; then
   source .env
   set +a
 fi
+
+EDGE_MODE="${GLASSGATE_EDGE_MODE:-}"
+if [[ -z "${EDGE_MODE}" ]]; then
+  if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" && -f compose.tunnel.yaml ]]; then
+    EDGE_MODE="tunnel"
+  else
+    EDGE_MODE="traefik"
+  fi
+fi
+
+case "${EDGE_MODE}" in
+  tunnel)
+    COMPOSE_FILES=(-f compose.yaml -f compose.ghcr.yaml -f compose.tunnel.yaml)
+    ;;
+  traefik)
+    COMPOSE_FILES=(-f compose.yaml -f compose.ghcr.yaml -f compose.traefik.yaml)
+    ;;
+  *)
+    echo "Error: Unsupported GLASSGATE_EDGE_MODE='${EDGE_MODE}' (expected 'tunnel' or 'traefik')." >&2
+    exit 1
+    ;;
+esac
 
 REGISTRY="${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}"
 TAG="${GLASSGATE_IMAGE_TAG:-latest}"

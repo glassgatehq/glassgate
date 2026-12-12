@@ -61,9 +61,9 @@ We do not make blanket claims of complete security, zero-knowledge operation, en
 
 Before exposing a self-hosted Glassgate deployment to the internet:
 
-1. Terminate TLS at your reverse proxy (Caddy, Nginx, Traefik, Tailscale Serve, or cloud ingress) and never expose `postgres` (`5432`), `executor` (`4002`), or `firewall` (`8090`) publicly.
+1. Terminate TLS at your reverse proxy (Caddy, Nginx, Traefik, Tailscale Serve, Cloudflare Tunnel, or cloud ingress) and never expose `postgres` (`5432`), `executor` (`4002`), `firewall` (`8090`), or `/var/run/docker.sock` to internet-facing containers. If fronting with Cloudflare, lock origin ingress to Cloudflare Tunnel or Cloudflare IPs + Full (Strict) TLS + Authenticated Origin Pulls, and only then enable `GLASSGATE_TRUST_CF_CONNECTING_IP=true`.
 2. Keep `GLASSGATE_DEV_AUTH=false` and `NODE_ENV=production` in production (enforced by startup validation for non-loopback `GLASSGATE_PUBLIC_URL`).
-3. Generate unique high-entropy secrets (`openssl rand -hex 32`) for `GLASSGATE_ROOT_WRAPPING_KEY`, `GLASSGATE_EXECUTOR_AUTH_TOKEN`, and `POSTGRES_PASSWORD`; pass `GLASSGATE_ROOT_WRAPPING_KEY` **only** to `executor` (never `api`, `worker`, or `web`).
+3. Generate unique high-entropy secrets (`openssl rand -hex 32`) for `GLASSGATE_ROOT_WRAPPING_KEY`, `GLASSGATE_EXECUTOR_AUTH_TOKEN`, `POSTGRES_PASSWORD`, and dedicated runtime DB passwords (`GLASSGATE_DB_APP_PASSWORD`, `GLASSGATE_DB_EXECUTOR_PASSWORD`, `GLASSGATE_DB_WORKER_PASSWORD`); pass `GLASSGATE_ROOT_WRAPPING_KEY` **only** to `executor` (never `api`, `worker`, or `web`).
 4. Restrict instance signups via `GLASSGATE_ADMIN_EMAILS` or instance settings after initial owner enrollment.
 5. Verify encrypted database backups and restoration (`scripts/backup-restore.sh`) regularly.
 6. Vet any third-party remote MCP server before connecting it and review discovered tool schemas before approving them.

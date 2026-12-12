@@ -38,6 +38,7 @@ function buildContentSecurityPolicy(request: NextRequest, isHttps: boolean): str
     'https://us.i.posthog.com',
   ]);
 
+  const allowLoopbackConnect = isLoopbackHost(reqHost) || isDev;
   const envUrlCandidates = [
     process.env.GLASSGATE_API_URL,
     process.env.GLASSGATE_PUBLIC_URL,
@@ -50,7 +51,15 @@ function buildContentSecurityPolicy(request: NextRequest, isHttps: boolean): str
   ];
   for (const candidate of envUrlCandidates) {
     const origin = parseOrigin(candidate);
-    if (origin) connectOrigins.add(origin);
+    if (!origin) continue;
+    if (!allowLoopbackConnect) {
+      try {
+        if (isLoopbackHost(new URL(origin).hostname)) continue;
+      } catch {
+        continue;
+      }
+    }
+    connectOrigins.add(origin);
   }
 
   const rawDomain = (process.env.GLASSGATE_DOMAIN ?? '')

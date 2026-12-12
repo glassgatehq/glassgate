@@ -1,16 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero-downtime deployment using prebuilt GHCR images + Traefik + docker-rollout.
+# Zero-downtime deployment using prebuilt GHCR images + Traefik or Cloudflare Tunnel + docker-rollout.
 # Prerequisites on target VPS:
 #   1. Docker CE + Compose v2 plugin
 #   2. docker-rollout plugin: https://github.com/Wowu/docker-rollout
 #   3. `docker login ghcr.io` (if pulling from private GHCR packages)
-#   4. `.env` configured with GLASSGATE_ACME_EMAIL, GLASSGATE_IMAGE_REGISTRY,
-#      GLASSGATE_WEB_DOMAIN, GLASSGATE_API_DOMAIN, POSTGRES_PASSWORD,
-#      and GLASSGATE_ROOT_WRAPPING_KEY.
+#   4. `.env` configured with POSTGRES_PASSWORD, GLASSGATE_ROOT_WRAPPING_KEY,
+#      GLASSGATE_EXECUTOR_AUTH_TOKEN, and either CLOUDFLARE_TUNNEL_TOKEN (tunnel mode)
+#      or GLASSGATE_ACME_EMAIL / GLASSGATE_WEB_DOMAIN / GLASSGATE_API_DOMAIN (traefik mode).
 
-COMPOSE_FILES=(-f compose.yaml -f compose.ghcr.yaml -f compose.traefik.yaml)
+if [[ -f .env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+fi
+
+EDGE_MODE="${GLASSGATE_EDGE_MODE:-}"
+if [[ -z "${EDGE_MODE}" ]]; then
+  if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" && -f compose.tunnel.yaml ]]; then
+    EDGE_MODE="tunnel"
+  else
+    EDGE_MODE="traefik"
+  fi
+fi
+
+case "${EDGE_MODE}" in
+  tunnel)
+    COMPOSE_FILES=(-f compose.yaml -f compose.ghcr.yaml -f compose.tunnel.yaml)
+    EDGE_SERVICES=(postgres cloudflared)
+    ;;
+  traefik)
+    COMPOSE_FILES=(-f compose.yaml -f compose.ghcr.yaml -f compose.traefik.yaml)
+    EDGE_SERVICES=(postgres docker-socket-proxy traefik)
+    ;;
+  *)
+    echo "Error: Unsupported GLASSGATE_EDGE_MODE='${EDGE_MODE}' (expected 'tunnel' or 'traefik')." >&2
+    exit 1
+    ;;
+esac
 
 if ! docker rollout --help >/dev/null 2>&1; then
   echo "Error: docker-rollout plugin is required for zero-downtime swaps." >&2
@@ -18,11 +47,11 @@ if ! docker rollout --help >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Pulling latest images..."
+echo "==> Pulling latest images (edge mode: ${EDGE_MODE})..."
 docker compose "${COMPOSE_FILES[@]}" pull
 
-echo "==> Ensuring stateful/edge services (postgres, firewall, traefik) are running..."
-docker compose "${COMPOSE_FILES[@]}" up -d --no-recreate postgres traefik
+echo "==> Ensuring stateful/edge services (${EDGE_SERVICES[*]}, firewall) are running..."
+docker compose "${COMPOSE_FILES[@]}" up -d --no-recreate "${EDGE_SERVICES[@]}"
 docker compose "${COMPOSE_FILES[@]}" up -d --no-deps firewall
 
 echo "==> Waiting for postgres health..."

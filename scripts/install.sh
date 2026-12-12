@@ -109,6 +109,11 @@ POSTGRES_DB=glassgate
 POSTGRES_USER=glassgate_owner
 POSTGRES_PASSWORD=$(rand_hex 24)
 
+# Dedicated least-privilege runtime DB role passwords (never share POSTGRES_PASSWORD across roles)
+GLASSGATE_DB_APP_PASSWORD=$(rand_hex 24)
+GLASSGATE_DB_EXECUTOR_PASSWORD=$(rand_hex 24)
+GLASSGATE_DB_WORKER_PASSWORD=$(rand_hex 24)
+
 # Executor-only AES-256-GCM wrapping key — back up separately from PostgreSQL dumps
 GLASSGATE_ROOT_WRAPPING_KEY=$(rand_hex 32)
 # Shared API <-> Executor HMAC-SHA256 authentication token

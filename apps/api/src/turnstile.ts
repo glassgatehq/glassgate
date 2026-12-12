@@ -13,6 +13,7 @@ export async function verifyTurnstileToken(params: {
   token?: string | null;
   remoteIp?: string;
   expectedAction?: string;
+  expectedHostnames?: string[];
   fetchImpl?: typeof fetch;
 }): Promise<TurnstileVerificationResult> {
   const rawToken = typeof params.token === 'string' ? params.token.trim() : '';
@@ -53,6 +54,7 @@ export async function verifyTurnstileToken(params: {
     const data = (await res.json()) as {
       success?: boolean;
       action?: string;
+      hostname?: string;
       'error-codes'?: string[];
     };
     if (data.success !== true) {
@@ -63,17 +65,31 @@ export async function verifyTurnstileToken(params: {
         errorCodes: Array.isArray(data['error-codes']) ? data['error-codes'] : undefined,
       };
     }
-    if (
-      params.expectedAction &&
-      typeof data.action === 'string' &&
-      data.action.length > 0 &&
-      data.action !== params.expectedAction
-    ) {
-      return {
-        ok: false,
-        code: 'TURNSTILE_FAILED',
-        message: 'Security verification mismatch. Please refresh and try again.',
-      };
+    if (params.expectedAction) {
+      const actualAction = typeof data.action === 'string' ? data.action.trim() : '';
+      if (!actualAction || actualAction !== params.expectedAction) {
+        return {
+          ok: false,
+          code: 'TURNSTILE_FAILED',
+          message: 'Security verification mismatch. Please refresh and try again.',
+        };
+      }
+    }
+    const allowedHostnames = (params.expectedHostnames ?? [])
+      .map((h) => h.trim().replace(/^\[|\]$/g, '').toLowerCase())
+      .filter(Boolean);
+    if (allowedHostnames.length > 0) {
+      const actualHost =
+        typeof data.hostname === 'string'
+          ? data.hostname.trim().replace(/^\[|\]$/g, '').toLowerCase()
+          : '';
+      if (!actualHost || !allowedHostnames.includes(actualHost)) {
+        return {
+          ok: false,
+          code: 'TURNSTILE_FAILED',
+          message: 'Security verification origin mismatch. Please refresh and try again.',
+        };
+      }
     }
     return { ok: true };
   } catch {

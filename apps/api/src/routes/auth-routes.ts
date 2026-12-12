@@ -31,7 +31,7 @@ import {
 } from '@glassgate/integrations';
 import { ensureDefaultMemoryVaultInTx } from '@glassgate/memory';
 import { createNoopTelemetryClient, type TelemetryClient } from '@glassgate/telemetry';
-import { isIpHostname, normalizeRpId, type ApiConfig } from '../config.js';
+import { isIpHostname, normalizeRpId, resolveClientIp, type ApiConfig } from '../config.js';
 import { verifyTurnstileToken } from '../turnstile.js';
 import {
   authenticateHuman,
@@ -2485,6 +2485,21 @@ export function registerAuthRoutes(
     };
   }
 
+  const turnstileExpectedHostnames = (() => {
+    const hosts = new Set<string>();
+    try {
+      const webHost = new URL(config.webOrigin).hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+      if (webHost) {
+        hosts.add(webHost);
+        if (webHost === 'localhost') hosts.add('127.0.0.1');
+        else if (webHost === '127.0.0.1') hosts.add('localhost');
+      }
+    } catch {
+      // ignore invalid webOrigin
+    }
+    return Array.from(hosts);
+  })();
+
   async function enforceTurnstile(
     req: FastifyRequest,
     reply: FastifyReply,
@@ -2495,8 +2510,9 @@ export function registerAuthRoutes(
     const result = await verifyTurnstileToken({
       secretKey: config.turnstileSecretKey,
       token,
-      remoteIp: req.ip,
+      remoteIp: resolveClientIp(req, config),
       expectedAction,
+      expectedHostnames: turnstileExpectedHostnames,
       fetchImpl: config.turnstileFetchImpl,
     });
     if (!result.ok) {

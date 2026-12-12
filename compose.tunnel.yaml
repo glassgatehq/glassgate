@@ -1,0 +1,34 @@
+# Zero-open-port Cloudflare Tunnel edge ingress override for Docker Compose + `docker rollout`.
+# Do NOT combine with `--profile tls`, `--profile standalone-tls`, or `compose.traefik.yaml`.
+# Usage:
+#   Set CLOUDFLARE_TUNNEL_TOKEN in .env, then:
+#   docker compose -f compose.yaml -f compose.ghcr.yaml -f compose.tunnel.yaml up -d
+# Or with zero-downtime rollouts (`infra/deploy/deploy-zero-downtime.sh` and `auto-update.sh`
+# auto-select `tunnel` mode when CLOUDFLARE_TUNNEL_TOKEN is set, or set GLASSGATE_EDGE_MODE=tunnel).
+
+networks:
+  public_edge:
+    name: ${GLASSGATE_DOCKER_PUBLIC_NET:-glassgate_public_edge}
+
+services:
+  cloudflared:
+    image: ${GLASSGATE_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN is required}
+    networks:
+      - public_edge
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  api:
+    ports: !reset []
+
+  web:
+    ports: !reset []
