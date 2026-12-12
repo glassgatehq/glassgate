@@ -2301,6 +2301,7 @@ export function registerCoreRoutes(
 
     return {
       activeWorkspaceId,
+      webOrigin: config.webOrigin,
       security: {
         ...secState,
         instanceId: config.instanceId,
@@ -5804,6 +5805,7 @@ export function registerCoreRoutes(
       pairingToken,
       expiresAt,
       instanceUrl: resolvedInstanceUrl,
+      webOrigin: config.webOrigin,
       workspaceId: responseWorkspaceId,
       scope: isAccountScope ? 'account' : 'workspace',
       assignMode: resolvedAssignMode,
@@ -5976,6 +5978,7 @@ export function registerCoreRoutes(
       userDeviceId,
       workspaceId: primaryWorkspaceId,
       workspaceName: primaryWorkspaceName,
+      webOrigin: config.webOrigin,
       assignMode,
       assignedWorkspaces,
       deviceName: ch.device_name,

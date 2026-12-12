@@ -95,6 +95,10 @@ final class MacApprovalPopupController {
         })
     }
 
+    func hideImmediately() {
+        panel?.orderOut(nil)
+    }
+
     private func resizeAndPosition(_ panel: NSPanel) {
         guard let hosting = panel.contentView else { return }
         let fitting = hosting.fittingSize

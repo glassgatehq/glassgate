@@ -1970,6 +1970,9 @@ private struct MacDiagnosticsSheet: View {
                     }
 
                     LabeledContent("Server", value: store.friendlyServerHost)
+                    if let cockpitHost = store.friendlyWebCockpitHost {
+                        LabeledContent("Web Cockpit", value: cockpitHost)
+                    }
                     LabeledContent("Security Epoch", value: "\(store.securityEpoch)")
 
                     if store.isLoopbackServer {

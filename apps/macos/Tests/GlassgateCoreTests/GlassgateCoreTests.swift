@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import Darwin
 @testable import GlassgateCore
 
 final class GlassgateCoreTests: XCTestCase {
@@ -70,6 +71,121 @@ final class GlassgateCoreTests: XCTestCase {
             GlassgateURLs.webCockpitURL(from: "http://192.168.1.25:4100", path: "/devices")?.absoluteString,
             "http://192.168.1.25:3100/devices"
         )
+    }
+
+    func testServerReportedWebOriginValidationAndResolution() throws {
+        // Server-reported webOrigin takes precedence over heuristic api.* stripping
+        XCTAssertEqual(
+            GlassgateURLs.webCockpitURL(
+                from: "https://api.example.com",
+                webOrigin: "https://app.example.com/"
+            )?.absoluteString,
+            "https://app.example.com"
+        )
+        XCTAssertEqual(
+            GlassgateURLs.webCockpitURL(
+                from: "https://api.example.com",
+                webOrigin: "https://app.example.com/ignored/path?foo=1#bar",
+                path: "/devices"
+            )?.absoluteString,
+            "https://app.example.com/devices"
+        )
+        // Protocol-relative paths must never hijack the destination host
+        XCTAssertEqual(
+            GlassgateURLs.webCockpitURL(
+                from: "https://api.example.com",
+                webOrigin: "https://app.example.com",
+                path: "//evil.example/phish"
+            )?.absoluteString,
+            "https://app.example.com/evil.example/phish"
+        )
+
+        // Loopback HTTP web origins are allowed for local loopback servers (including IPv6)
+        XCTAssertEqual(
+            GlassgateURLs.normalizeWebOrigin("http://localhost:3000/dashboard", forApiURL: "http://localhost:4000"),
+            "http://localhost:3000"
+        )
+        XCTAssertEqual(
+            GlassgateURLs.normalizeWebOrigin("http://127.0.0.1:3100", forApiURL: "http://127.0.0.1:4100"),
+            "http://127.0.0.1:3100"
+        )
+        XCTAssertEqual(
+            GlassgateURLs.normalizeWebOrigin("http://[::1]:3000", forApiURL: "http://[::1]:4000"),
+            "http://[::1]:3000"
+        )
+
+        // Fail closed on unsafe schemes, userinfo, non-loopback HTTP, or HTTP downgrade from HTTPS API
+        XCTAssertNil(GlassgateURLs.normalizeWebOrigin("http://app.example.com", forApiURL: "https://api.example.com"))
+        XCTAssertNil(GlassgateURLs.normalizeWebOrigin("http://localhost:3000", forApiURL: "https://api.example.com"))
+        XCTAssertNil(GlassgateURLs.normalizeWebOrigin("javascript:alert(1)", forApiURL: "https://api.example.com"))
+        XCTAssertNil(GlassgateURLs.normalizeWebOrigin("file:///Applications/Glassgate.app", forApiURL: nil))
+        XCTAssertNil(GlassgateURLs.normalizeWebOrigin("https://user:pass@app.example.com", forApiURL: "https://api.example.com"))
+
+        // Invalid webOrigin is ignored rather than opened
+        XCTAssertEqual(
+            GlassgateURLs.webCockpitURL(
+                from: "https://api.example.com",
+                webOrigin: "javascript:alert(1)"
+            )?.absoluteString,
+            "https://example.com"
+        )
+
+        // Environment fallback works when apiURL is nil
+        XCTAssertEqual(
+            GlassgateURLs.webCockpitURL(
+                from: nil,
+                webOrigin: nil,
+                path: "/devices",
+                environment: ["GLASSGATE_WEB_ORIGIN": "https://app.example.com"]
+            )?.absoluteString,
+            "https://app.example.com/devices"
+        )
+
+        // Pairing URI optional `web` parameter is validated
+        let pairWithWeb = GlassgateURLs.parsePairingInput(
+            raw: "glassgate://pair?url=https%3A%2F%2Fapi.example.com&web=https%3A%2F%2Fapp.example.com&token=gg_pair_abc",
+            serverURL: ""
+        )
+        XCTAssertEqual(pairWithWeb?.webOrigin, "https://app.example.com")
+
+        let pairWithUnsafeWeb = GlassgateURLs.parsePairingInput(
+            raw: "glassgate://pair?url=https%3A%2F%2Fapi.example.com&web=http%3A%2F%2Fevil.example&token=gg_pair_abc",
+            serverURL: ""
+        )
+        XCTAssertNil(pairWithUnsafeWeb?.webOrigin)
+
+        // StoredMacConfig remains backwards-compatible with older configs lacking webOrigin
+        let legacyJSON = """
+        {
+          "apiUrl": "https://api.example.com",
+          "workspaceId": "ws-1",
+          "deviceId": "dev-1"
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(StoredMacConfig.self, from: legacyJSON)
+        XCTAssertNil(decodedLegacy.webOrigin)
+
+        let modern = StoredMacConfig(
+            apiUrl: "https://api.example.com",
+            webOrigin: "https://app.example.com",
+            workspaceId: "ws-1",
+            deviceId: "dev-1"
+        )
+        let roundTripped = try JSONDecoder().decode(StoredMacConfig.self, from: JSONEncoder().encode(modern))
+        XCTAssertEqual(roundTripped.webOrigin, "https://app.example.com")
+
+        // Discovery DTOs decode cleanly
+        let pub = try JSONDecoder().decode(
+            MacPublicServerConfigResp.self,
+            from: Data(#"{"webOrigin":"https://app.example.com","signupOpen":false}"#.utf8)
+        )
+        XCTAssertEqual(pub.webOrigin, "https://app.example.com")
+
+        let cimd = try JSONDecoder().decode(
+            MacOAuthClientMetadataResp.self,
+            from: Data(#"{"client_id":"https://api.example.com/.well-known/oauth-client.json","client_uri":"https://app.example.com"}"#.utf8)
+        )
+        XCTAssertEqual(cimd.client_uri, "https://app.example.com")
     }
 
     func testSelfHostedServerNormalizationAndPairingInput() {
@@ -574,5 +690,64 @@ final class GlassgateCoreTests: XCTestCase {
         XCTAssertTrue(doc.isMemoryBankDoc)
         XCTAssertEqual(doc.sourceAgentName, "AI Agent")
         XCTAssertEqual(doc.displayVaultName, "General")
+    }
+
+    func testDetachedRelaunchWaitsForParentPIDExitAndRunsInNewSession() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassgate-relaunch-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Ensure bundle path with spaces is safely passed as positional arg $2
+        let markerFile = tmpDir.appendingPathComponent("relaunch marker.txt")
+        let publicArgs = MacUpdateVerification.makeRelaunchArguments(
+            bundlePath: "/Applications/My Glassgate.app",
+            parentPID: 42424
+        )
+        XCTAssertEqual(publicArgs.count, 5)
+        XCTAssertEqual(publicArgs[0], "-c")
+        XCTAssertEqual(publicArgs[2], "_")
+        XCTAssertEqual(publicArgs[3], "42424")
+        XCTAssertEqual(publicArgs[4], "/Applications/My Glassgate.app")
+        XCTAssertTrue(publicArgs[1].contains("kill -0 \"$old_pid\""))
+        XCTAssertTrue(publicArgs[1].contains("/usr/bin/open -n \"$app_path\""))
+
+        // Spawn a short-lived dummy process representing the old app instance
+        let dummy = Process()
+        dummy.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        dummy.arguments = ["0.25"]
+        try dummy.run()
+        let dummyPID = dummy.processIdentifier
+
+        let testArgs = MacUpdateVerification.makeRelaunchArguments(
+            bundlePath: markerFile.path,
+            parentPID: dummyPID,
+            launchCommand: "printf 'relaunched' > \"$app_path\""
+        )
+        let helperPID = try MacUpdateVerification.spawnDetachedProcess(
+            executablePath: "/bin/sh",
+            arguments: testArgs
+        )
+
+        // Detached helper must run in its own session (POSIX_SPAWN_SETSID)
+        let parentSID = getsid(0)
+        let helperSID = getsid(helperPID)
+        XCTAssertGreaterThan(helperPID, 0)
+        XCTAssertNotEqual(helperSID, -1)
+        XCTAssertNotEqual(helperSID, parentSID)
+
+        // While the dummy "old app" is still alive, relaunch must NOT have fired yet
+        usleep(80_000)
+        XCTAssertTrue(dummy.isRunning)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerFile.path))
+
+        // Wait for both dummy and relaunch helper to finish cleanly
+        dummy.waitUntilExit()
+        var status: Int32 = 0
+        waitpid(helperPID, &status, 0)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerFile.path))
+        let content = try String(contentsOf: markerFile, encoding: .utf8)
+        XCTAssertEqual(content, "relaunched")
     }
 }

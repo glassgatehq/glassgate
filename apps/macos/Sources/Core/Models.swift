@@ -55,6 +55,7 @@ extension KeyedDecodingContainer {
 
 public struct StoredMacConfig: Codable, Sendable, Equatable {
     public let apiUrl: String
+    public var webOrigin: String?
     public var workspaceId: String
     public var workspaceName: String?
     public let deviceId: String
@@ -66,6 +67,7 @@ public struct StoredMacConfig: Codable, Sendable, Equatable {
 
     public init(
         apiUrl: String,
+        webOrigin: String? = nil,
         workspaceId: String,
         workspaceName: String? = nil,
         deviceId: String,
@@ -75,6 +77,7 @@ public struct StoredMacConfig: Codable, Sendable, Equatable {
         tlsSpkiPins: [String]? = nil
     ) {
         self.apiUrl = apiUrl
+        self.webOrigin = webOrigin
         self.workspaceId = workspaceId
         self.workspaceName = workspaceName
         self.deviceId = deviceId
@@ -489,10 +492,19 @@ public struct MacSecurityState: Codable, Sendable, Equatable {
 
 public struct MacAccountOverviewResp: Decodable, Sendable {
     public let activeWorkspaceId: String?
+    public let webOrigin: String?
     public let security: MacSecurityState
     public let workspaces: [MacWorkspaceSummary]
     public let approvals: [MacApprovalItem]?
     public let receipts: [MacReceiptItem]?
+}
+
+public struct MacPublicServerConfigResp: Decodable, Sendable {
+    public let webOrigin: String?
+}
+
+public struct MacOAuthClientMetadataResp: Decodable, Sendable {
+    public let client_uri: String?
 }
 
 public enum MacDateFormatter {
@@ -650,9 +662,24 @@ public enum MacPlainLanguageExplainer {
 
 public struct MacResolvedPairing: Equatable, Sendable {
     public let apiURL: String
+    public let webOrigin: String?
     public let token: String
     public let tlsSpkiPins: [String]
     public let isURI: Bool
+
+    public init(
+        apiURL: String,
+        webOrigin: String? = nil,
+        token: String,
+        tlsSpkiPins: [String],
+        isURI: Bool
+    ) {
+        self.apiURL = apiURL
+        self.webOrigin = webOrigin
+        self.token = token
+        self.tlsSpkiPins = tlsSpkiPins
+        self.isURI = isURI
+    }
 }
 
 public enum GlassgateURLs {
@@ -667,6 +694,53 @@ public enum GlassgateURLs {
         let lower = trimmed.lowercased()
         let isLocal = lower.hasPrefix("localhost") || lower.hasPrefix("127.0.0.1") || lower.hasPrefix("[::1]") || lower.hasPrefix("::1")
         return (isLocal ? "http://" : "https://") + trimmed
+    }
+
+    /// Validates and normalizes a server-reported Web Cockpit origin (`scheme://host[:port]`).
+    /// Rejects non-HTTP(S) schemes, embedded credentials, non-loopback HTTP, and HTTP downgrades for HTTPS servers.
+    public static func normalizeWebOrigin(_ raw: String?, forApiURL apiURL: String? = nil) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              let rawHost = parsed.host,
+              !rawHost.isEmpty else {
+            return nil
+        }
+        if parsed.user != nil || parsed.password != nil {
+            return nil
+        }
+
+        let cleanHost = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        guard !cleanHost.isEmpty else { return nil }
+
+        let apiAllowsLoopbackHTTP: Bool
+        if let apiURL, !apiURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let normApi = normalizeServerURL(apiURL)
+            if let parsedApi = URL(string: normApi),
+               parsedApi.scheme?.lowercased() == "http",
+               MacGlassgateSPKI.isLoopbackHost(parsedApi.host) {
+                apiAllowsLoopbackHTTP = true
+            } else {
+                apiAllowsLoopbackHTTP = false
+            }
+        } else {
+            apiAllowsLoopbackHTTP = true
+        }
+
+        if scheme == "https" {
+            // Always allowed
+        } else if scheme == "http" && apiAllowsLoopbackHTTP && MacGlassgateSPKI.isLoopbackHost(cleanHost) {
+            // Allowed only for local loopback development
+        } else {
+            return nil
+        }
+
+        let formattedHost = cleanHost.contains(":") ? "[\(cleanHost)]" : cleanHost
+        let origin = parsed.port.map { "\(scheme)://\(formattedHost):\($0)" } ?? "\(scheme)://\(formattedHost)"
+        guard URL(string: origin)?.host != nil else { return nil }
+        return origin
     }
 
     public static func parsePairingInput(
@@ -688,22 +762,37 @@ public enum GlassgateURLs {
            !token.isEmpty {
             let uriURL = comps.queryItems?.first(where: { $0.name == "url" })?.value ?? ""
             let resolvedURL = normalizeServerURL(uriURL.isEmpty ? serverURL : uriURL)
+            let uriWeb = comps.queryItems?.first(where: { $0.name == "web" })?.value
+            let normalizedWeb = normalizeWebOrigin(uriWeb, forApiURL: resolvedURL)
             let uriPins = (comps.queryItems?.first(where: { $0.name == "pins" })?.value ?? "")
                 .split(separator: ",")
                 .compactMap { MacGlassgateSPKI.normalizePin(String($0)) }
             let mergedPins = Array(NSOrderedSet(array: uriPins + extraPins)) as? [String] ?? (uriPins + extraPins)
             guard !resolvedURL.isEmpty else { return nil }
-            return MacResolvedPairing(apiURL: resolvedURL, token: token, tlsSpkiPins: mergedPins, isURI: true)
+            return MacResolvedPairing(
+                apiURL: resolvedURL,
+                webOrigin: normalizedWeb,
+                token: token,
+                tlsSpkiPins: mergedPins,
+                isURI: true
+            )
         }
 
         let resolvedURL = normalizeServerURL(serverURL)
         guard !resolvedURL.isEmpty else { return nil }
-        return MacResolvedPairing(apiURL: resolvedURL, token: trimmed, tlsSpkiPins: extraPins, isURI: false)
+        return MacResolvedPairing(apiURL: resolvedURL, webOrigin: nil, token: trimmed, tlsSpkiPins: extraPins, isURI: false)
     }
 
-    public static func webCockpitURL(from apiURL: String?, path: String = "") -> URL? {
-        var base = ProcessInfo.processInfo.environment["GLASSGATE_WEB_ORIGIN"] ?? ""
-        if let rawInput = apiURL, !rawInput.isEmpty {
+    public static func webCockpitURL(
+        from apiURL: String?,
+        webOrigin: String? = nil,
+        path: String = "",
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        var base = ""
+        if let explicitOrigin = normalizeWebOrigin(webOrigin, forApiURL: apiURL) {
+            base = explicitOrigin
+        } else if let rawInput = apiURL, !rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let raw = normalizeServerURL(rawInput)
             if let parsed = URL(string: raw), let host = parsed.host {
                 let scheme = parsed.scheme ?? "https"
@@ -727,10 +816,14 @@ public enum GlassgateURLs {
             } else {
                 base = raw
             }
+        } else if let envOrigin = normalizeWebOrigin(environment["GLASSGATE_WEB_ORIGIN"], forApiURL: nil) {
+            base = envOrigin
         }
         let trimmedBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmedBase.isEmpty else { return nil }
-        let cleanPath = path.isEmpty ? "" : (path.hasPrefix("/") ? path : "/\(path)")
+        let strippedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            .drop(while: { $0 == "/" })
+        let cleanPath = strippedPath.isEmpty ? "" : "/\(strippedPath)"
         return URL(string: trimmedBase + cleanPath)
     }
 
