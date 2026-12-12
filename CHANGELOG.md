@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [macos-0.3.1] - 2026-12-12
+
+### Fixed
+- **Self-Update Relaunch & Server-Authoritative Web Cockpit URL (`apps/macos`):** Dismiss attached update sheets and windows before terminating during **Install & Relaunch**, spawn the relaunch helper in a detached session (`POSIX_SPAWN_SETSID`) that waits for the previous PID to exit cleanly (plus single-instance cleanup on launch when upgrading from older builds), and resolve **Open Web Cockpit** from the server's configured `webOrigin` (with `/.well-known/oauth-client.json` `client_uri` discovery fallback).
+
+### Changed
+- **Independent macOS Release Track (`apps/macos`):** Reads companion version dynamically from bundle metadata and resolves `macos-v*` releases cleanly across server-only `v*` updates.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
