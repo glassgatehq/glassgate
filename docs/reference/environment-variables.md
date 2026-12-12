@@ -22,6 +22,7 @@ Start from [`.env.example`](../../.env.example). **Never commit `.env` files or 
 | `GLASSGATE_API_URL` | `web` | `NEXT_PUBLIC_API_URL` | Optional | Runtime API base URL served by `apps/web` `/api/runtime-config` |
 | `NEXT_PUBLIC_API_URL` | `web` (build/runtime) | `http://localhost:4000` | Optional | Fallback public API URL for Next.js client bundle |
 | `GLASSGATE_EXECUTOR_URL` | `api` | `http://127.0.0.1:4002` (`http://executor:4002` in Compose) | Yes | Internal URL of `apps/executor` (must stay on private/internal network) |
+| `GLASSGATE_MCP_TOOL_TIMEOUT_MS` | `api`, `executor` | `180000` (3 min) | Optional | Upstream timeout in milliseconds for federated MCP `tools/call` executions (clamped `5000`–`600000`, i.e., 5s–10m) to accommodate long-running tools such as deep research while keeping discovery/handshakes fast (15s) |
 | `GLASSGATE_RP_ID` | `api` | Hostname of `GLASSGATE_WEB_ORIGIN` | Yes | WebAuthn Relying Party ID (bare domain, e.g. `glassgate.example.com`) |
 | `GLASSGATE_RP_NAME` | `api` | `Glassgate` | Optional | Display name shown in passkey prompts |
 | `GLASSGATE_INSTANCE_ID` | `api` | `glassgate-local-alpha` | Recommended | Unique identifier for this Glassgate deployment |

@@ -2,9 +2,12 @@ import http from 'node:http';
 import { describe, expect, it } from 'vitest';
 import {
   CONNECTOR_CATALOG,
+  DEFAULT_MCP_TOOL_TIMEOUT_MS,
   GMAIL_REST_BASE_URL,
+  MAX_MCP_TOOL_TIMEOUT_MS,
   MCP_PROTOCOL_2025_11,
   MCP_PROTOCOL_2026,
+  MIN_MCP_TOOL_TIMEOUT_MS,
   SPOTIFY_REST_BASE_URL,
   ToolMetricsRegistry,
   UpstreamInsufficientScopeError,
@@ -18,6 +21,7 @@ import {
   isGoogleWorkspaceMcpUrl,
   isValidCimdClientIdUrl,
   invokeFederatedMcpTool,
+  parseMcpToolTimeoutMs,
   parseWwwAuthenticateChallenge,
   redactSensitiveOutput,
   renderUrlTemplate,
@@ -983,6 +987,79 @@ describe('Connector catalog & built-in REST tools', () => {
       ).rejects.toThrow(/Blocked OAuth authorization_endpoint protocol/);
     } finally {
       evilServer.close();
+    }
+  });
+
+  it('parses and clamps MCP tool timeouts and honors custom timeoutMs on invokeFederatedMcpTool', async () => {
+    expect(parseMcpToolTimeoutMs(undefined)).toBe(DEFAULT_MCP_TOOL_TIMEOUT_MS);
+    expect(parseMcpToolTimeoutMs('')).toBe(DEFAULT_MCP_TOOL_TIMEOUT_MS);
+    expect(parseMcpToolTimeoutMs('not-a-number')).toBe(DEFAULT_MCP_TOOL_TIMEOUT_MS);
+    expect(parseMcpToolTimeoutMs(-50)).toBe(DEFAULT_MCP_TOOL_TIMEOUT_MS);
+    expect(parseMcpToolTimeoutMs('100')).toBe(MIN_MCP_TOOL_TIMEOUT_MS);
+    expect(parseMcpToolTimeoutMs('99999999')).toBe(MAX_MCP_TOOL_TIMEOUT_MS);
+    expect(parseMcpToolTimeoutMs('300000')).toBe(300_000);
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id?: unknown; method: string };
+      res.setHeader('content-type', 'application/json');
+      if (rpc.method === 'initialize') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              protocolVersion: MCP_PROTOCOL_2025_11,
+              serverInfo: { name: 'slow-mcp' },
+              capabilities: { tools: {} },
+            },
+          }),
+        );
+        return;
+      }
+      if (rpc.method === 'notifications/initialized') {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+      if (rpc.method === 'tools/call') {
+        await new Promise((r) => setTimeout(r, 120));
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { content: [{ type: 'text', text: 'deep-research-done' }], isError: false },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const url = `http://127.0.0.1:${addr.port}/mcp`;
+
+    try {
+      await expect(
+        invokeFederatedMcpTool(
+          { id: 'slow-1', name: 'Slow MCP', url, allowInsecureLocal: true, timeoutMs: 40 },
+          'deep_research',
+          {},
+        ),
+      ).rejects.toThrow(/timed out after 40ms/i);
+
+      const okRes = await invokeFederatedMcpTool(
+        { id: 'slow-1', name: 'Slow MCP', url, allowInsecureLocal: true, timeoutMs: 2_000 },
+        'deep_research',
+        {},
+      );
+      expect(okRes.isError).toBe(false);
+      expect(okRes.content[0]?.text).toBe('deep-research-done');
+    } finally {
+      server.close();
     }
   });
 });

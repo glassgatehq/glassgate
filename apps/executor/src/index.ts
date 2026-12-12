@@ -18,6 +18,8 @@ import {
 import { consumeSingleUseGrant } from '@glassgate/approvals';
 import {
   CONNECTOR_CATALOG,
+  MAX_MCP_TOOL_TIMEOUT_MS,
+  MIN_MCP_TOOL_TIMEOUT_MS,
   UpstreamInsufficientScopeError,
   UpstreamUnauthorizedError,
   discoverMcpGatewaySnapshot,
@@ -28,6 +30,7 @@ import {
   httpRequest,
   invokeFederatedMcpTool,
   isBuiltInRestMcpUrl,
+  parseMcpToolTimeoutMs,
   readFederatedMcpResource,
   redactSensitiveOutput,
   validateOutboundUrl,
@@ -142,7 +145,10 @@ export function buildExecutorApp(options?: {
       config: resolveTelemetryConfig({ service: 'glassgate-executor' }),
     });
 
+  const defaultMcpToolTimeoutMs = parseMcpToolTimeoutMs(process.env.GLASSGATE_MCP_TOOL_TIMEOUT_MS);
+
   const app = Fastify({
+    requestTimeout: Math.max(300_000, MAX_MCP_TOOL_TIMEOUT_MS + 30_000),
     logger: {
       level: process.env.LOG_LEVEL ?? 'info',
       redact: [
@@ -1457,6 +1463,7 @@ export function buildExecutorApp(options?: {
       traceId: z.string().optional(),
       allowInsecureLocal: z.boolean().optional(),
       protocolVersion: z.string().max(32).optional(),
+      timeoutMs: z.number().int().min(MIN_MCP_TOOL_TIMEOUT_MS).max(MAX_MCP_TOOL_TIMEOUT_MS).optional(),
       elicitationContinuation: z
         .object({
           requestState: z.unknown().optional(),
@@ -1505,6 +1512,7 @@ export function buildExecutorApp(options?: {
               bearerToken: handle,
               allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
               protocolVersion: body.protocolVersion,
+              timeoutMs: body.timeoutMs ?? defaultMcpToolTimeoutMs,
             },
             body.toolName,
             body.args,

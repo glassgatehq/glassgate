@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Configurable Long-Running MCP Tool Timeouts (`@glassgate/integrations`, `apps/api`, `apps/executor`, `compose.yaml`):** Added `GLASSGATE_MCP_TOOL_TIMEOUT_MS` (default `180000` ms / 3 min, clamped `5000`–`600000` ms) for upstream federated MCP `tools/call` executions while keeping MCP initialization/discovery handshakes fast (`15000` ms), raised Fastify `requestTimeout` on `apps/api` and `apps/executor`, and switched timed `fetchExecutor()` calls to `node:http`/`node:https` (`nodeFetchWithTimeout`) so long-running tools (such as deep research) are not prematurely aborted by undici's 300s `headersTimeout` ceiling or hardcoded 20–25s `AbortSignal` timeouts.
+
 ## [0.3.1] - 2026-12-12
 
 ### Security

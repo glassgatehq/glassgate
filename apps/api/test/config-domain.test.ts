@@ -15,6 +15,7 @@ describe('GLASSGATE_DOMAIN single-variable configuration', () => {
     'GLASSGATE_WEB_ORIGIN',
     'GLASSGATE_MCP_URL',
     'GLASSGATE_RP_ID',
+    'GLASSGATE_MCP_TOOL_TIMEOUT_MS',
     'NODE_ENV',
   ] as const;
 
@@ -172,5 +173,20 @@ describe('GLASSGATE_DOMAIN single-variable configuration', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('loads and clamps GLASSGATE_MCP_TOOL_TIMEOUT_MS', () => {
+    withEnv({ NODE_ENV: 'test', GLASSGATE_MCP_TOOL_TIMEOUT_MS: undefined }, () => {
+      expect(loadConfig().mcpToolTimeoutMs).toBe(180_000);
+    });
+    withEnv({ NODE_ENV: 'test', GLASSGATE_MCP_TOOL_TIMEOUT_MS: '420000' }, () => {
+      expect(loadConfig().mcpToolTimeoutMs).toBe(420_000);
+    });
+    withEnv({ NODE_ENV: 'test', GLASSGATE_MCP_TOOL_TIMEOUT_MS: '1000' }, () => {
+      expect(loadConfig().mcpToolTimeoutMs).toBe(5_000);
+    });
+    withEnv({ NODE_ENV: 'test', GLASSGATE_MCP_TOOL_TIMEOUT_MS: '9999999' }, () => {
+      expect(loadConfig().mcpToolTimeoutMs).toBe(600_000);
+    });
   });
 });

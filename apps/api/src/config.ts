@@ -1,7 +1,7 @@
 import net from 'node:net';
 import type { TelemetryClient } from '@glassgate/telemetry';
 import { loadExecutorAuthTokenFromEnv, validateExecutorAuthToken } from '@glassgate/credentials';
-import { isBlockedIp, isValidCimdClientIdUrl } from '@glassgate/integrations';
+import { isBlockedIp, isValidCimdClientIdUrl, parseMcpToolTimeoutMs } from '@glassgate/integrations';
 
 export interface ApiConfig {
   port: number;
@@ -18,6 +18,7 @@ export interface ApiConfig {
   databaseUrl: string;
   allowDevAuth: boolean;
   allowLocalMcp: boolean;
+  mcpToolTimeoutMs: number;
   hostedMode: boolean;
   diagnosticsEnabled: boolean;
   githubMode: 'synthetic' | 'live';
@@ -256,6 +257,10 @@ export function loadConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
     allowLocalMcp:
       overrides.allowLocalMcp ??
       (!hostedMode && (process.env.GLASSGATE_ALLOW_LOCAL_MCP === 'true' || process.env.NODE_ENV !== 'production')),
+    mcpToolTimeoutMs:
+      overrides.mcpToolTimeoutMs !== undefined
+        ? parseMcpToolTimeoutMs(overrides.mcpToolTimeoutMs)
+        : parseMcpToolTimeoutMs(process.env.GLASSGATE_MCP_TOOL_TIMEOUT_MS),
     hostedMode,
     diagnosticsEnabled:
       overrides.diagnosticsEnabled ?? isTruthyEnvFlag(process.env.GLASSGATE_FEATURE_DIAGNOSTICS),

@@ -1455,10 +1455,11 @@ export function registerMcpRoutes(
             operationDigest: grant?.operationDigest,
             traceId,
             allowInsecureLocal: config.allowLocalMcp,
+            timeoutMs: config.mcpToolTimeoutMs,
             ...(protocolVersion ? { protocolVersion } : {}),
             ...(elicitationContinuation ? { elicitationContinuation } : {}),
           },
-          signal: AbortSignal.timeout(20_000),
+          timeoutMs: config.mcpToolTimeoutMs + 10_000,
         });
         if (execRes.status === 401) {
           await markConnectionReauthRequired(pool, agent.workspaceId, tool.connection_id);
@@ -1509,6 +1510,7 @@ export function registerMcpRoutes(
             url: tool.base_url,
             allowInsecureLocal: config.allowLocalMcp,
             protocolVersion,
+            timeoutMs: config.mcpToolTimeoutMs,
           },
           extractRawToolName(tool.name),
           args,
@@ -5298,7 +5300,7 @@ export function registerMcpRoutes(
             traceId,
             allowInsecureLocal: config.allowLocalMcp,
           },
-          signal: AbortSignal.timeout(15_000),
+          timeoutMs: 30_000,
         });
         if (execRes.status === 401) {
           await markConnectionReauthRequired(pool, agent.workspaceId, opts.connectionId);
@@ -5670,7 +5672,7 @@ export function registerMcpRoutes(
                 traceId,
                 allowInsecureLocal: config.allowLocalMcp,
               },
-              signal: AbortSignal.timeout(15_000),
+              timeoutMs: 30_000,
             });
             if (execRes.status === 401) {
               await markConnectionReauthRequired(pool, agent.workspaceId, p.connection_id);
