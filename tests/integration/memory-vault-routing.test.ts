@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import type { Pool } from 'pg';
 import { createPgPool, DEMO_IDS, runMigrations, seedSyntheticDemo } from '@glassgate/database';
 import { buildApp } from '../../apps/api/src/app.js';
+import { runWorkerSweep } from '../../apps/worker/src/index.js';
 
 const TEST_DB_URL = process.env.DATABASE_URL ?? 'postgresql://postgres:postgres@localhost:5432/glassgate_test';
 
@@ -367,5 +368,245 @@ describe('Memory Vaults, Profile Memory Routing Rules, Connection-ID Rules & 1Pa
 
     // Sanity check DEMO_IDS export still valid
     expect(DEMO_IDS.workspaceId).toBeTruthy();
+  });
+
+  it('notifies on memory suggestions, writes directly without suggestions when profile grants write, and merges memory_bank_update in place', async () => {
+    // 1. Create two vaults: AutoVault (direct write) and ReviewVault (propose/suggestion)
+    const [autoVaultRes, reviewVaultRes] = await Promise.all([
+      fetch(`${baseUrl}/v1/memory/vaults`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ workspaceId, name: 'AutoWrite Vault', description: 'Direct writes allowed' }),
+      }),
+      fetch(`${baseUrl}/v1/memory/vaults`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ workspaceId, name: 'Review Vault', description: 'Requires confirmation' }),
+      }),
+    ]);
+    expect(autoVaultRes.status).toBe(201);
+    expect(reviewVaultRes.status).toBe(201);
+    const { vault: autoVault } = (await autoVaultRes.json()) as { vault: { id: string; name: string } };
+    const { vault: reviewVault } = (await reviewVaultRes.json()) as { vault: { id: string; name: string } };
+
+    // Initialize Memory Bank docs in AutoWrite Vault so we can verify in-place direct update merging
+    const initBankRes = await fetch(`${baseUrl}/v1/memory/bank/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ workspaceId, vaultId: autoVault.id }),
+    });
+    expect(initBankRes.status).toBe(201);
+
+    // 2. Create a profile with per-vault rules: AutoWrite = write, Review = propose
+    const profRes = await fetch(`${baseUrl}/v1/profiles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        workspaceId,
+        name: 'Mixed Memory Rule Profile',
+        description: 'Direct write on AutoWrite Vault; suggestions on Review Vault',
+        basePreset: 'custom',
+        allowedScopes: ['mcp:tools', 'memory:read', 'memory:propose', 'memory:write', 'skills:read'],
+        memoryRouting: {
+          mode: 'selected',
+          vaults: [
+            { vaultId: autoVault.id, access: 'write' },
+            { vaultId: reviewVault.id, access: 'propose' },
+          ],
+          defaultWriteVaultId: autoVault.id,
+        },
+      }),
+    });
+    expect(profRes.status).toBe(201);
+    const { profile } = (await profRes.json()) as { profile: { id: string } };
+
+    const agRes = await fetch(`${baseUrl}/v1/agents`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        workspaceId,
+        name: 'Direct Memory Agent',
+        clientType: 'opencode',
+        profileId: profile.id,
+      }),
+    });
+    expect(agRes.status).toBe(201);
+    const agent = (await agRes.json()) as { id: string; accessToken: string };
+
+    // 3. Direct write into AutoWrite Vault lands IMMEDIATELY as confirmed with NO memory.suggested or APNs job
+    const directRes = await callMcpTool(baseUrl, agent.accessToken, 'memory_propose', {
+      title: 'Direct Write Preference',
+      content: 'Prefer dark mode and concise TypeScript code.',
+      vaultId: autoVault.id,
+    });
+    expect(directRes.isError).toBe(false);
+    expect(directRes.body.trustStatus).toBe('confirmed');
+    const directMemId = String(directRes.body.id);
+
+    const directJobs = await pool.query(
+      `SELECT id, job_type FROM jobs WHERE workspace_id = $1 AND job_type = 'apns.notify_memory_suggestion' AND payload->>'memoryId' = $2`,
+      [workspaceId, directMemId],
+    );
+    expect(directJobs.rows).toHaveLength(0);
+
+    const directOutbox = await pool.query(
+      `SELECT event_type FROM outbox_events WHERE workspace_id = $1 AND payload->>'memoryId' = $2`,
+      [workspaceId, directMemId],
+    );
+    expect(directOutbox.rows.map((r) => r.event_type)).toContain('memory.updated');
+    expect(directOutbox.rows.map((r) => r.event_type)).not.toContain('memory.suggested');
+
+    // 4. Direct memory_bank_update into AutoWrite Vault updates projectbrief.md IN PLACE (no duplicate confirmed rows)
+    const bankDirectRes = await callMcpTool(baseUrl, agent.accessToken, 'memory_bank_update', {
+      file: 'projectbrief.md',
+      content: '# Project Brief\n\nUpdated directly by profile with write rule.',
+      vaultId: autoVault.id,
+    });
+    expect(bankDirectRes.isError).toBe(false);
+    expect(bankDirectRes.body.trustStatus).toBe('confirmed');
+    expect(bankDirectRes.body.revision).toBe(2);
+
+    const bankRows = await pool.query(
+      `SELECT id, revision, content FROM memories
+       WHERE workspace_id = $1 AND vault_id = $2 AND scope = 'memory-bank' AND title = 'projectbrief.md'
+         AND trust_status = 'confirmed' AND deleted_at IS NULL`,
+      [workspaceId, autoVault.id],
+    );
+    expect(bankRows.rows).toHaveLength(1);
+    expect(bankRows.rows[0]?.revision).toBe(2);
+    expect(String(bankRows.rows[0]?.content)).toContain('Updated directly by profile with write rule.');
+
+    // 5. Writing to Review Vault (access: 'propose') queues a suggestion, emits memory.suggested, AND enqueues APNs job
+    const suggestedRes = await callMcpTool(baseUrl, agent.accessToken, 'memory_propose', {
+      title: 'Reviewable Team Fact',
+      content: 'Release train ships every Tuesday morning.',
+      vaultId: reviewVault.id,
+    });
+    expect(suggestedRes.isError).toBe(false);
+    expect(suggestedRes.body.trustStatus).toBe('proposed');
+    const suggestedId = String(suggestedRes.body.id);
+
+    const suggestOutbox = await pool.query(
+      `SELECT event_type, payload FROM outbox_events WHERE workspace_id = $1 AND event_type = 'memory.suggested' AND payload->>'memoryId' = $2`,
+      [workspaceId, suggestedId],
+    );
+    expect(suggestOutbox.rows).toHaveLength(1);
+    // Outbox payload must stay metadata-only (never leak raw memory content)
+    expect(JSON.stringify(suggestOutbox.rows[0]?.payload)).not.toContain('Release train ships');
+
+    const suggestJobs = await pool.query(
+      `SELECT id, job_type, status, payload FROM jobs WHERE workspace_id = $1 AND job_type = 'apns.notify_memory_suggestion' AND payload->>'memoryId' = $2`,
+      [workspaceId, suggestedId],
+    );
+    expect(suggestJobs.rows).toHaveLength(1);
+    expect(suggestJobs.rows[0]?.status).toBe('queued');
+    expect(JSON.stringify(suggestJobs.rows[0]?.payload)).not.toContain('Release train ships');
+
+    // 6. GET /v1/memory?scope=all&trustStatus=proposed returns the pending suggestion with workspace metadata (used by iOS & macOS)
+    const pendingListRes = await fetch(`${baseUrl}/v1/memory?scope=all&trustStatus=proposed`, {
+      headers: authHeaders,
+    });
+    expect(pendingListRes.status).toBe(200);
+    const { memories: pendingList } = (await pendingListRes.json()) as {
+      memories: Array<{ id: string; workspace_id: string; workspace_name: string; vault_name: string; trust_status: string }>;
+    };
+    const found = pendingList.find((m) => m.id === suggestedId);
+    expect(found).toBeTruthy();
+    expect(found?.workspace_id).toBe(workspaceId);
+    expect(found?.vault_name).toBe('Review Vault');
+    expect(found?.trust_status).toBe('proposed');
+    expect(pendingList.some((m) => m.id === directMemId)).toBe(false);
+
+    // 7. Worker processes apns.notify_memory_suggestion job cleanly
+    await pool.query(
+      `UPDATE jobs SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1`,
+      [suggestJobs.rows[0]!.id],
+    );
+    const sweepRes = await runWorkerSweep(pool, {});
+    expect(sweepRes.processedJobs).toBeGreaterThanOrEqual(1);
+    const processedJob = await pool.query<{ status: string }>(
+      `SELECT status FROM jobs WHERE id = $1`,
+      [suggestJobs.rows[0]!.id],
+    );
+    expect(processedJob.rows[0]?.status).toBe('completed');
+
+    // 8. Confirming the suggestion emits memory.updated and removes it from pending list
+    const confirmRes = await fetch(`${baseUrl}/v1/memory/${suggestedId}/confirm`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ workspaceId, decision: 'confirmed' }),
+    });
+    expect(confirmRes.status).toBe(200);
+
+    const afterConfirmListRes = await fetch(`${baseUrl}/v1/memory?scope=all&trustStatus=proposed`, {
+      headers: authHeaders,
+    });
+    const { memories: afterConfirmList } = (await afterConfirmListRes.json()) as {
+      memories: Array<{ id: string }>;
+    };
+    expect(afterConfirmList.some((m) => m.id === suggestedId)).toBe(false);
+
+    const confirmOutbox = await pool.query(
+      `SELECT event_type FROM outbox_events WHERE workspace_id = $1 AND event_type = 'memory.updated' AND payload->>'memoryId' = $2`,
+      [workspaceId, suggestedId],
+    );
+    expect(confirmOutbox.rows.length).toBeGreaterThanOrEqual(1);
+
+    // 9. Secret-like note into AutoWrite Vault MUST downgrade to proposed + notify (never silently auto-confirmed)
+    const secretNoteRes = await callMcpTool(baseUrl, agent.accessToken, 'memory_propose', {
+      title: 'Accidental Token',
+      content: 'Synthetic test token: ' + ['ghp', '1234567890abcdefghij123456'].join('_'),
+      vaultId: autoVault.id,
+    });
+    expect(secretNoteRes.isError).toBe(false);
+    expect(secretNoteRes.body.trustStatus).toBe('proposed');
+    expect(secretNoteRes.body.containsSecretWarning).toBe(true);
+
+    // 10. Workspace safetyCeiling = 'ask_writes' clamps direct-write profile down to suggestions
+    const ceilingRes = await fetch(`${baseUrl}/v1/workspaces/${workspaceId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ safetyCeiling: 'ask_writes' }),
+    });
+    expect(ceilingRes.status).toBe(200);
+
+    const clampedRes = await callMcpTool(baseUrl, agent.accessToken, 'memory_propose', {
+      title: 'Clamped By Ceiling',
+      content: 'Under ask_writes ceiling, direct write downgrades to suggestion.',
+      vaultId: autoVault.id,
+    });
+    expect(clampedRes.isError).toBe(false);
+    expect(clampedRes.body.trustStatus).toBe('proposed');
+
+    // Restore safetyCeiling = 'none'
+    await fetch(`${baseUrl}/v1/workspaces/${workspaceId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ safetyCeiling: 'none' }),
+    });
+
+    // 11. Explicit per-agent memory_vault deny rule blocks writes immediately
+    const ruleClient = await pool.connect();
+    try {
+      await ruleClient.query('BEGIN');
+      await ruleClient.query(`SELECT set_config('app.workspace_id', $1, true)`, [workspaceId]);
+      await ruleClient.query(
+        `INSERT INTO agent_permission_rules (
+           workspace_id, agent_id, target_kind, target_id, access_mode, effect, duration_kind, security_epoch
+         ) VALUES ($1, $2, 'memory_vault', $3, 'write', 'deny', 'persistent', 1)`,
+        [workspaceId, agent.id, autoVault.id],
+      );
+      await ruleClient.query('COMMIT');
+    } finally {
+      ruleClient.release();
+    }
+
+    const deniedByRule = await callMcpTool(baseUrl, agent.accessToken, 'memory_propose', {
+      title: 'Blocked By Vault Rule',
+      content: 'Should fail closed when agent_permission_rules denies writes to this vault.',
+      vaultId: autoVault.id,
+    });
+    expect(deniedByRule.isError).toBe(true);
+    expect(deniedByRule.body.error).toBe('MEMORY_RULE_DENIED');
   });
 });

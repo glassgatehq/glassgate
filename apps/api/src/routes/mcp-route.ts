@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z, type ZodTypeAny } from 'zod';
@@ -42,6 +42,7 @@ import {
 import {
   VaultStatelessError,
   createOrProposeMemory,
+  detectLikelySecretWarning,
   getAuthorizedMemoriesByIds,
   getCoreMemories,
   ingestTextAsMemories,
@@ -275,6 +276,75 @@ function buildZodShapeFromSchema(schemaJson: Record<string, unknown>): Record<st
   return shape;
 }
 
+async function emitMemoryChangeEvents(
+  client: PoolClient,
+  params: {
+    workspaceId: string;
+    memoryId?: string;
+    vaultId?: string | null;
+    vaultName?: string | null;
+    count: number;
+    scope: string;
+    source: 'memory_propose' | 'memory_extract' | 'memory_bank_update';
+    trustStatus: 'proposed' | 'confirmed';
+    idempotencyKey?: string;
+  },
+) {
+  if (params.count <= 0) return;
+  if (params.trustStatus === 'proposed') {
+    await client.query(
+      `INSERT INTO outbox_events (workspace_id, event_type, payload)
+       VALUES ($1, 'memory.suggested', $2::jsonb)`,
+      [
+        params.workspaceId,
+        JSON.stringify({
+          memoryId: params.memoryId ?? null,
+          vaultId: params.vaultId ?? null,
+          vaultName: params.vaultName ?? null,
+          count: params.count,
+          scope: params.scope,
+          source: params.source,
+        }),
+      ],
+    );
+    const key =
+      params.idempotencyKey ??
+      (params.memoryId ? `apns:memory:${params.memoryId}` : `apns:memory:${crypto.randomUUID()}`);
+    await client.query(
+      `INSERT INTO jobs (workspace_id, job_type, payload, idempotency_key)
+       VALUES ($1, 'apns.notify_memory_suggestion', $2::jsonb, $3)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [
+        params.workspaceId,
+        JSON.stringify({
+          memoryId: params.memoryId ?? null,
+          count: params.count,
+          source: params.source,
+        }),
+        key,
+      ],
+    );
+    return;
+  }
+
+  await client.query(
+    `INSERT INTO outbox_events (workspace_id, event_type, payload)
+     VALUES ($1, 'memory.updated', $2::jsonb)`,
+    [
+      params.workspaceId,
+      JSON.stringify({
+        memoryId: params.memoryId ?? null,
+        vaultId: params.vaultId ?? null,
+        vaultName: params.vaultName ?? null,
+        count: params.count,
+        scope: params.scope,
+        source: params.source,
+        trustStatus: 'confirmed',
+      }),
+    ],
+  );
+}
+
 interface ActiveAgentRule {
   id: string;
   target_kind: 'connection' | 'tool' | 'memory_vault';
@@ -323,11 +393,17 @@ function findMatchingAgentRules(
 
   const modeSatisfied = (r: ActiveAgentRule): boolean => {
     if (r.effect === 'deny') {
-      // A deny on read also denies write; a deny on write denies write
-      if (mode === 'write') return r.access_mode === 'write' || r.access_mode === 'read';
+      // A deny on read also denies propose/write; a deny on propose also denies write.
+      if (mode === 'write') {
+        return r.access_mode === 'write' || r.access_mode === 'propose' || r.access_mode === 'read';
+      }
+      if (mode === 'propose') {
+        return r.access_mode === 'propose' || r.access_mode === 'read';
+      }
       return r.access_mode === mode;
     }
-    if (mode === 'read') return r.access_mode === 'read' || r.access_mode === 'write';
+    if (mode === 'read') return r.access_mode === 'read' || r.access_mode === 'propose' || r.access_mode === 'write';
+    if (mode === 'propose') return r.access_mode === 'propose' || r.access_mode === 'write';
     return r.access_mode === mode;
   };
 
@@ -2369,10 +2445,16 @@ export function registerMcpRoutes(
             message: fwMem.blockReason?.message ?? 'Blocked suspicious memory proposal',
           };
         }
-        const safeContent =
-          fwMem.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+        const rawHadSecret = detectLikelySecretWarning(`${title}\n${content}`);
+        const firewallRedacted = fwMem.effectiveOutcome === 'allow_redacted';
+        const rawSanitized =
+          firewallRedacted && typeof fwMem.sanitizedResult === 'string'
             ? fwMem.sanitizedResult
             : content;
+        const safeContent =
+          firewallRedacted && rawSanitized.startsWith(`${title}\n`)
+            ? rawSanitized.slice(title.length + 1)
+            : rawSanitized;
         let created;
         try {
           created = await createOrProposeMemory(pool, {
@@ -2387,7 +2469,8 @@ export function registerMcpRoutes(
             sourceRef: `agent:${agent.name}`,
             actorId: agent.agentId,
             supersedesId,
-            autoConfirm: writeTarget.autoConfirm,
+            autoConfirm: writeTarget.autoConfirm && !firewallRedacted && !rawHadSecret,
+            forceSecretWarning: rawHadSecret,
           });
         } catch (err) {
           if (err instanceof VaultStatelessError) {
@@ -2411,6 +2494,16 @@ export function registerMcpRoutes(
             destination: 'memory_vault',
             resultStatus: 'succeeded',
             traceId,
+          });
+          await emitMemoryChangeEvents(client, {
+            workspaceId: agent.workspaceId,
+            memoryId: created.id,
+            vaultId: created.vaultId,
+            vaultName: created.vaultName,
+            count: 1,
+            scope,
+            source: 'memory_propose',
+            trustStatus: created.trustStatus === 'confirmed' ? 'confirmed' : 'proposed',
           });
         }, { role: 'glassgate_app' });
         return { ok: true, data: created };
@@ -2467,6 +2560,7 @@ export function registerMcpRoutes(
           }
           throw err;
         }
+        const proposedBatch = result.memories.filter((m) => m.trustStatus === 'proposed');
         await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
           await recordAccessReceipt(client, {
             workspaceId: agent.workspaceId,
@@ -2487,6 +2581,30 @@ export function registerMcpRoutes(
             resultStatus: 'succeeded',
             traceId,
           });
+          if (proposedBatch.length > 0) {
+            await emitMemoryChangeEvents(client, {
+              workspaceId: agent.workspaceId,
+              memoryId: proposedBatch[0]?.id,
+              vaultId: proposedBatch[0]?.vaultId ?? writeTarget.vaultId ?? null,
+              count: proposedBatch.length,
+              scope,
+              source: 'memory_extract',
+              trustStatus: 'proposed',
+              idempotencyKey: ctx.invocationId
+                ? `apns:memory-extract:${ctx.invocationId}`
+                : `apns:memory-extract:${proposedBatch[0]?.id}`,
+            });
+          } else if (result.memories.length > 0) {
+            await emitMemoryChangeEvents(client, {
+              workspaceId: agent.workspaceId,
+              memoryId: result.memories[0]?.id,
+              vaultId: result.memories[0]?.vaultId ?? writeTarget.vaultId ?? null,
+              count: result.memories.length,
+              scope,
+              source: 'memory_extract',
+              trustStatus: 'confirmed',
+            });
+          }
         }, { role: 'glassgate_app' });
         return { ok: true, data: result };
       }
@@ -2563,10 +2681,16 @@ export function registerMcpRoutes(
             message: fwMem.blockReason?.message ?? 'Blocked suspicious memory bank update',
           };
         }
-        const safeContent =
-          fwMem.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+        const rawHadSecret = detectLikelySecretWarning(`${file}\n${content}`);
+        const firewallRedacted = fwMem.effectiveOutcome === 'allow_redacted';
+        const rawSanitized =
+          firewallRedacted && typeof fwMem.sanitizedResult === 'string'
             ? fwMem.sanitizedResult
             : content;
+        const safeContent =
+          firewallRedacted && rawSanitized.startsWith(`${file}\n`)
+            ? rawSanitized.slice(file.length + 1)
+            : rawSanitized;
         let created;
         try {
           created = await createOrProposeMemory(pool, {
@@ -2580,7 +2704,8 @@ export function registerMcpRoutes(
             sourceOrigin: 'agent',
             sourceRef: `agent:${agent.name}`,
             actorId: agent.agentId,
-            autoConfirm: writeTarget.autoConfirm,
+            autoConfirm: writeTarget.autoConfirm && !firewallRedacted && !rawHadSecret,
+            forceSecretWarning: rawHadSecret,
           });
         } catch (err) {
           if (err instanceof VaultStatelessError) {
@@ -2604,6 +2729,16 @@ export function registerMcpRoutes(
             destination: 'memory_vault',
             resultStatus: 'succeeded',
             traceId,
+          });
+          await emitMemoryChangeEvents(client, {
+            workspaceId: agent.workspaceId,
+            memoryId: created.id,
+            vaultId: created.vaultId,
+            vaultName: created.vaultName,
+            count: 1,
+            scope: 'memory-bank',
+            source: 'memory_bank_update',
+            trustStatus: created.trustStatus === 'confirmed' ? 'confirmed' : 'proposed',
           });
         }, { role: 'glassgate_app' });
         return { ok: true, data: created };
@@ -3893,7 +4028,9 @@ export function registerMcpRoutes(
     if (!isRouterPruned || canProposeMemory) {
     server.tool(
       'memory_propose',
-      'Propose a new memory item for human confirmation (ADD-only: pass supersedesId when updating an older fact so history is preserved)',
+      canWriteMemory
+        ? 'Save or propose a memory item (writes directly as confirmed in vaults where your profile grants write access; queues as a suggestion for human confirmation where your profile grants propose access; ADD-only: pass supersedesId when updating an older fact so history is preserved)'
+        : 'Propose a new memory item for human confirmation (ADD-only: pass supersedesId when updating an older fact so history is preserved)',
       {
         title: z.string().min(1).max(200),
         content: z.string().min(1).max(10000),
@@ -3907,23 +4044,61 @@ export function registerMcpRoutes(
         if (!writeCheck.ok) {
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: writeCheck.error }) }] };
         }
-        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('memory.propose', 'memory', scope, 'memory_vault');
-        if (decision.effect === 'deny') {
-          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        const { sec, decision, policyRevision, rules, safetyCeiling } = await loadPolicyAndRunCheck(
+          'memory.propose',
+          'memory',
+          scope,
+          'memory_vault',
+        );
+        let effectiveDecision = decision;
+        if (writeCheck.autoConfirm && decision.effect !== 'deny') {
+          const directWritePolicy = evaluatePolicy({
+            globalLockdown: sec.lockedDown,
+            workspaceSuspended: false,
+            subjectRevoked: false,
+            agentId: agent.agentId,
+            agentGroup: agent.preset,
+            action: 'memory.write',
+            accessMode: 'write',
+            safetyCeiling,
+            resource: { type: 'memory', id: scope },
+            destination: 'memory_vault',
+            policyRevision,
+            rules,
+          });
+          if (
+            directWritePolicy.matchedRuleId ||
+            directWritePolicy.reasonCode === 'SAFETY_CEILING_EXCEEDED'
+          ) {
+            effectiveDecision = directWritePolicy;
+          }
         }
-        if (decision.effect === 'require_approval') {
+        if (effectiveDecision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: effectiveDecision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, {
+          vaultId: writeCheck.vaultId,
+          accessMode: writeCheck.autoConfirm ? 'write' : 'propose',
+        });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
+        }
+        if (effectiveDecision.effect === 'require_approval') {
           return enqueueBuiltinApproval({
             toolName: 'memory_propose',
-            action: 'memory.propose',
-            resourceSummary: `Propose memory "${title.slice(0, 60)}"`,
+            action: writeCheck.autoConfirm ? 'memory.write' : 'memory.propose',
+            resourceSummary: writeCheck.autoConfirm
+              ? `Write memory "${title.slice(0, 60)}"`
+              : `Propose memory "${title.slice(0, 60)}"`,
             destination: 'memory_vault',
             resourceObj: { scope, vaultId: writeCheck.vaultId ?? null, title, tool: 'memory_propose' },
             args: { title, content, scope, vaultId: writeCheck.vaultId, category, supersedesId },
             trustedFacts: { tool: 'memory_propose', scope, vaultId: writeCheck.vaultId ?? null, category, title },
             policyRevision,
             securityEpoch: sec.securityEpoch,
-            ttlSeconds: decision.constraints?.ttlSeconds,
-            matchedRuleId: decision.matchedRuleId,
+            ttlSeconds: effectiveDecision.constraints?.ttlSeconds,
+            matchedRuleId: effectiveDecision.matchedRuleId,
           });
         }
         const res = await executeBuiltinTool(
@@ -3957,6 +4132,14 @@ export function registerMcpRoutes(
         const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('memory.propose', 'memory', scope, 'memory_vault');
         if (decision.effect === 'deny') {
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, {
+          vaultId: writeCheck.vaultId,
+          accessMode: 'propose',
+        });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
         }
         if (decision.effect === 'require_approval') {
           return enqueueBuiltinApproval({
@@ -4065,7 +4248,9 @@ export function registerMcpRoutes(
     if (!isRouterPruned || canProposeMemory) {
     server.tool(
       'memory_bank_update',
-      'Propose an update to a Memory Bank document (requires human confirmation before overwriting)',
+      canWriteMemory
+        ? 'Update or propose an update to a Memory Bank document (saves directly where your profile grants write access; queues for human confirmation where your profile grants propose access)'
+        : 'Propose an update to a Memory Bank document (requires human confirmation before overwriting)',
       {
         file: z.enum([
           'projectbrief.md',
@@ -4083,14 +4268,50 @@ export function registerMcpRoutes(
         if (!writeCheck.ok) {
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: writeCheck.error }) }] };
         }
-        const { sec, decision, policyRevision } = await loadPolicyAndRunCheck('memory.propose', 'memory', 'memory-bank', 'memory_vault');
-        if (decision.effect === 'deny') {
-          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: decision.reasonCode }) }] };
+        const { sec, decision, policyRevision, rules, safetyCeiling } = await loadPolicyAndRunCheck(
+          'memory.propose',
+          'memory',
+          'memory-bank',
+          'memory_vault',
+        );
+        let effectiveDecision = decision;
+        if (writeCheck.autoConfirm && decision.effect !== 'deny') {
+          const directWritePolicy = evaluatePolicy({
+            globalLockdown: sec.lockedDown,
+            workspaceSuspended: false,
+            subjectRevoked: false,
+            agentId: agent.agentId,
+            agentGroup: agent.preset,
+            action: 'memory.write',
+            accessMode: 'write',
+            safetyCeiling,
+            resource: { type: 'memory', id: 'memory-bank' },
+            destination: 'memory_vault',
+            policyRevision,
+            rules,
+          });
+          if (
+            directWritePolicy.matchedRuleId ||
+            directWritePolicy.reasonCode === 'SAFETY_CEILING_EXCEEDED'
+          ) {
+            effectiveDecision = directWritePolicy;
+          }
         }
-        if (decision.effect === 'require_approval') {
+        if (effectiveDecision.effect === 'deny') {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: effectiveDecision.reasonCode }) }] };
+        }
+        const memRules = await loadActiveAgentRules(sec.securityEpoch);
+        const memRuleMatch = findMatchingAgentRules(memRules, {
+          vaultId: writeCheck.vaultId,
+          accessMode: writeCheck.autoConfirm ? 'write' : 'propose',
+        });
+        if (memRuleMatch.denied) {
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'MEMORY_RULE_DENIED' }) }] };
+        }
+        if (effectiveDecision.effect === 'require_approval') {
           return enqueueBuiltinApproval({
             toolName: 'memory_bank_update',
-            action: 'memory.propose',
+            action: writeCheck.autoConfirm ? 'memory.write' : 'memory.propose',
             resourceSummary: `Update Memory Bank (${file})`,
             destination: 'memory_vault',
             resourceObj: { scope: 'memory-bank', vaultId: writeCheck.vaultId ?? null, file, tool: 'memory_bank_update' },
@@ -4098,8 +4319,8 @@ export function registerMcpRoutes(
             trustedFacts: { tool: 'memory_bank_update', vaultId: writeCheck.vaultId ?? null, file },
             policyRevision,
             securityEpoch: sec.securityEpoch,
-            ttlSeconds: decision.constraints?.ttlSeconds,
-            matchedRuleId: decision.matchedRuleId,
+            ttlSeconds: effectiveDecision.constraints?.ttlSeconds,
+            matchedRuleId: effectiveDecision.matchedRuleId,
           });
         }
         const res = await executeBuiltinTool('memory_bank_update', { file, content, vaultId: writeCheck.vaultId }, { policyRevision });

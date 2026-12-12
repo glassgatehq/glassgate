@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.2.1] - 2026-12-11
 
+### Added
+- **Memory Suggestion Notifications & Companion Review (`apps/api`, `apps/worker`, `apps/ios`, `apps/macos`, `apps/web`):** Emit metadata-only `memory.suggested` / `memory.updated` SSE outbox events and opaque `apns.notify_memory_suggestion` APNs pushes when agents propose memory updates, added account-wide `GET /v1/memory?scope=all&trustStatus=proposed`, and added native **Memory Suggestions** notifications, badges, detail sheets, and Save/Decline/Save All actions in the iOS and macOS companions (plus live SSE updates in Web Cockpit).
+
 ### Security
 - **OAuth Connect CSRF Protection (`RFC 9700 §4.7.1`) (`apps/api`, `@glassgate/database`):** Added browser transaction cookie binding (`glassgate_conn_oauth_tx`, `HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS) backed by additive migration `0030_upstream_oauth_tx_binding.sql` (`upstream_oauth_states.tx_hash`), verified with timing-safe comparison on `/v1/connections/oauth/callback` so third-party OAuth authorization codes cannot be attached to an attacker's workspace.
 - **Upstream OAuth Endpoint Scheme & SSRF Validation (`@glassgate/integrations`, `apps/api`, `apps/web`):** Strictly validated untrusted remote MCP `authorization_endpoint`, `token_endpoint`, and `resource_documentation` URLs via `assertSafeBrowserAuthorizeUrl()` / `assertAllowedMcpUrl()` (blocking `javascript:`, `data:`, embedded credentials, private IPs, and internal hosts) and added client-side `sanitizeOAuthAuthorizeUrl()` guards before all browser navigations and fallback anchor links.
@@ -21,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Executor Credential Revocation, Local-MCP Guard & IPv6 SSRF Hardening (`apps/executor`, `@glassgate/integrations`, `apps/api`):** Joined `credential_refs` and `connections` inside `resolveSealedSecretHandle()` to reject revoked credentials/connections at unwrap time, gated `allowInsecureLocal` behind executor server configuration (`GLASSGATE_ALLOW_LOCAL_MCP` / non-production), upgraded `isBlockedIp()` to full 8-group IPv6 parsing (blocking uncompressed loopback/IPv4-mapped, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4, Teredo, site-local, zone IDs, IPv4 TEST-NET, and trailing-dot internal hostnames), and removed direct `encrypted_credentials` deletion from `DELETE /v1/workspaces/:id` (relying on `credential_refs` `ON DELETE CASCADE` to uphold privilege separation).
 
 ### Fixed
+- **Direct Memory Bank Updates & Secret-Redacted Memory Writes (`@glassgate/memory`, `apps/api`, `apps/web`):** Merged direct (`Write`-profile) `memory_bank_update` edits into existing confirmed Memory Bank documents in place (scoped by `vault_id`), downgraded firewall-redacted or secret-like direct memory writes to `proposed` with secret warnings instead of silently auto-confirming, enforced `memory_vault` per-agent rules and explicit workspace `memory.write` policy rules, and advertised `memory:write` in OAuth discovery metadata.
 - **Native Multi-Arch Container Builds & Atomic Manifest Publishing (`build-images.yml`, `nightly.yml`):** Replaced QEMU `linux/arm64` emulation with native `ubuntu-24.04-arm` runners alongside `ubuntu-latest` (`linux/amd64`) to eliminate intermittent Next.js/`@vercel/og` `SIGILL` build crashes, and switched to two-stage digest builds with atomic `docker buildx imagetools create` manifest tagging so `:latest`/release tags are never partially published across services.
 
 ### Upgrade Notes

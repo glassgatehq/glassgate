@@ -445,4 +445,49 @@ final class GlassgateCoreTests: XCTestCase {
             )
         )
     }
+
+    func testMemorySuggestionDecodingAndMetadataHelpers() throws {
+        let json = """
+        {
+          "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "workspace_id": "33333333-3333-4333-8333-333333333333",
+          "workspace_name": "Work",
+          "vault_id": "44444444-4444-4444-8444-444444444444",
+          "vault_name": "Engineering",
+          "scope": "default",
+          "category": "preference",
+          "classification": "general",
+          "trust_status": "proposed",
+          "source_origin": "agent",
+          "source_ref": "agent:Claude Desktop",
+          "title": "Preferred test runner",
+          "content": "Use Vitest for TypeScript packages and SwiftPM for macOS.",
+          "entities": ["Vitest", "SwiftPM"],
+          "contains_secret_warning": false,
+          "revision": "3",
+          "created_at": "2026-12-06T12:00:00Z",
+          "updated_at": "2026-12-06T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+
+        let item = try JSONDecoder().decode(MacMemorySuggestionItem.self, from: json)
+        XCTAssertEqual(item.workspace_name, "Work")
+        XCTAssertEqual(item.displayVaultName, "Engineering")
+        XCTAssertEqual(item.sourceAgentName, "Claude Desktop")
+        XCTAssertFalse(item.isMemoryBankDoc)
+        XCTAssertFalse(item.contains_secret_warning)
+        XCTAssertEqual(item.revision, 3)
+
+        let doc = MacMemorySuggestionItem(
+            id: "doc-1",
+            scope: "memory-bank",
+            category: "memory_bank_doc",
+            source_ref: nil,
+            title: "projectbrief.md",
+            content: "# Project Brief"
+        )
+        XCTAssertTrue(doc.isMemoryBankDoc)
+        XCTAssertEqual(doc.sourceAgentName, "AI Agent")
+        XCTAssertEqual(doc.displayVaultName, "General")
+    }
 }

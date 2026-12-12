@@ -280,6 +280,119 @@ public struct MacApprovalItem: Codable, Identifiable, Sendable, Equatable {
     }
 }
 
+public struct MacMemorySuggestionItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let workspace_id: String?
+    public let workspace_name: String?
+    public let workspace_slug: String?
+    public let vault_id: String?
+    public let vault_name: String?
+    public let scope: String
+    public let category: String
+    public let classification: String
+    public let trust_status: String
+    public let source_origin: String
+    public let source_ref: String?
+    public let title: String
+    public let content: String
+    public let entities: [String]
+    public let contains_secret_warning: Bool
+    public let revision: Int
+    public let created_at: String
+    public let updated_at: String
+
+    public init(
+        id: String,
+        workspace_id: String? = nil,
+        workspace_name: String? = nil,
+        workspace_slug: String? = nil,
+        vault_id: String? = nil,
+        vault_name: String? = nil,
+        scope: String = "default",
+        category: String = "fact",
+        classification: String = "general",
+        trust_status: String = "proposed",
+        source_origin: String = "agent",
+        source_ref: String? = nil,
+        title: String,
+        content: String,
+        entities: [String] = [],
+        contains_secret_warning: Bool = false,
+        revision: Int = 1,
+        created_at: String = "",
+        updated_at: String = ""
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.workspace_slug = workspace_slug
+        self.vault_id = vault_id
+        self.vault_name = vault_name
+        self.scope = scope
+        self.category = category
+        self.classification = classification
+        self.trust_status = trust_status
+        self.source_origin = source_origin
+        self.source_ref = source_ref
+        self.title = title
+        self.content = content
+        self.entities = entities
+        self.contains_secret_warning = contains_secret_warning
+        self.revision = revision
+        self.created_at = created_at
+        self.updated_at = updated_at
+    }
+
+    public var sourceAgentName: String {
+        guard let ref = source_ref?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
+            return source_origin == "agent" ? "AI Agent" : source_origin.capitalized
+        }
+        if ref.hasPrefix("agent:") {
+            let trimmed = String(ref.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "AI Agent" : trimmed
+        }
+        return ref
+    }
+
+    public var isMemoryBankDoc: Bool {
+        scope == "memory-bank" || category == "memory_bank_doc"
+    }
+
+    public var displayVaultName: String {
+        let trimmed = vault_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "General" : trimmed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, workspace_id, workspace_name, workspace_slug, vault_id, vault_name
+        case scope, category, classification, trust_status, source_origin, source_ref
+        case title, content, entities, contains_secret_warning, revision, created_at, updated_at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        workspace_id = try? c.decodeIfPresent(String.self, forKey: .workspace_id)
+        workspace_name = try? c.decodeIfPresent(String.self, forKey: .workspace_name)
+        workspace_slug = try? c.decodeIfPresent(String.self, forKey: .workspace_slug)
+        vault_id = try? c.decodeIfPresent(String.self, forKey: .vault_id)
+        vault_name = try? c.decodeIfPresent(String.self, forKey: .vault_name)
+        scope = (try? c.decode(String.self, forKey: .scope)) ?? "default"
+        category = (try? c.decode(String.self, forKey: .category)) ?? "fact"
+        classification = (try? c.decode(String.self, forKey: .classification)) ?? "general"
+        trust_status = (try? c.decode(String.self, forKey: .trust_status)) ?? "proposed"
+        source_origin = (try? c.decode(String.self, forKey: .source_origin)) ?? "agent"
+        source_ref = try? c.decodeIfPresent(String.self, forKey: .source_ref)
+        title = try c.decode(String.self, forKey: .title)
+        content = try c.decode(String.self, forKey: .content)
+        entities = (try? c.decodeIfPresent([String].self, forKey: .entities)) ?? []
+        contains_secret_warning = (try? c.decode(Bool.self, forKey: .contains_secret_warning)) ?? false
+        revision = c.decodeFlexibleIntIfPresent(forKey: .revision) ?? 1
+        created_at = (try? c.decode(String.self, forKey: .created_at)) ?? ""
+        updated_at = (try? c.decode(String.self, forKey: .updated_at)) ?? created_at
+    }
+}
+
 public struct MacReceiptResourceItem: Codable, Sendable, Hashable {
     public let resourceType: String
     public let resourceId: String

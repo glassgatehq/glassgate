@@ -459,4 +459,52 @@ final class GlassgateTests: XCTestCase {
         XCTAssertTrue(tlsMsg.contains("TLS connection failed"))
         XCTAssertTrue(tlsMsg.contains("api.example.com"))
     }
+
+    @MainActor
+    func testMemorySuggestionDecodingAndInboxBadgeAccounting() throws {
+        let json = """
+        {
+          "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "workspace_id": "33333333-3333-4333-8333-333333333333",
+          "workspace_name": "Work",
+          "vault_id": "44444444-4444-4444-8444-444444444444",
+          "vault_name": "Engineering",
+          "scope": "memory-bank",
+          "category": "memory_bank_doc",
+          "classification": "general",
+          "trust_status": "proposed",
+          "source_origin": "agent",
+          "source_ref": "agent:OpenCode",
+          "title": "activeContext.md",
+          "content": "Working on memory suggestion notifications.",
+          "entities": ["OpenCode", "Glassgate"],
+          "contains_secret_warning": true,
+          "revision": "2",
+          "created_at": "2026-12-06T12:00:00Z",
+          "updated_at": "2026-12-06T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+
+        let item = try JSONDecoder().decode(MemorySuggestionItem.self, from: json)
+        XCTAssertEqual(item.workspace_name, "Work")
+        XCTAssertEqual(item.displayVaultName, "Engineering")
+        XCTAssertEqual(item.sourceAgentName, "OpenCode")
+        XCTAssertTrue(item.isMemoryBankDoc)
+        XCTAssertTrue(item.contains_secret_warning)
+        XCTAssertEqual(item.revision, 2)
+
+        let client = GlassgateClient()
+        let baselineCount = client.pendingApprovalsCount
+        client.memorySuggestions = [
+            item,
+            MemorySuggestionItem(
+                id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                trust_status: "confirmed",
+                title: "Already saved",
+                content: "Should not count as pending."
+            )
+        ]
+        XCTAssertEqual(client.pendingMemorySuggestions.count, 1)
+        XCTAssertEqual(client.pendingApprovalsCount, baselineCount + 1)
+    }
 }

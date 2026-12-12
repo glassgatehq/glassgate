@@ -796,6 +796,119 @@ public struct FirewallOverview: Codable, Equatable, Sendable {
     }
 }
 
+public struct MemorySuggestionItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let workspace_id: String?
+    public let workspace_name: String?
+    public let workspace_slug: String?
+    public let vault_id: String?
+    public let vault_name: String?
+    public let scope: String
+    public let category: String
+    public let classification: String
+    public let trust_status: String
+    public let source_origin: String
+    public let source_ref: String?
+    public let title: String
+    public let content: String
+    public let entities: [String]
+    public let contains_secret_warning: Bool
+    public let revision: Int
+    public let created_at: String
+    public let updated_at: String
+
+    public init(
+        id: String,
+        workspace_id: String? = nil,
+        workspace_name: String? = nil,
+        workspace_slug: String? = nil,
+        vault_id: String? = nil,
+        vault_name: String? = nil,
+        scope: String = "default",
+        category: String = "fact",
+        classification: String = "general",
+        trust_status: String = "proposed",
+        source_origin: String = "agent",
+        source_ref: String? = nil,
+        title: String,
+        content: String,
+        entities: [String] = [],
+        contains_secret_warning: Bool = false,
+        revision: Int = 1,
+        created_at: String = "",
+        updated_at: String = ""
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.workspace_slug = workspace_slug
+        self.vault_id = vault_id
+        self.vault_name = vault_name
+        self.scope = scope
+        self.category = category
+        self.classification = classification
+        self.trust_status = trust_status
+        self.source_origin = source_origin
+        self.source_ref = source_ref
+        self.title = title
+        self.content = content
+        self.entities = entities
+        self.contains_secret_warning = contains_secret_warning
+        self.revision = revision
+        self.created_at = created_at
+        self.updated_at = updated_at
+    }
+
+    public var sourceAgentName: String {
+        guard let ref = source_ref?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
+            return source_origin == "agent" ? "AI Agent" : source_origin.capitalized
+        }
+        if ref.hasPrefix("agent:") {
+            let trimmed = String(ref.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "AI Agent" : trimmed
+        }
+        return ref
+    }
+
+    public var isMemoryBankDoc: Bool {
+        scope == "memory-bank" || category == "memory_bank_doc"
+    }
+
+    public var displayVaultName: String {
+        let trimmed = vault_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "General" : trimmed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, workspace_id, workspace_name, workspace_slug, vault_id, vault_name
+        case scope, category, classification, trust_status, source_origin, source_ref
+        case title, content, entities, contains_secret_warning, revision, created_at, updated_at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        workspace_id = try? c.decodeIfPresent(String.self, forKey: .workspace_id)
+        workspace_name = try? c.decodeIfPresent(String.self, forKey: .workspace_name)
+        workspace_slug = try? c.decodeIfPresent(String.self, forKey: .workspace_slug)
+        vault_id = try? c.decodeIfPresent(String.self, forKey: .vault_id)
+        vault_name = try? c.decodeIfPresent(String.self, forKey: .vault_name)
+        scope = (try? c.decode(String.self, forKey: .scope)) ?? "default"
+        category = (try? c.decode(String.self, forKey: .category)) ?? "fact"
+        classification = (try? c.decode(String.self, forKey: .classification)) ?? "general"
+        trust_status = (try? c.decode(String.self, forKey: .trust_status)) ?? "proposed"
+        source_origin = (try? c.decode(String.self, forKey: .source_origin)) ?? "agent"
+        source_ref = try? c.decodeIfPresent(String.self, forKey: .source_ref)
+        title = try c.decode(String.self, forKey: .title)
+        content = try c.decode(String.self, forKey: .content)
+        entities = (try? c.decodeIfPresent([String].self, forKey: .entities)) ?? []
+        contains_secret_warning = (try? c.decode(Bool.self, forKey: .contains_secret_warning)) ?? false
+        revision = c.decodeFlexibleIntIfPresent(forKey: .revision) ?? 1
+        created_at = (try? c.decode(String.self, forKey: .created_at)) ?? ""
+        updated_at = (try? c.decode(String.self, forKey: .updated_at)) ?? created_at
+    }
+}
+
 private struct StatusResponse: Decodable {
     let status: String?
     let ok: Bool?
@@ -828,12 +941,14 @@ public final class GlassgateClient: ObservableObject {
     @Published public var harnesses: [HarnessSummary] = []
     @Published public var security: SecurityStatus = SecurityStatus(securityEpoch: 1, lockedDown: false, reason: nil)
     @Published public var approvals: [ApprovalItem] = []
+    @Published public var memorySuggestions: [MemorySuggestionItem] = []
     @Published public var receipts: [ReceiptItem] = []
     @Published public var userDevices: [UserDeviceSummary] = []
     @Published public var firewallOverview: FirewallOverview?
     @Published public var serverPushStatus: ServerPushStatus?
     @Published public var enableDiagnostics: Bool = false
     @Published public var busyApprovalIDs: Set<String> = []
+    @Published public var busyMemoryIDs: Set<String> = []
     @Published public var lastError: String?
     @Published public var isSessionExpired: Bool = false
     @Published public var statusNotice: String?
@@ -1053,13 +1168,24 @@ public final class GlassgateClient: ObservableObject {
             title: "Review with Face ID",
             options: [.foreground]
         )
-        let category = UNNotificationCategory(
+        let approvalCategory = UNNotificationCategory(
             identifier: "APPROVAL_REQUEST",
             actions: [openAction],
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([category])
+        let reviewMemoryAction = UNNotificationAction(
+            identifier: "OPEN_MEMORY_SUGGESTION",
+            title: "Review Memory Suggestion",
+            options: [.foreground]
+        )
+        let memoryCategory = UNNotificationCategory(
+            identifier: "MEMORY_SUGGESTION",
+            actions: [reviewMemoryAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([approvalCategory, memoryCategory])
 
         do {
             let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
@@ -1265,6 +1391,10 @@ public final class GlassgateClient: ObservableObject {
                                     self?.statusNotice = "Live notification ping received"
                                     self?.hapticSuccessCount += 1
                                 }
+                            } else if evName == "memory.suggested" {
+                                await MainActor.run {
+                                    self?.hapticSuccessCount += 1
+                                }
                             }
                             await self?.refreshAll()
                         }
@@ -1347,8 +1477,12 @@ public final class GlassgateClient: ObservableObject {
         }
     }
 
+    public var pendingMemorySuggestions: [MemorySuggestionItem] {
+        memorySuggestions.filter { $0.trust_status == "proposed" }
+    }
+
     public var pendingApprovalsCount: Int {
-        pendingApprovals.count + unlinkedFlaggedToolsForReview.count
+        pendingApprovals.count + unlinkedFlaggedToolsForReview.count + pendingMemorySuggestions.count
     }
 
     public var currentUserDevice: UserDeviceSummary? {
@@ -1562,6 +1696,7 @@ public final class GlassgateClient: ObservableObject {
             profiles[idx].userDeviceID = nil
         }
         approvals = []
+        memorySuggestions = []
         receipts = []
         workspaces = []
         harnesses = []
@@ -1628,6 +1763,12 @@ public final class GlassgateClient: ObservableObject {
                 method: "GET",
                 token: token
             )
+            async let globalMemoryReq: [String: [MemorySuggestionItem]]? = try? request(
+                baseURL: p.baseURL,
+                path: "/v1/memory?scope=all&trustStatus=proposed",
+                method: "GET",
+                token: token
+            )
             async let globalActivityReq: [String: [ReceiptItem]]? = try? request(
                 baseURL: p.baseURL,
                 path: "/v1/activity?scope=all&limit=80",
@@ -1653,8 +1794,9 @@ public final class GlassgateClient: ObservableObject {
                 token: token
             )
 
-            let (gApps, gActs, uDevs, fwOverview, pushStat) = await (
+            let (gApps, gMem, gActs, uDevs, fwOverview, pushStat) = await (
                 globalApprovalsReq,
+                globalMemoryReq,
                 globalActivityReq,
                 userDevicesReq,
                 firewallOverviewReq,
@@ -1664,6 +1806,11 @@ public final class GlassgateClient: ObservableObject {
                 self.approvals = apps
             } else if let ovApps = overview.approvals {
                 self.approvals = ovApps
+            }
+            if let mems = gMem?["memories"] {
+                self.memorySuggestions = mems.filter { $0.trust_status == "proposed" }
+            } else {
+                self.memorySuggestions = []
             }
             if let acts = gActs?["receipts"] {
                 self.receipts = acts
@@ -1706,8 +1853,10 @@ public final class GlassgateClient: ObservableObject {
                 if !p.workspaceID.isEmpty {
                     let apps: [String: [ApprovalItem]] = try await request(baseURL: p.baseURL, path: "/v1/approvals?workspaceId=\(p.workspaceID)", method: "GET", token: token)
                     let acts: [String: [ReceiptItem]] = try await request(baseURL: p.baseURL, path: "/v1/activity?workspaceId=\(p.workspaceID)", method: "GET", token: token)
+                    let mems: [String: [MemorySuggestionItem]]? = try? await request(baseURL: p.baseURL, path: "/v1/memory?workspaceId=\(p.workspaceID)&trustStatus=proposed", method: "GET", token: token)
                     self.approvals = apps["approvals"] ?? []
                     self.receipts = acts["receipts"] ?? []
+                    self.memorySuggestions = (mems?["memories"] ?? []).filter { $0.trust_status == "proposed" }
                 }
                 self.lastError = nil
                 self.isSessionExpired = false
@@ -1837,6 +1986,78 @@ public final class GlassgateClient: ObservableObject {
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let decoded = try? JSONDecoder().decode(FirewallOverview.self, from: data) {
             self.firewallOverview = decoded
+        }
+    }
+
+    // MARK: - Memory Suggestions
+
+    public func confirmMemorySuggestion(_ item: MemorySuggestionItem, decision: String) async {
+        guard !busyMemoryIDs.contains(item.id) else { return }
+        guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else {
+            lastError = "No active session. Pair this iPhone first."
+            return
+        }
+        let targetWorkspaceID = item.workspace_id ?? activeProfile.workspaceID
+        guard !targetWorkspaceID.isEmpty else {
+            lastError = "Missing workspace context for this memory suggestion."
+            return
+        }
+
+        busyMemoryIDs.insert(item.id)
+        defer { busyMemoryIDs.remove(item.id) }
+
+        struct ConfirmResp: Decodable {
+            let id: String?
+            let trustStatus: String?
+        }
+
+        do {
+            let _: ConfirmResp = try await request(
+                baseURL: activeProfile.baseURL,
+                path: "/v1/memory/\(item.id)/confirm",
+                method: "POST",
+                token: token,
+                jsonBody: [
+                    "workspaceId": targetWorkspaceID,
+                    "decision": decision
+                ]
+            )
+            memorySuggestions.removeAll { $0.id == item.id }
+            lastError = nil
+            statusNotice = decision == "confirmed" ? "Saved to Memory" : "Suggestion declined"
+            hapticSuccessCount += 1
+            await refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+            hapticWarningCount += 1
+        }
+    }
+
+    public func confirmAllMemorySuggestions(workspaceID: String, decision: String = "confirmed") async {
+        guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
+        struct ConfirmAllResp: Decodable {
+            let updatedCount: Int
+        }
+        do {
+            let resp: ConfirmAllResp = try await request(
+                baseURL: activeProfile.baseURL,
+                path: "/v1/memory/confirm-all",
+                method: "POST",
+                token: token,
+                jsonBody: [
+                    "workspaceId": workspaceID,
+                    "decision": decision
+                ]
+            )
+            lastError = nil
+            statusNotice = decision == "confirmed"
+                ? "Saved \(resp.updatedCount) memory \(resp.updatedCount == 1 ? "note" : "notes")"
+                : "Declined \(resp.updatedCount) \(resp.updatedCount == 1 ? "suggestion" : "suggestions")"
+            hapticSuccessCount += 1
+            await refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+            hapticWarningCount += 1
         }
     }
 

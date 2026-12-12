@@ -324,7 +324,7 @@ export function registerAuthRoutes(
       grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
-      scopes_supported: ['mcp:tools', 'memory:read', 'memory:propose', 'skills:read', 'git:sign'],
+      scopes_supported: ['mcp:tools', 'memory:read', 'memory:propose', 'memory:write', 'skills:read', 'git:sign'],
       client_id_metadata_document_supported: true,
     };
   };
@@ -339,7 +339,7 @@ export function registerAuthRoutes(
     return {
       resource,
       authorization_servers: [workspaceId ? `${config.publicUrl}/w/${workspaceId}` : config.publicUrl],
-      scopes_supported: ['mcp:tools', 'memory:read', 'memory:propose', 'skills:read'],
+      scopes_supported: ['mcp:tools', 'memory:read', 'memory:propose', 'memory:write', 'skills:read'],
       bearer_methods_supported: ['header'],
     };
   };

@@ -109,7 +109,7 @@ struct DeviceView: View {
                             Label {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Notifications")
-                                    Text("Alerts when an AI asks to act")
+                                    Text("Alerts for approvals and memory suggestions")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

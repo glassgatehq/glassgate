@@ -4987,14 +4987,80 @@ export function registerCoreRoutes(
   app.get('/v1/memory', async (req, reply) => {
     const human = await requireHuman(pool, req, reply);
     if (!human) return;
-    const q = req.query as { workspaceId?: string; vaultId?: string };
+    const q = req.query as {
+      workspaceId?: string;
+      scope?: string;
+      vaultId?: string;
+      trustStatus?: string;
+    };
+    const trustStatus = q.trustStatus
+      ? z.enum(['proposed', 'confirmed', 'rejected']).parse(q.trustStatus)
+      : null;
+
+    if (q.scope === 'all' || q.workspaceId === 'all') {
+      const wsRes = await pool.query<{ id: string; name: string; slug: string }>(
+        `SELECT w.id, w.name, w.slug
+         FROM workspace_members wm
+         JOIN workspaces w ON w.id = wm.workspace_id
+         WHERE wm.user_id = $1
+         ORDER BY w.created_at ASC`,
+        [human.userId],
+      );
+      const merged: Array<Record<string, unknown>> = [];
+      await Promise.all(
+        wsRes.rows.map(async (w) => {
+          try {
+            const rows = await withWorkspaceTransaction(
+              pool,
+              w.id,
+              async (client) => {
+                const res = await client.query(
+                  `SELECT m.id, m.workspace_id, m.vault_id, v.name AS vault_name, m.scope, m.category, m.classification,
+                          m.trust_status, m.source_origin, m.source_ref,
+                          m.title, m.content, m.entities, m.pinned, m.recall_count, m.last_recalled_at,
+                          m.supersedes_id, m.event_date,
+                          m.revision, m.contains_secret_warning, m.created_at, m.updated_at
+                   FROM memories m
+                   LEFT JOIN memory_vaults v ON v.id = m.vault_id AND v.workspace_id = m.workspace_id
+                   WHERE m.workspace_id = $1
+                     AND m.deleted_at IS NULL
+                     AND ($2::text IS NULL OR m.trust_status = $2)
+                   ORDER BY m.updated_at DESC
+                   LIMIT 50`,
+                  [w.id, trustStatus],
+                );
+                return res.rows as Array<Record<string, unknown>>;
+              },
+              { role: 'glassgate_app' },
+            );
+            for (const row of rows) {
+              merged.push({
+                ...row,
+                workspace_id: w.id,
+                workspace_name: w.name,
+                workspace_slug: w.slug,
+              });
+            }
+          } catch {
+            // Skip deleted workspace
+          }
+        }),
+      );
+      merged.sort(
+        (a, b) =>
+          new Date(String(b.updated_at ?? b.created_at ?? 0)).getTime() -
+          new Date(String(a.updated_at ?? a.created_at ?? 0)).getTime(),
+      );
+      return { memories: merged.slice(0, 100) };
+    }
+
     const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
     const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : null;
     if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
 
     const memories = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
       const res = await client.query(
-        `SELECT m.id, m.vault_id, v.name AS vault_name, m.scope, m.category, m.classification,
+        `SELECT m.id, m.workspace_id, m.vault_id, v.name AS vault_name, m.scope, m.category, m.classification,
                 m.trust_status, m.source_origin, m.source_ref,
                 m.title, m.content, m.entities, m.pinned, m.recall_count, m.last_recalled_at,
                 m.supersedes_id, m.event_date,
@@ -5004,8 +5070,9 @@ export function registerCoreRoutes(
          WHERE m.workspace_id = $1
            AND m.deleted_at IS NULL
            AND ($2::uuid IS NULL OR m.vault_id = $2)
+           AND ($3::text IS NULL OR m.trust_status = $3)
          ORDER BY m.pinned DESC, m.updated_at DESC LIMIT 200`,
-        [workspaceId, vaultId],
+        [workspaceId, vaultId, trustStatus],
       );
       return res.rows;
     }, { role: 'glassgate_app' });
@@ -5075,6 +5142,18 @@ export function registerCoreRoutes(
 
     const ok = await deleteMemory(pool, workspaceId, memoryId);
     if (!ok) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Memory not found', requestId: req.id });
+    await withWorkspaceTransaction(
+      pool,
+      workspaceId,
+      async (client) => {
+        await client.query(
+          `INSERT INTO outbox_events (workspace_id, event_type, payload)
+           VALUES ($1, 'memory.updated', $2::jsonb)`,
+          [workspaceId, JSON.stringify({ memoryId, deleted: true })],
+        );
+      },
+      { role: 'glassgate_app' },
+    );
     return { deleted: true };
   });
 
@@ -5087,6 +5166,18 @@ export function registerCoreRoutes(
 
     const ok = await confirmMemoryProposal(pool, body.workspaceId, memoryId, body.decision);
     if (!ok) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Memory not found', requestId: req.id });
+    await withWorkspaceTransaction(
+      pool,
+      body.workspaceId,
+      async (client) => {
+        await client.query(
+          `INSERT INTO outbox_events (workspace_id, event_type, payload)
+           VALUES ($1, 'memory.updated', $2::jsonb)`,
+          [body.workspaceId, JSON.stringify({ memoryId, trustStatus: body.decision })],
+        );
+      },
+      { role: 'glassgate_app' },
+    );
     return { id: memoryId, trustStatus: body.decision };
   });
 
@@ -5102,6 +5193,20 @@ export function registerCoreRoutes(
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
     const result = await confirmAllMemoryProposals(pool, body.workspaceId, body.decision);
+    if (result.updatedCount > 0) {
+      await withWorkspaceTransaction(
+        pool,
+        body.workspaceId,
+        async (client) => {
+          await client.query(
+            `INSERT INTO outbox_events (workspace_id, event_type, payload)
+             VALUES ($1, 'memory.updated', $2::jsonb)`,
+            [body.workspaceId, JSON.stringify({ updatedCount: result.updatedCount, trustStatus: body.decision })],
+          );
+        },
+        { role: 'glassgate_app' },
+      );
+    }
     return { updatedCount: result.updatedCount, decision: body.decision };
   });
 
@@ -6190,7 +6295,7 @@ export function registerCoreRoutes(
             }>(
               `SELECT status, last_error, updated_at
                FROM jobs
-               WHERE workspace_id = $1 AND job_type IN ('apns.notify_test', 'apns.notify_approval')
+               WHERE workspace_id = $1 AND job_type IN ('apns.notify_test', 'apns.notify_approval', 'apns.notify_memory_suggestion')
                ORDER BY updated_at DESC
                LIMIT 1`,
               [wsId],
@@ -6306,7 +6411,7 @@ export function registerCoreRoutes(
         }>(
           `SELECT status, last_error, updated_at
            FROM jobs
-           WHERE workspace_id = $1 AND job_type IN ('apns.notify_test', 'apns.notify_approval')
+           WHERE workspace_id = $1 AND job_type IN ('apns.notify_test', 'apns.notify_approval', 'apns.notify_memory_suggestion')
            ORDER BY updated_at DESC
            LIMIT 1`,
           [body.workspaceId],

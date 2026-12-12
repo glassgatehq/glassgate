@@ -69,10 +69,12 @@ final class MacCompanionStore: ObservableObject {
     @Published var activeWorkspaceName: String = "Space"
     @Published var workspaces: [MacWorkspaceSummary] = []
     @Published var approvals: [MacApprovalItem] = []
+    @Published var memorySuggestions: [MacMemorySuggestionItem] = []
     @Published var receipts: [MacReceiptItem] = []
 
     // UI Feedback & Busy Tracking
     @Published var busyApprovalIDs: Set<String> = []
+    @Published var busyMemoryIDs: Set<String> = []
     @Published var isPairing = false
     @Published var isSendingTestApproval = false
     @Published var serverURLInput = ""
@@ -168,6 +170,14 @@ final class MacCompanionStore: ObservableObject {
 
     var pendingApprovalsCount: Int {
         pendingApprovals.count
+    }
+
+    var pendingMemorySuggestions: [MacMemorySuggestionItem] {
+        memorySuggestions.filter { $0.trust_status == "proposed" }
+    }
+
+    var totalPendingInboxCount: Int {
+        pendingApprovalsCount + pendingMemorySuggestions.count
     }
 
     var overallStatusLabel: String {
@@ -395,8 +405,22 @@ final class MacCompanionStore: ObservableObject {
     private func requestNotificationAuthorizationIfBundled() {
         guard !notificationsRequested, Bundle.main.bundleIdentifier != nil else { return }
         notificationsRequested = true
+        let center = UNUserNotificationCenter.current()
+        let approvalCategory = UNNotificationCategory(
+            identifier: "APPROVAL_REQUEST",
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let memoryCategory = UNNotificationCategory(
+            identifier: "MEMORY_SUGGESTION",
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([approvalCategory, memoryCategory])
         Task { [weak self] in
-            let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
             self?.notificationsAuthorized = granted
         }
     }
@@ -407,8 +431,26 @@ final class MacCompanionStore: ObservableObject {
         content.title = "Glassgate Approval Requested"
         content.body = "Review and authorize a pending AI request with Touch ID."
         content.sound = .default
+        content.categoryIdentifier = "APPROVAL_REQUEST"
         let req = UNNotificationRequest(
             identifier: "glassgate.approval.\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    private func postLocalMemorySuggestionNotificationIfBundled(count: Int = 1) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = count > 1 ? "Glassgate Memory Suggestions" : "Glassgate Memory Suggestion"
+        content.body = count > 1
+            ? "Open Glassgate to review \(count) new memory suggestions."
+            : "Open Glassgate to review a new memory suggestion."
+        content.sound = .default
+        content.categoryIdentifier = "MEMORY_SUGGESTION"
+        let req = UNNotificationRequest(
+            identifier: "glassgate.memory.\(UUID().uuidString)",
             content: content,
             trigger: nil
         )
@@ -443,15 +485,40 @@ final class MacCompanionStore: ObservableObject {
                     if let http = response as? HTTPURLResponse, http.statusCode == 200 {
                         await MainActor.run { self?.sseConnected = true }
                     }
+                    var awaitingMemoryData = false
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
                         if line.hasPrefix("event:") {
+                            if awaitingMemoryData {
+                                awaitingMemoryData = false
+                                await MainActor.run { self?.postLocalMemorySuggestionNotificationIfBundled(count: 1) }
+                                await self?.refreshRemoteState()
+                            }
                             let evName = line.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
                             if evName == "approval.created" {
                                 await MainActor.run { self?.postLocalApprovalNotificationIfBundled() }
+                                await self?.refreshRemoteState()
+                            } else if evName == "memory.suggested" {
+                                awaitingMemoryData = true
+                            } else {
+                                await self?.refreshRemoteState()
                             }
+                        } else if awaitingMemoryData && line.hasPrefix("data:") {
+                            awaitingMemoryData = false
+                            let rawData = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+                            var count = 1
+                            if let data = rawData.data(using: .utf8),
+                               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                               let n = obj["count"] as? Int, n > 1 {
+                                count = n
+                            }
+                            await MainActor.run { self?.postLocalMemorySuggestionNotificationIfBundled(count: count) }
                             await self?.refreshRemoteState()
                         }
+                    }
+                    if awaitingMemoryData {
+                        await MainActor.run { self?.postLocalMemorySuggestionNotificationIfBundled(count: 1) }
+                        await self?.refreshRemoteState()
                     }
                 } catch {
                     await MainActor.run { self?.sseConnected = false }
@@ -526,17 +593,28 @@ final class MacCompanionStore: ObservableObject {
                 method: "GET",
                 token: token
             )
+            async let globalMemReq: [String: [MacMemorySuggestionItem]]? = try? apiRequest(
+                baseURL: apiURL,
+                path: "/v1/memory?scope=all&trustStatus=proposed",
+                method: "GET",
+                token: token
+            )
             async let globalLogsReq: [String: [MacReceiptItem]]? = try? apiRequest(
                 baseURL: apiURL,
                 path: "/v1/activity?scope=all&limit=80",
                 method: "GET",
                 token: token
             )
-            let (gApps, gLogs) = await (globalAppsReq, globalLogsReq)
+            let (gApps, gMem, gLogs) = await (globalAppsReq, globalMemReq, globalLogsReq)
             if let apps = gApps?["approvals"] {
                 self.approvals = apps
             } else if let ovApps = overview.approvals {
                 self.approvals = ovApps
+            }
+            if let mems = gMem?["memories"] {
+                self.memorySuggestions = mems.filter { $0.trust_status == "proposed" }
+            } else {
+                self.memorySuggestions = []
             }
             if let logs = gLogs?["receipts"] {
                 self.receipts = logs
@@ -584,8 +662,15 @@ final class MacCompanionStore: ObservableObject {
                         method: "GET",
                         token: token
                     )
+                    let mems: [String: [MacMemorySuggestionItem]]? = try? await apiRequest(
+                        baseURL: apiURL,
+                        path: "/v1/memory?workspaceId=\(activeWorkspaceID)&trustStatus=proposed",
+                        method: "GET",
+                        token: token
+                    )
                     self.approvals = apps["approvals"] ?? []
                     self.receipts = logs["receipts"] ?? []
+                    self.memorySuggestions = (mems?["memories"] ?? []).filter { $0.trust_status == "proposed" }
                 }
                 self.syncPopupWithApprovals(self.approvals)
                 self.lastError = nil
@@ -831,6 +916,74 @@ final class MacCompanionStore: ObservableObject {
             MacGlassgateTelemetry.shared.capture("macos_approval_decided", properties: [
                 "decision": "denied"
             ])
+            await refreshRemoteState()
+        } catch {
+            lastError = describeError(error)
+        }
+    }
+
+    // MARK: - Memory Suggestions
+
+    func confirmMemorySuggestion(_ item: MacMemorySuggestionItem, decision: String) async {
+        guard !busyMemoryIDs.contains(item.id) else { return }
+        guard let apiURL = pairedApiURL, let token = sessionToken, !token.isEmpty else {
+            lastError = "Mac session unavailable. Re-link this Mac."
+            return
+        }
+        let targetWorkspaceID = item.workspace_id ?? activeWorkspaceID
+        guard !targetWorkspaceID.isEmpty else {
+            lastError = "Missing Space context for this memory suggestion."
+            return
+        }
+
+        busyMemoryIDs.insert(item.id)
+        defer { busyMemoryIDs.remove(item.id) }
+
+        struct ConfirmResp: Decodable {
+            let id: String?
+            let trustStatus: String?
+        }
+
+        do {
+            let _: ConfirmResp = try await apiRequest(
+                baseURL: apiURL,
+                path: "/v1/memory/\(item.id)/confirm",
+                method: "POST",
+                token: token,
+                jsonBody: [
+                    "workspaceId": targetWorkspaceID,
+                    "decision": decision
+                ]
+            )
+            memorySuggestions.removeAll { $0.id == item.id }
+            lastError = nil
+            statusNotice = decision == "confirmed" ? "Saved to Memory" : "Suggestion declined"
+            await refreshRemoteState()
+        } catch {
+            lastError = describeError(error)
+        }
+    }
+
+    func confirmAllMemorySuggestions(workspaceID: String, decision: String = "confirmed") async {
+        guard let apiURL = pairedApiURL, let token = sessionToken, !token.isEmpty else { return }
+        struct ConfirmAllResp: Decodable {
+            let updatedCount: Int
+        }
+        do {
+            let resp: ConfirmAllResp = try await apiRequest(
+                baseURL: apiURL,
+                path: "/v1/memory/confirm-all",
+                method: "POST",
+                token: token,
+                jsonBody: [
+                    "workspaceId": workspaceID,
+                    "decision": decision
+                ]
+            )
+            lastError = nil
+            statusNotice = decision == "confirmed"
+                ? "Saved \(resp.updatedCount) memory \(resp.updatedCount == 1 ? "note" : "notes")"
+                : "Declined \(resp.updatedCount) \(resp.updatedCount == 1 ? "suggestion" : "suggestions")"
             await refreshRemoteState()
         } catch {
             lastError = describeError(error)
@@ -1209,6 +1362,7 @@ final class MacCompanionStore: ObservableObject {
         currentPinnedTLS = nil
         workspaces = []
         approvals = []
+        memorySuggestions = []
         receipts = []
         activeWorkspaceID = ""
         activeWorkspaceName = "Space"

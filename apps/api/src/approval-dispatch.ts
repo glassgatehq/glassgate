@@ -1035,6 +1035,16 @@ export async function dispatchApprovedInvocation(params: {
     try {
       await consumeSingleUseGrant(pool, workspaceId, grantId, row.operation_digest);
       let data: unknown;
+      let memoryNotification: {
+        memoryId?: string | null;
+        vaultId?: string | null;
+        vaultName?: string | null;
+        count: number;
+        scope: string;
+        source: 'memory_propose' | 'memory_extract' | 'memory_bank_update';
+        trustStatus: 'proposed' | 'confirmed';
+        idempotencyKey?: string;
+      } | null = null;
 
       if (meta.toolName === 'github_read_file') {
         const repo = String(args.repo ?? '');
@@ -1189,7 +1199,7 @@ export async function dispatchApprovedInvocation(params: {
           fwMem?.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
             ? fwMem.sanitizedResult
             : content;
-        data = await createOrProposeMemory(pool, {
+        const created = await createOrProposeMemory(pool, {
           workspaceId,
           vaultId,
           scope,
@@ -1203,6 +1213,16 @@ export async function dispatchApprovedInvocation(params: {
           supersedesId: typeof args.supersedesId === 'string' ? args.supersedesId : undefined,
           autoConfirm: true,
         });
+        data = created;
+        memoryNotification = {
+          memoryId: created.id,
+          vaultId: created.vaultId,
+          vaultName: created.vaultName,
+          count: 1,
+          scope,
+          source: 'memory_propose',
+          trustStatus: created.trustStatus === 'confirmed' ? 'confirmed' : 'proposed',
+        };
       } else if (meta.toolName === 'memory_extract') {
         const rawText = String(args.text ?? '');
         const scope = String(args.scope ?? 'default');
@@ -1224,7 +1244,7 @@ export async function dispatchApprovedInvocation(params: {
           fwMem?.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
             ? fwMem.sanitizedResult
             : rawText;
-        data = await ingestTextAsMemories(pool, {
+        const extracted = await ingestTextAsMemories(pool, {
           workspaceId,
           vaultId,
           rawText: safeText,
@@ -1239,6 +1259,28 @@ export async function dispatchApprovedInvocation(params: {
           autoConfirm: true,
           forceProposal: true,
         });
+        data = extracted;
+        const proposedBatch = extracted.memories.filter((m) => m.trustStatus === 'proposed');
+        if (proposedBatch.length > 0) {
+          memoryNotification = {
+            memoryId: proposedBatch[0]?.id ?? null,
+            vaultId: proposedBatch[0]?.vaultId ?? vaultId ?? null,
+            count: proposedBatch.length,
+            scope,
+            source: 'memory_extract',
+            trustStatus: 'proposed',
+            idempotencyKey: `apns:memory-extract:${row.id}`,
+          };
+        } else if (extracted.memories.length > 0) {
+          memoryNotification = {
+            memoryId: extracted.memories[0]?.id ?? null,
+            vaultId: extracted.memories[0]?.vaultId ?? vaultId ?? null,
+            count: extracted.memories.length,
+            scope,
+            source: 'memory_extract',
+            trustStatus: 'confirmed',
+          };
+        }
       } else if (meta.toolName === 'memory_bank_read') {
         const mode = args.mode === 'index' || args.mode === 'full' ? args.mode : undefined;
         const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
@@ -1276,7 +1318,7 @@ export async function dispatchApprovedInvocation(params: {
           fwMem?.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
             ? fwMem.sanitizedResult
             : content;
-        data = await createOrProposeMemory(pool, {
+        const created = await createOrProposeMemory(pool, {
           workspaceId,
           vaultId,
           scope: 'memory-bank',
@@ -1289,6 +1331,16 @@ export async function dispatchApprovedInvocation(params: {
           actorId: row.agent_id,
           autoConfirm: true,
         });
+        data = created;
+        memoryNotification = {
+          memoryId: created.id,
+          vaultId: created.vaultId,
+          vaultName: created.vaultName,
+          count: 1,
+          scope: 'memory-bank',
+          source: 'memory_bank_update',
+          trustStatus: created.trustStatus === 'confirmed' ? 'confirmed' : 'proposed',
+        };
       } else if (meta.toolName === 'skill_list') {
         const dbSkills = await withWorkspaceTransaction(
           pool,
@@ -1367,6 +1419,61 @@ export async function dispatchApprovedInvocation(params: {
             "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
             [row.id, JSON.stringify(data)],
           );
+          if (memoryNotification && memoryNotification.count > 0) {
+            if (memoryNotification.trustStatus === 'proposed') {
+              await client.query(
+                `INSERT INTO outbox_events (workspace_id, event_type, payload)
+                 VALUES ($1, 'memory.suggested', $2::jsonb)`,
+                [
+                  workspaceId,
+                  JSON.stringify({
+                    memoryId: memoryNotification.memoryId ?? null,
+                    vaultId: memoryNotification.vaultId ?? null,
+                    vaultName: memoryNotification.vaultName ?? null,
+                    count: memoryNotification.count,
+                    scope: memoryNotification.scope,
+                    source: memoryNotification.source,
+                  }),
+                ],
+              );
+              const key =
+                memoryNotification.idempotencyKey ??
+                (memoryNotification.memoryId
+                  ? `apns:memory:${memoryNotification.memoryId}`
+                  : `apns:memory:${row.id}`);
+              await client.query(
+                `INSERT INTO jobs (workspace_id, job_type, payload, idempotency_key)
+                 VALUES ($1, 'apns.notify_memory_suggestion', $2::jsonb, $3)
+                 ON CONFLICT (idempotency_key) DO NOTHING`,
+                [
+                  workspaceId,
+                  JSON.stringify({
+                    memoryId: memoryNotification.memoryId ?? null,
+                    count: memoryNotification.count,
+                    source: memoryNotification.source,
+                  }),
+                  key,
+                ],
+              );
+            } else {
+              await client.query(
+                `INSERT INTO outbox_events (workspace_id, event_type, payload)
+                 VALUES ($1, 'memory.updated', $2::jsonb)`,
+                [
+                  workspaceId,
+                  JSON.stringify({
+                    memoryId: memoryNotification.memoryId ?? null,
+                    vaultId: memoryNotification.vaultId ?? null,
+                    vaultName: memoryNotification.vaultName ?? null,
+                    count: memoryNotification.count,
+                    scope: memoryNotification.scope,
+                    source: memoryNotification.source,
+                    trustStatus: 'confirmed',
+                  }),
+                ],
+              );
+            }
+          }
         },
         { role: 'glassgate_app' },
       );
