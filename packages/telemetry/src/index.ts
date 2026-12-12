@@ -65,7 +65,7 @@ export function resolveTelemetryConfig(options: ResolveTelemetryOptions = {}): T
     host,
     distinctId,
     service: options.service ?? 'glassgate',
-    version: options.version ?? '0.3.1',
+    version: options.version ?? '0.4.0',
   };
 }
 
@@ -195,7 +195,7 @@ export function createNoopTelemetryClient(service = 'glassgate'): TelemetryClien
       host: 'https://eu.i.posthog.com',
       distinctId: 'gg_inst_noop',
       service,
-      version: '0.3.1',
+      version: '0.4.0',
     },
   });
 }

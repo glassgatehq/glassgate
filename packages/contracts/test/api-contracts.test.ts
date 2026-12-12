@@ -59,7 +59,7 @@ describe('API Contracts Registry & OpenAPI Generation', () => {
     const ok = validateContractResponse('healthz', 200, {
       status: 'ok',
       service: 'glassgate-api',
-      version: '0.3.1',
+      version: '0.4.0',
     });
     expect(ok.ok).toBe(true);
 
