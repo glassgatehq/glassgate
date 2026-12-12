@@ -167,7 +167,7 @@ jobs:
     name: iOS Companion Swift Tests
     needs: changes
     if: needs.changes.outputs.ios == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - name: Install XcodeGen and regenerate project

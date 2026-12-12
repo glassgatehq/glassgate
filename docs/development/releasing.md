@@ -139,7 +139,7 @@ If signing secrets are omitted (e.g. on community forks), `apps/macos/bundle.sh`
 
 ## 6. iOS Companion Cloud Build & TestFlight / App Store Connect (`ios-v*`)
 
-The native SwiftUI iOS companion (`apps/ios`, bundle ID `com.glassgate.companion`) is built, tested, archived, signed, and uploaded directly to **App Store Connect / TestFlight** on GitHub Actions `macos-15` runners via [`.github/workflows/release-ios.yml`](../../.github/workflows/release-ios.yml).
+The native SwiftUI iOS companion (`apps/ios`, bundle ID `com.glassgate.companion`) is built, tested, archived, signed, and uploaded directly to **App Store Connect / TestFlight** on GitHub Actions `macos-26` runners (Xcode 26 / iOS 26 SDK) via [`.github/workflows/release-ios.yml`](../../.github/workflows/release-ios.yml).
 
 ### Triggers
 
