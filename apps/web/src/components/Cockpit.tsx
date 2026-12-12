@@ -70,6 +70,7 @@ import type {
   FirewallConnectionBoundary,
   FlaggedToolItem,
   HarnessItem,
+  InstancePushSettings,
   MemoryEntitySummary,
   MemoryItem,
   MemoryVaultItem,
@@ -77,6 +78,7 @@ import type {
   PasskeySummary,
   PermissionProfileItem,
   PolicyRecord,
+  PushRelayCheckResult,
   ReceiptItem,
   SecurityState,
   SkillItem,
@@ -440,6 +442,7 @@ export function Cockpit({
     envAdminEmails?: string[];
     totalUsers?: number;
   } | null>(null);
+  const [pushSettings, setPushSettings] = useState<InstancePushSettings | null>(null);
 
   const refreshAll = useCallback(
     async (
@@ -511,7 +514,7 @@ export function Cockpit({
           setWorkspaceId(targetWsId);
         }
 
-        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes] = await Promise.all([
+        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes, pushSettingsRes] = await Promise.all([
           apiFetch<{ agents: AgentItem[] }>(`/v1/agents?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ connections: ConnectionItem[] }>(`/v1/connections?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ approvals: ApprovalItem[] }>(`/v1/approvals?workspaceId=${targetWsId}`, { token: activeToken }),
@@ -565,6 +568,7 @@ export function Cockpit({
             envAdminEmails?: string[];
             totalUsers?: number;
           }>('/v1/instance/settings', { token: activeToken }).catch(() => null),
+          apiFetch<InstancePushSettings>('/v1/instance/push-settings', { token: activeToken }).catch(() => null),
         ]);
 
         setAgents(agRes.agents);
@@ -592,6 +596,9 @@ export function Cockpit({
         }
         if (instRes) {
           setInstanceSettings(instRes);
+        }
+        if (pushSettingsRes) {
+          setPushSettings(pushSettingsRes);
         }
       } catch (err) {
         setBanner(err instanceof Error ? err.message : 'Refresh failed');
@@ -2687,6 +2694,29 @@ export function Cockpit({
                 userDevices={userDevices}
                 devices={devices}
                 pairingOutput={pairingOutput}
+                hostedMode={hostedMode}
+                pushSettings={pushSettings}
+                onEnrollPushRelay={async (input) => {
+                  const updated = await apiFetch<InstancePushSettings>('/v1/instance/push-settings/enroll-relay', {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify(input ?? { preset: 'official' }),
+                  });
+                  setPushSettings(updated);
+                  setBanner('iPhone push notifications enabled via Glassgate Push Relay.');
+                  return updated;
+                }}
+                onTestNotification={async () => {
+                  return apiFetch<NotificationTestResult>('/v1/notifications/test', {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({ workspaceId }),
+                  });
+                }}
+                onOpenPushSettings={() => {
+                  setSettingsSubTab('general');
+                  navigateTab('settings');
+                }}
                 onCreatePairing={async (input) => {
                   const res = await apiFetch<{
                     pairingToken: string;
@@ -2953,6 +2983,32 @@ export function Cockpit({
                     body: JSON.stringify(input),
                   });
                   setInstanceSettings(updated);
+                }}
+                pushSettings={pushSettings}
+                onUpdatePushSettings={async (input) => {
+                  const updated = await apiFetch<InstancePushSettings>('/v1/instance/push-settings', {
+                    method: 'PATCH',
+                    token,
+                    body: JSON.stringify(input),
+                  });
+                  setPushSettings(updated);
+                  return updated;
+                }}
+                onEnrollPushRelay={async (input) => {
+                  const updated = await apiFetch<InstancePushSettings>('/v1/instance/push-settings/enroll-relay', {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify(input ?? { preset: 'official' }),
+                  });
+                  setPushSettings(updated);
+                  return updated;
+                }}
+                onCheckPushRelay={async (input) => {
+                  return apiFetch<PushRelayCheckResult>('/v1/instance/push-settings/check-relay', {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify(input ?? { preset: 'official' }),
+                  });
                 }}
                 onExportBackup={async ({ scope, workspaceId: targetWsId, sections }) => {
                   const params = new URLSearchParams();

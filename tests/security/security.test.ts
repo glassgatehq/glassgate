@@ -2023,4 +2023,136 @@ describe('Mandatory Security Release Tests (RLS, Replay, Race, Lockdown, Scope)'
       await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[ownerUserId, memberUserId]]).catch(() => {});
     }
   });
+
+  it('enforces instance_push_settings PostgreSQL column ACLs, owner/hosted guards, and SSRF protection on custom relay URLs', async () => {
+    // 1. Seed a synthetic relay private key + bearer token in instance_push_settings
+    await pool.query(
+      `UPDATE instance_push_settings
+       SET mode = 'relay',
+           relay_preset = 'official',
+           relay_url = 'https://push.glassgate.org',
+           relay_private_key_pem = 'synthetic-private-key-material',
+           relay_bearer_token = 'synthetic-bearer-token-material-123456',
+           has_relay_credentials = true
+       WHERE id = 1`,
+    );
+
+    try {
+      // 2. glassgate_app MUST be denied SELECT on secret columns (relay_private_key_pem & relay_bearer_token)
+      await expect(
+        withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+          await client.query('SELECT relay_private_key_pem FROM instance_push_settings WHERE id = 1');
+        }, { role: 'glassgate_app' }),
+      ).rejects.toThrow(/permission denied/i);
+
+      await expect(
+        withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+          await client.query('SELECT relay_bearer_token FROM instance_push_settings WHERE id = 1');
+        }, { role: 'glassgate_app' }),
+      ).rejects.toThrow(/permission denied/i);
+
+      // 3. glassgate_app CAN read non-secret columns
+      const nonSecret = await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+        const res = await client.query<{ mode: string; has_relay_credentials: boolean }>(
+          'SELECT mode, has_relay_credentials FROM instance_push_settings WHERE id = 1',
+        );
+        return res.rows[0];
+      }, { role: 'glassgate_app' });
+      expect(nonSecret).toEqual({ mode: 'relay', has_relay_credentials: true });
+
+      // 4. glassgate_executor MUST have zero privileges on instance_push_settings (least privilege)
+      await expect(
+        withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+          await client.query('SELECT mode FROM instance_push_settings WHERE id = 1');
+        }, { role: 'glassgate_executor' }),
+      ).rejects.toThrow(/permission denied/i);
+
+      // 5. glassgate_worker CAN read secret columns and update cert metadata, but CANNOT mutate mode/relay_url
+      const workerRead = await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+        const res = await client.query<{ relay_private_key_pem: string }>(
+          'SELECT relay_private_key_pem FROM instance_push_settings WHERE id = 1',
+        );
+        await client.query(
+          "UPDATE instance_push_settings SET relay_certificate = 'renewed.cert', updated_at = now() WHERE id = 1",
+        );
+        return res.rows[0]?.relay_private_key_pem;
+      }, { role: 'glassgate_worker' });
+      expect(workerRead).toBe('synthetic-private-key-material');
+
+      await expect(
+        withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+          await client.query("UPDATE instance_push_settings SET relay_url = 'https://evil.example' WHERE id = 1");
+        }, { role: 'glassgate_worker' }),
+      ).rejects.toThrow(/permission denied/i);
+
+      // 6. API SSRF, non-owner, and hosted-mode enforcement
+      const selfHosted = await buildApp({ pool, allowDevAuth: true, hostedMode: false, telemetryDisabled: true });
+      const hosted = await buildApp({ pool, allowDevAuth: true, hostedMode: true, telemetryDisabled: true });
+      try {
+        const ownerLogin = await selfHosted.app.inject({
+          method: 'POST',
+          url: '/v1/auth/dev-session',
+          payload: { email: 'founder@glassgate.local' },
+        });
+        const ownerToken = ownerLogin.json<{ token: string }>().token;
+
+        // SSRF blocked for internal/metadata/HTTP custom relay URLs
+        for (const badUrl of [
+          'http://executor:4002/internal/credentials/seal',
+          'https://169.254.169.254/latest/meta-data/',
+          'https://127.0.0.1:8080',
+          'https://localhost:8080',
+        ]) {
+          const ssrfRes = await selfHosted.app.inject({
+            method: 'PATCH',
+            url: '/v1/instance/push-settings',
+            headers: { Authorization: `Bearer ${ownerToken}` },
+            payload: { mode: 'relay', relayPreset: 'custom', relayUrl: badUrl },
+          });
+          expect(ssrfRes.statusCode).toBe(400);
+          expect(ssrfRes.json().code).toBe('SSRF_BLOCKED');
+        }
+
+        // Hosted mode locks push settings endpoints with 403
+        const hostedPatch = await hosted.app.inject({
+          method: 'PATCH',
+          url: '/v1/instance/push-settings',
+          headers: { Authorization: `Bearer ${ownerToken}` },
+          payload: { mode: 'relay', relayPreset: 'official' },
+        });
+        expect(hostedPatch.statusCode).toBe(403);
+        expect(hostedPatch.json().code).toBe('HOSTED_MODE_LOCKED');
+
+        // Backup export NEVER leaks relay_private_key_pem or relay_bearer_token
+        const backupRes = await selfHosted.app.inject({
+          method: 'GET',
+          url: `/v1/backups/export?scope=instance&workspaceId=${DEMO_IDS.workspaceId}&includeInstanceSettings=true`,
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        });
+        expect(backupRes.statusCode).toBe(200);
+        expect(backupRes.body).not.toContain('synthetic-private-key-material');
+        expect(backupRes.body).not.toContain('synthetic-bearer-token-material');
+      } finally {
+        await selfHosted.app.close();
+        await hosted.app.close();
+      }
+    } finally {
+      await pool.query(
+        `UPDATE instance_push_settings
+         SET mode = 'off',
+             relay_preset = 'official',
+             relay_url = NULL,
+             relay_instance_id = NULL,
+             relay_public_key_spki = NULL,
+             relay_certificate = NULL,
+             relay_cert_expires_at = NULL,
+             relay_cert_renew_after = NULL,
+             relay_private_key_pem = NULL,
+             relay_bearer_token = NULL,
+             has_relay_credentials = false,
+             updated_by = NULL
+         WHERE id = 1`,
+      );
+    }
+  });
 });

@@ -6,9 +6,28 @@ import { importPKCS8, SignJWT } from 'jose';
 import type { Pool } from 'pg';
 import pino from 'pino';
 import { createPgPool } from '@glassgate/database';
+import {
+  renewPushRelayCertificate,
+  resolveEffectivePushConfig,
+  sendViaPushRelay,
+  type InstancePushDbRow,
+  type PushDeliveryMode,
+  type RelayHttpRequester,
+  type ResolvedPushConfig,
+} from '@glassgate/integrations';
 import { TelemetryClient, createNoopTelemetryClient, resolveTelemetryConfig } from '@glassgate/telemetry';
 
-const logger = pino({ name: 'glassgate-worker' });
+const logger = pino({
+  name: 'glassgate-worker',
+  redact: [
+    '*.apnsToken',
+    '*.deviceToken',
+    '*.apnsPrivateKey',
+    '*.relayPrivateKeyPem',
+    '*.relayBearerToken',
+    '*.authorization',
+  ],
+});
 
 function loadDotEnvIfPresent() {
   if (process.env.NODE_ENV === 'test' || process.env.VITEST) return;
@@ -53,6 +72,26 @@ export interface ApnsConfig {
   useSandbox?: boolean;
 }
 
+export interface WorkerPushOptions {
+  hostedMode?: boolean;
+  pushModeEnv?: string;
+  pushRelayUrlEnv?: string;
+  pushRelayTokenEnv?: string;
+  allowLocalRelayForTest?: boolean;
+  relayRequester?: RelayHttpRequester;
+  disableCoalescing?: boolean;
+  coalesceWindowMs?: number;
+}
+
+const DEFAULT_COALESCE_WINDOW_MS = 10_000;
+const recentApprovalPushByTarget = new Map<string, number>();
+
+function isTruthyFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const lower = raw.trim().toLowerCase();
+  return lower === 'true' || lower === '1' || lower === 'yes' || lower === 'on';
+}
+
 async function loadApnsPrivateKeyPem(apnsConfig: ApnsConfig): Promise<string | null> {
   if (apnsConfig.privateKey && apnsConfig.privateKey.trim().length > 0) {
     let raw = apnsConfig.privateKey.trim();
@@ -83,12 +122,20 @@ async function loadApnsPrivateKeyPem(apnsConfig: ApnsConfig): Promise<string | n
   return fs.readFile(apnsConfig.privateKeyPath, 'utf8');
 }
 
+const PERMANENT_APNS_REMOVE_REASONS = new Set([
+  'Unregistered',
+  'ExpiredToken',
+  'BadDeviceToken',
+  'DeviceTokenNotForTopic',
+  'TopicDisallowed',
+]);
+
 export async function sendGenericApnsNotification(
   apnsConfig: ApnsConfig,
   deviceToken: string,
   approvalId: string,
   options?: { title?: string; body?: string; kind?: string; category?: string; memoryId?: string; count?: number },
-): Promise<{ delivered: boolean; status: string }> {
+): Promise<{ delivered: boolean; status: string; removeToken?: boolean; retryable?: boolean }> {
   if (
     !apnsConfig.keyId ||
     !apnsConfig.teamId ||
@@ -143,7 +190,7 @@ export async function sendGenericApnsNotification(
 
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (res: { delivered: boolean; status: string }) => {
+    const finish = (res: { delivered: boolean; status: string; removeToken?: boolean; retryable?: boolean }) => {
       if (settled) return;
       settled = true;
       resolve(res);
@@ -155,7 +202,7 @@ export async function sendGenericApnsNotification(
       } catch {
         // ignore
       }
-      finish({ delivered: false, status: 'apns_timeout' });
+      finish({ delivered: false, status: 'apns_timeout', retryable: true });
     }, 10_000);
 
     client.on('error', (err) => {
@@ -165,7 +212,7 @@ export async function sendGenericApnsNotification(
       } catch {
         // ignore
       }
-      finish({ delivered: false, status: `apns_error:${err.message}` });
+      finish({ delivered: false, status: `apns_error:${err.message}`, retryable: true });
     });
 
     const req = client.request({
@@ -174,6 +221,7 @@ export async function sendGenericApnsNotification(
       authorization: `bearer ${jwt}`,
       'apns-topic': apnsConfig.bundleId,
       'apns-push-type': 'alert',
+      'apns-priority': '10',
       'content-type': 'application/json',
     });
     req.setEncoding('utf8');
@@ -192,7 +240,7 @@ export async function sendGenericApnsNotification(
       } catch {
         // ignore
       }
-      finish({ delivered: false, status: `apns_req_error:${err.message}` });
+      finish({ delivered: false, status: `apns_req_error:${err.message}`, retryable: true });
     });
     req.on('end', () => {
       clearTimeout(timer);
@@ -205,9 +253,20 @@ export async function sendGenericApnsNotification(
         finish({ delivered: true, status: 'http_200' });
       } else {
         const trimmedBody = body.trim().slice(0, 180);
+        let reason: string | undefined;
+        try {
+          const parsed = JSON.parse(body) as { reason?: unknown };
+          if (typeof parsed.reason === 'string') reason = parsed.reason;
+        } catch {
+          // ignore
+        }
+        const removeToken = status === 410 || Boolean(reason && PERMANENT_APNS_REMOVE_REASONS.has(reason));
+        const retryable = status === 429 || status >= 500;
         finish({
           delivered: false,
           status: trimmedBody ? `http_${status}:${trimmedBody}` : `http_${status}`,
+          removeToken,
+          retryable,
         });
       }
     });
@@ -215,10 +274,141 @@ export async function sendGenericApnsNotification(
   });
 }
 
+async function loadWorkerPushConfig(
+  pool: Pool,
+  apnsConfig: ApnsConfig,
+  options?: WorkerPushOptions,
+): Promise<ResolvedPushConfig> {
+  const dbRes = await pool
+    .query<InstancePushDbRow>(
+      `SELECT mode, relay_preset, relay_url, relay_auth_mode, relay_instance_id,
+              relay_public_key_spki, relay_certificate, relay_cert_expires_at,
+              relay_cert_renew_after, relay_private_key_pem, relay_bearer_token,
+              has_relay_credentials, updated_by, updated_at
+       FROM instance_push_settings
+       WHERE id = 1`,
+    )
+    .catch(() => ({ rows: [] as InstancePushDbRow[] }));
+
+  const row = dbRes.rows[0] ?? null;
+  return resolveEffectivePushConfig({
+    env: {
+      hostedMode: options?.hostedMode ?? isTruthyFlag(process.env.GLASSGATE_HOSTED_MODE),
+      pushModeEnv: options?.pushModeEnv ?? process.env.GLASSGATE_PUSH_MODE,
+      pushRelayUrlEnv: options?.pushRelayUrlEnv ?? process.env.GLASSGATE_PUSH_RELAY_URL,
+      pushRelayTokenEnv: options?.pushRelayTokenEnv ?? process.env.GLASSGATE_PUSH_RELAY_TOKEN,
+      apnsKeyId: apnsConfig.keyId,
+      apnsTeamId: apnsConfig.teamId,
+      apnsBundleId: apnsConfig.bundleId,
+      apnsPrivateKeyPath: apnsConfig.privateKeyPath,
+      apnsPrivateKey: apnsConfig.privateKey,
+      apnsSandboxDefault: apnsConfig.useSandbox,
+    },
+    dbRow: row,
+    requireApnsPrivateKey: true,
+  });
+}
+
+async function maybeRenewRelayCert(
+  pool: Pool,
+  pushCfg: ResolvedPushConfig,
+  options?: WorkerPushOptions,
+): Promise<ResolvedPushConfig> {
+  if (
+    pushCfg.effectiveMode !== 'relay' ||
+    pushCfg.relayAuthMode !== 'ed25519_pop' ||
+    !pushCfg.relayCertificate ||
+    !pushCfg.relayPrivateKeyPem ||
+    !pushCfg.relayCertRenewAfter
+  ) {
+    return pushCfg;
+  }
+  const nowMs = Date.now();
+  const renewAtMs = Date.parse(pushCfg.relayCertRenewAfter);
+  const expiresAtMs = pushCfg.relayCertExpiresAt ? Date.parse(pushCfg.relayCertExpiresAt) : Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(renewAtMs) || nowMs < renewAtMs || nowMs >= expiresAtMs) {
+    return pushCfg;
+  }
+  try {
+    const renewed = await renewPushRelayCertificate(
+      {
+        baseUrl: pushCfg.relayBaseUrl,
+        certificate: pushCfg.relayCertificate,
+        privateKeyPem: pushCfg.relayPrivateKeyPem,
+      },
+      {
+        allowInsecureLocalForTest: options?.allowLocalRelayForTest,
+        customRequester: options?.relayRequester,
+      },
+    );
+    await pool
+      .query(
+        `UPDATE instance_push_settings
+         SET relay_certificate = $1,
+             relay_cert_expires_at = $2::timestamptz,
+             relay_cert_renew_after = $3::timestamptz,
+             updated_at = now()
+         WHERE id = 1`,
+        [renewed.certificate, renewed.expiresAt, renewed.renewAfter],
+      )
+      .catch(() => {});
+    logger.info({ instanceId: renewed.instanceId }, 'Renewed push relay Ed25519 certificate');
+    return {
+      ...pushCfg,
+      relayCertificate: renewed.certificate,
+      relayCertExpiresAt: renewed.expiresAt,
+      relayCertRenewAfter: renewed.renewAfter,
+    };
+  } catch (err) {
+    logger.warn(
+      { err: err instanceof Error ? err.message : 'renew_failed' },
+      'Push relay certificate auto-renewal failed; continuing with existing certificate',
+    );
+    return pushCfg;
+  }
+}
+
+async function pruneStaleDeviceToken(pool: Pool, workspaceId: string, token: string): Promise<void> {
+  const tokenBuf = Buffer.from(token, 'utf8');
+  await pool
+    .query('DELETE FROM push_subscriptions WHERE workspace_id = $1 AND apns_token_enc = $2', [
+      workspaceId,
+      tokenBuf,
+    ])
+    .catch(() => {});
+  await pool
+    .query('UPDATE user_devices SET apns_token_enc = NULL WHERE apns_token_enc = $1', [tokenBuf])
+    .catch(() => {});
+}
+
+function shouldCoalesceApprovalPush(
+  workspaceId: string,
+  token: string,
+  windowMs: number,
+  nowMs = Date.now(),
+): boolean {
+  if (windowMs <= 0) return false;
+  const key = `${workspaceId}:${token}`;
+  const prev = recentApprovalPushByTarget.get(key);
+  if (prev !== undefined && nowMs - prev < windowMs) {
+    return true;
+  }
+  recentApprovalPushByTarget.set(key, nowMs);
+  if (recentApprovalPushByTarget.size > 5000) {
+    for (const [k, ts] of recentApprovalPushByTarget.entries()) {
+      if (nowMs - ts >= windowMs) {
+        recentApprovalPushByTarget.delete(k);
+      }
+    }
+  }
+  return false;
+}
+
 export async function runWorkerSweep(
   pool: Pool,
   apnsConfig: ApnsConfig = {},
   telemetry: TelemetryClient = createNoopTelemetryClient('glassgate-worker'),
+  options?: WorkerPushOptions,
 ): Promise<{
   expiredApprovals: number;
   expiredLeases: number;
@@ -253,6 +443,7 @@ export async function runWorkerSweep(
     id: string;
     workspace_id: string;
     job_type: string;
+    attempts: number;
     payload: { approvalId?: string; memoryId?: string; count?: number };
   }>(
     `UPDATE jobs SET status = 'running', locked_at = now(), attempts = attempts + 1
@@ -263,8 +454,13 @@ export async function runWorkerSweep(
        LIMIT 20
        FOR UPDATE SKIP LOCKED
      )
-     RETURNING id, workspace_id, job_type, payload`,
+     RETURNING id, workspace_id, job_type, attempts, payload`,
   );
+
+  let pushCfg: ResolvedPushConfig | null = null;
+  const coalesceWindowMs = options?.disableCoalescing
+    ? 0
+    : options?.coalesceWindowMs ?? DEFAULT_COALESCE_WINDOW_MS;
 
   for (const job of jobsRes.rows) {
     try {
@@ -273,6 +469,32 @@ export async function runWorkerSweep(
         job.job_type === 'apns.notify_memory_suggestion' ||
         job.job_type === 'apns.notify_test'
       ) {
+        if (!pushCfg) {
+          pushCfg = await loadWorkerPushConfig(pool, apnsConfig, options);
+          pushCfg = await maybeRenewRelayCert(pool, pushCfg, options);
+        }
+
+        const pushMode: PushDeliveryMode = pushCfg.effectiveMode;
+
+        // Skip ghost pushes if the approval was already resolved or expired before the worker sweep ran
+        if (job.job_type === 'apns.notify_approval' && job.payload.approvalId) {
+          const appCheck = await pool
+            .query<{ status: string; still_valid: boolean }>(
+              'SELECT status, (expires_at > now()) AS still_valid FROM approvals WHERE id = $1 AND workspace_id = $2',
+              [job.payload.approvalId, job.workspace_id],
+            )
+            .catch(() => ({ rows: [] as Array<{ status: string; still_valid: boolean }> }));
+          const appRow = appCheck.rows[0];
+          if (appRow && (appRow.status !== 'pending' || !appRow.still_valid)) {
+            await pool.query(
+              "UPDATE jobs SET status = 'completed', last_error = $2, updated_at = now() WHERE id = $1",
+              [job.id, 'approval_already_resolved'],
+            );
+            processedJobs++;
+            continue;
+          }
+        }
+
         const subs = await pool.query<{ apns_token_enc: Buffer | null; environment: string | null }>(
           `SELECT ps.apns_token_enc, ps.environment
            FROM push_subscriptions ps
@@ -310,69 +532,181 @@ export async function runWorkerSweep(
           }
         }
 
+        if (dedupedTargets.size === 0) {
+          await pool.query(
+            "UPDATE jobs SET status = 'completed', last_error = $2, updated_at = now() WHERE id = $1",
+            [job.id, 'no_active_push_subscriptions'],
+          );
+          telemetry.capture('worker_apns_dispatched', {
+            outcome: 'no_subscriptions',
+            push_mode: pushMode,
+            sandbox: apnsConfig.useSandbox !== false,
+          });
+          processedJobs++;
+          continue;
+        }
+
+        if (pushMode === 'off' || !pushCfg.pushConfigured) {
+          const skipReason =
+            pushMode === 'off' ? 'apns_unconfigured_opaque_skipped' : 'push_relay_unconfigured_skipped';
+          await pool.query(
+            "UPDATE jobs SET status = 'completed', last_error = $2, updated_at = now() WHERE id = $1",
+            [job.id, skipReason],
+          );
+          telemetry.capture('worker_apns_dispatched', {
+            outcome: 'unconfigured',
+            push_mode: pushMode,
+            sandbox: apnsConfig.useSandbox !== false,
+          });
+          processedJobs++;
+          continue;
+        }
+
         const isTest = job.job_type === 'apns.notify_test';
         const isMemorySuggestion = job.job_type === 'apns.notify_memory_suggestion';
         const suggestionCount =
           typeof job.payload.count === 'number' && job.payload.count > 1 ? Math.floor(job.payload.count) : 1;
         let deliveredCount = 0;
         let attemptedCount = 0;
+        let coalescedCount = 0;
+        let anyRetryable = false;
+        let maxRetryAfterSeconds = 0;
         const failureStatuses: string[] = [];
+
         for (const target of dedupedTargets.values()) {
+          // Debounce rapid burst approvals to the same iPhone (never coalesce explicit test notifications)
+          if (
+            !isTest &&
+            !isMemorySuggestion &&
+            shouldCoalesceApprovalPush(job.workspace_id, target.token, coalesceWindowMs)
+          ) {
+            coalescedCount++;
+            continue;
+          }
+
           attemptedCount++;
-          const useSandbox =
-            target.environment === 'production'
-              ? false
-              : target.environment === 'sandbox'
-                ? true
-                : apnsConfig.useSandbox;
-          const res = await sendGenericApnsNotification(
-            { ...apnsConfig, useSandbox },
-            target.token,
-            job.payload.approvalId ?? job.payload.memoryId ?? 'test-ping',
-            isTest
-              ? {
-                  title: 'Glassgate Test Notification',
-                  body: 'Push notifications to this device are working.',
-                  kind: 'test',
-                }
-              : isMemorySuggestion
+          let res: {
+            delivered: boolean;
+            status: string;
+            removeToken?: boolean;
+            retryable?: boolean;
+            retryAfterSeconds?: number;
+          };
+
+          if (pushMode === 'relay') {
+            const targetEnv: 'production' | 'sandbox' =
+              target.environment === 'sandbox' ? 'sandbox' : 'production';
+            res = await sendViaPushRelay(
+              {
+                baseUrl: pushCfg.relayBaseUrl,
+                authMode: pushCfg.relayAuthMode,
+                certificate: pushCfg.relayCertificate,
+                privateKeyPem: pushCfg.relayPrivateKeyPem,
+                bearerToken: pushCfg.relayBearerToken,
+                deviceToken: target.token,
+                environment: targetEnv,
+                kind: isTest ? 'test' : isMemorySuggestion ? 'memory_suggestion' : 'approval',
+                ...(isMemorySuggestion ? { count: suggestionCount } : {}),
+              },
+              {
+                allowInsecureLocalForTest: options?.allowLocalRelayForTest,
+                customRequester: options?.relayRequester,
+              },
+            );
+          } else {
+            const useSandbox =
+              target.environment === 'production'
+                ? false
+                : target.environment === 'sandbox'
+                  ? true
+                  : apnsConfig.useSandbox;
+            res = await sendGenericApnsNotification(
+              { ...apnsConfig, useSandbox },
+              target.token,
+              job.payload.approvalId ?? job.payload.memoryId ?? 'test-ping',
+              isTest
                 ? {
-                    title: suggestionCount > 1 ? 'Glassgate Memory Suggestions' : 'Glassgate Memory Suggestion',
-                    body:
-                      suggestionCount > 1
-                        ? `Open Glassgate to review ${suggestionCount} new memory suggestions.`
-                        : 'Open Glassgate to review a new memory suggestion.',
-                    kind: 'memory_suggestion',
-                    category: 'MEMORY_SUGGESTION',
-                    memoryId: job.payload.memoryId,
-                    count: suggestionCount,
+                    title: 'Glassgate Test Notification',
+                    body: 'Push notifications to this device are working.',
+                    kind: 'test',
                   }
-                : undefined,
-          );
+                : isMemorySuggestion
+                  ? {
+                      title: suggestionCount > 1 ? 'Glassgate Memory Suggestions' : 'Glassgate Memory Suggestion',
+                      body:
+                        suggestionCount > 1
+                          ? `Open Glassgate to review ${suggestionCount} new memory suggestions.`
+                          : 'Open Glassgate to review a new memory suggestion.',
+                      kind: 'memory_suggestion',
+                      category: 'MEMORY_SUGGESTION',
+                      memoryId: job.payload.memoryId,
+                      count: suggestionCount,
+                    }
+                  : undefined,
+            );
+          }
+
           if (res.delivered) {
             deliveredCount++;
           } else {
             failureStatuses.push(res.status);
-            logger.warn(
-              {
-                approvalId: job.payload.approvalId,
-                memoryId: job.payload.memoryId,
-                jobType: job.job_type,
-                status: res.status,
-              },
-              'APNs delivery skipped or failed',
-            );
+            if (res.retryable) {
+              anyRetryable = true;
+              if (res.retryAfterSeconds && res.retryAfterSeconds > maxRetryAfterSeconds) {
+                maxRetryAfterSeconds = res.retryAfterSeconds;
+              }
+            }
+            if (res.removeToken) {
+              await pruneStaleDeviceToken(pool, job.workspace_id, target.token);
+              logger.info(
+                { jobType: job.job_type, pushMode, status: res.status },
+                'Pruned unregistered or invalid APNs device token',
+              );
+            } else {
+              logger.warn(
+                {
+                  approvalId: job.payload.approvalId,
+                  memoryId: job.payload.memoryId,
+                  jobType: job.job_type,
+                  pushMode,
+                  status: res.status,
+                },
+                'Push notification delivery skipped or failed',
+              );
+            }
           }
         }
+
         const onlyUnconfigured =
           failureStatuses.length > 0 && failureStatuses.every((s) => s === 'apns_unconfigured_opaque_skipped');
         if (attemptedCount > 0 && deliveredCount === 0 && !onlyUnconfigured) {
+          const errSummary = failureStatuses.join('; ').slice(0, 300);
+          if (anyRetryable && job.attempts < 3) {
+            const delaySec = Math.min(120, Math.max(maxRetryAfterSeconds, job.attempts === 1 ? 5 : 15));
+            await pool.query(
+              `UPDATE jobs
+               SET status = 'queued',
+                   run_after = now() + ($3 || ' seconds')::interval,
+                   last_error = $2,
+                   updated_at = now()
+               WHERE id = $1`,
+              [job.id, errSummary, String(delaySec)],
+            );
+            telemetry.capture('worker_apns_dispatched', {
+              outcome: 'retry_queued',
+              push_mode: pushMode,
+              sandbox: apnsConfig.useSandbox !== false,
+            });
+            continue;
+          }
+
           await pool.query(
             "UPDATE jobs SET status = 'failed', last_error = $2, updated_at = now() WHERE id = $1",
-            [job.id, failureStatuses.join('; ').slice(0, 300)],
+            [job.id, errSummary],
           );
           telemetry.capture('worker_apns_dispatched', {
             outcome: 'failed',
+            push_mode: pushMode,
             sandbox: apnsConfig.useSandbox !== false,
           });
           continue;
@@ -384,31 +718,31 @@ export async function runWorkerSweep(
           );
           telemetry.capture('worker_apns_dispatched', {
             outcome: 'unconfigured',
+            push_mode: pushMode,
             sandbox: apnsConfig.useSandbox !== false,
           });
           processedJobs++;
           continue;
         }
-        if (attemptedCount === 0) {
+        if (attemptedCount === 0 && coalescedCount > 0) {
           await pool.query(
-            "UPDATE jobs SET status = 'completed', last_error = $2, updated_at = now() WHERE id = $1",
-            [job.id, 'no_active_push_subscriptions'],
+            "UPDATE jobs SET status = 'completed', last_error = NULL, updated_at = now() WHERE id = $1",
+            [job.id],
           );
-          telemetry.capture('worker_apns_dispatched', {
-            outcome: 'no_subscriptions',
-            sandbox: apnsConfig.useSandbox !== false,
-          });
           processedJobs++;
           continue;
         }
         if (deliveredCount > 0) {
           telemetry.capture('worker_apns_dispatched', {
             outcome: 'delivered',
+            push_mode: pushMode,
             sandbox: apnsConfig.useSandbox !== false,
           });
         }
       }
-      await pool.query("UPDATE jobs SET status = 'completed', last_error = NULL, updated_at = now() WHERE id = $1", [job.id]);
+      await pool.query("UPDATE jobs SET status = 'completed', last_error = NULL, updated_at = now() WHERE id = $1", [
+        job.id,
+      ]);
       processedJobs++;
     } catch (err) {
       await pool.query(
@@ -425,9 +759,7 @@ export async function runWorkerSweep(
     processedJobs,
   };
 
-  if (
-    result.expiredApprovals + result.expiredLeases + result.purgedReceipts + result.processedJobs > 0
-  ) {
+  if (result.expiredApprovals + result.expiredLeases + result.purgedReceipts + result.processedJobs > 0) {
     telemetry.capture('worker_sweep_completed', {
       expired_approvals: result.expiredApprovals,
       expired_leases: result.expiredLeases,
@@ -466,22 +798,29 @@ if (isEntrypoint) {
   const telemetry = new TelemetryClient({
     config: resolveTelemetryConfig({ service: 'glassgate-worker' }),
   });
-  const apnsConfigured = Boolean(
-    apnsConfig.keyId && apnsConfig.teamId && apnsConfig.bundleId && (apnsConfig.privateKeyPath || apnsConfig.privateKey),
-  );
 
-  logger.info(
-    {
-      apnsConfigured,
-      bundleId: apnsConfig.bundleId,
-      useSandbox: apnsConfig.useSandbox,
-    },
-    'Glassgate worker started',
-  );
-  telemetry.capture('worker_started', {
-    apns_configured: apnsConfigured,
-    sandbox: apnsConfig.useSandbox,
-  });
+  void loadWorkerPushConfig(pool, apnsConfig)
+    .then((initialPush) => {
+      logger.info(
+        {
+          pushMode: initialPush.effectiveMode,
+          pushConfigured: initialPush.pushConfigured,
+          relayHost: initialPush.relayHost,
+          bundleId: initialPush.apnsBundleId,
+          useSandbox: apnsConfig.useSandbox,
+        },
+        'Glassgate worker started',
+      );
+      telemetry.capture('worker_started', {
+        apns_configured: initialPush.pushConfigured,
+        push_mode: initialPush.effectiveMode,
+        sandbox: apnsConfig.useSandbox,
+      });
+    })
+    .catch(() => {
+      logger.info({ bundleId: apnsConfig.bundleId }, 'Glassgate worker started');
+    });
+
   const timer = setInterval(() => {
     runWorkerSweep(pool, apnsConfig, telemetry).catch((err) => logger.error({ err }, 'Worker sweep failed'));
   }, 3000);

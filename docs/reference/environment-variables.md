@@ -75,16 +75,19 @@ Start from [`.env.example`](../../.env.example). **Never commit `.env` files or 
 
 ---
 
-## Apple Push Notification Service — APNs (Optional)
+## Apple Push Notification Service — APNs & Push Relay (Optional)
 
 Apple only delivers a push to an iOS app when the request is signed with an APNs key from the Apple Developer team that owns the app's bundle ID:
 
-- **App Store / TestFlight companion (`com.glassgate.companion`):** receives push only from a server holding the publisher's APNs key (the managed Glassgate service). That key is never distributed, so a self-hosted server cannot push to the published app.
-- **Self-hosted with iPhone push:** build the companion under your own Apple Developer team and bundle ID (`apps/ios/project.yml`), create an APNs key for that team, and set the variables below.
-- **Self-hosted without push:** nothing to configure. Approvals still arrive live in the Web Cockpit, as macOS menu bar notifications while that app runs, and in the iPhone app while it is open.
+- **Self-hosted with official App Store / TestFlight companion (`com.glassgate.companion`):** Starts **off** by default (zero external calls). Enable the stateless open-source **Glassgate Push Relay** (`https://push.glassgate.org`) in 1 click under **Web Cockpit → Settings → General → iPhone Push Notifications** (or right after pairing your iPhone). No Apple Developer account, `.p8` key, or `.env` edits required. Only an opaque wake-up ping crosses the relay.
+- **Self-hosted with a self-built iOS app (Direct APNs):** Build the companion under your own Apple Developer team and bundle ID (`apps/ios/project.yml`), create an APNs key for that team, and set the `APNS_*` variables below.
+- **Self-hosted without push:** Nothing to configure. Approvals still arrive live in the Web Cockpit, as macOS menu bar notifications while that app runs, and in the iPhone app while it is open.
 
 | Variable | Services | Default | Description |
 | --- | --- | --- | --- |
+| `GLASSGATE_PUSH_MODE` | `api`, `worker` | *(empty — managed in Web Settings)* | Optional env override/lock (`off`, `relay`, `direct_apns`) for GitOps/immutable deployments |
+| `GLASSGATE_PUSH_RELAY_URL` | `api`, `worker` | `https://push.glassgate.org` | Optional custom Push Relay base URL when `GLASSGATE_PUSH_MODE=relay` |
+| `GLASSGATE_PUSH_RELAY_TOKEN` | **`worker` ONLY** | *(empty)* | Optional static bearer token for private custom relays (official relay uses automatic Ed25519 Proof-of-Possession) |
 | `APNS_KEY_ID` | `api`, `worker` | *(empty)* | APNs Auth Key ID (`api` uses the three identifiers only to report push readiness in diagnostics) |
 | `APNS_TEAM_ID` | `api`, `worker` | *(empty)* | Apple Developer Team ID that owns the companion's bundle ID |
 | `APNS_BUNDLE_ID` | `api`, `worker` | `com.glassgate.companion` | Bundle identifier of the companion build you distribute (APNs topic) |

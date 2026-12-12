@@ -227,6 +227,9 @@ importers:
       '@glassgate/database':
         specifier: workspace:*
         version: link:../../packages/database
+      '@glassgate/integrations':
+        specifier: workspace:*
+        version: link:../../packages/integrations
       '@glassgate/telemetry':
         specifier: workspace:*
         version: link:../../packages/telemetry

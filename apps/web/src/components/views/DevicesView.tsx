@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BellRing,
   CheckCircle2,
   Copy,
   Download,
@@ -11,10 +12,13 @@ import {
   Plus,
   QrCode as QrIcon,
   Search,
+  Settings,
+  ShieldCheck,
   Smartphone,
   Unplug,
+  X,
 } from 'lucide-react';
-import type { DeviceItem, UserDeviceItem } from '../types';
+import type { DeviceItem, InstancePushSettings, UserDeviceItem } from '../types';
 import { Button } from '../ui/button';
 import { ConfirmDialog } from '../ui/confirm-dialog';
 import { MonoRef } from '../ui/data-list';
@@ -71,6 +75,11 @@ export function DevicesView({
   userDevices = [],
   devices,
   pairingOutput,
+  hostedMode = false,
+  pushSettings,
+  onEnrollPushRelay,
+  onTestNotification,
+  onOpenPushSettings,
   onCreatePairing,
   onClearPairing,
   onRevokeDevice,
@@ -81,6 +90,11 @@ export function DevicesView({
   workspaceId?: string;
   userDevices?: UserDeviceItem[];
   devices: DeviceItem[];
+  hostedMode?: boolean;
+  pushSettings?: InstancePushSettings | null;
+  onEnrollPushRelay?: (input?: { preset?: 'official' | 'custom'; relayUrl?: string }) => Promise<InstancePushSettings>;
+  onTestNotification?: () => Promise<{ ok: boolean }>;
+  onOpenPushSettings?: () => void;
   pairingOutput: {
     pairingToken: string;
     expiresAt: string;
@@ -110,6 +124,12 @@ export function DevicesView({
   const [creatingPair, setCreatingPair] = useState(false);
   const [countdown, setCountdown] = useState('');
   const [showManualPair, setShowManualPair] = useState(false);
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [pushEnableSuccess, setPushEnableSuccess] = useState(false);
+  const [pushEnableError, setPushEnableError] = useState<string | null>(null);
+  const [sendingTestPush, setSendingTestPush] = useState(false);
+  const [testPushSent, setTestPushSent] = useState(false);
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
 
   const [confirmRevokeDevice, setConfirmRevokeDevice] = useState<DeviceItem | null>(null);
   const [confirmRevokeUserDevice, setConfirmRevokeUserDevice] = useState<UserDeviceItem | null>(null);
@@ -148,8 +168,55 @@ export function DevicesView({
   function closePairModal() {
     setPairDialogOpen(false);
     setShowManualPair(false);
+    setPushEnableSuccess(false);
+    setPushEnableError(null);
+    setTestPushSent(false);
     onClearPairing();
   }
+
+  async function handleEnableOfficialPush() {
+    if (!onEnrollPushRelay) return;
+    setEnablingPush(true);
+    setPushEnableError(null);
+    try {
+      await onEnrollPushRelay({ preset: 'official' });
+      setPushEnableSuccess(true);
+      setPushBannerDismissed(false);
+    } catch (err) {
+      setPushEnableError(err instanceof Error ? err.message : 'Could not connect to push relay.');
+    } finally {
+      setEnablingPush(false);
+    }
+  }
+
+  async function handleSendTestPush() {
+    if (!onTestNotification) return;
+    setSendingTestPush(true);
+    setPushEnableError(null);
+    try {
+      await onTestNotification();
+      setTestPushSent(true);
+    } catch (err) {
+      setPushEnableError(err instanceof Error ? err.message : 'Could not send test push.');
+    } finally {
+      setSendingTestPush(false);
+    }
+  }
+
+  const hasActiveIphone = useMemo(() => {
+    const activeIosUserDevice = userDevices.some((ud) => ud.status === 'active' && ud.platform === 'ios');
+    const activeIosLegacy = devices.some((d) => d.status === 'active' && d.platform === 'ios');
+    return activeIosUserDevice || activeIosLegacy;
+  }, [userDevices, devices]);
+
+  const showSelfHostedPushBanner = Boolean(
+    !hostedMode &&
+      !pushBannerDismissed &&
+      hasActiveIphone &&
+      pushSettings &&
+      !pushSettings.pushConfigured &&
+      pushSettings.canConfigure,
+  );
 
   const pairDeepLink = pairingOutput
     ? pairingOutput.pairingUri ??
@@ -287,6 +354,67 @@ export function DevicesView({
           />
         </div>
       </div>
+
+      {/* Self-Hosted iPhone Push Prompt Banner */}
+      {showSelfHostedPushBanner && (
+        <div
+          data-testid="devices-enable-push-banner"
+          className="flex flex-col gap-3 rounded-xl border border-primary/25 bg-primary/5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <BellRing className="size-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-foreground">
+                Get iPhone notifications
+              </div>
+              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                Your iPhone is paired. Turn on push notifications to get alerted when an AI asks for approval — even
+                when the app is closed. Your data and secrets stay on your server.
+              </p>
+              {pushEnableError && (
+                <p className="mt-1.5 text-xs text-destructive" role="alert">
+                  {pushEnableError}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2 pl-11 sm:pl-0">
+            {onEnrollPushRelay && (
+              <Button
+                type="button"
+                size="sm"
+                data-testid="devices-enable-push-btn"
+                disabled={enablingPush}
+                onClick={() => void handleEnableOfficialPush()}
+              >
+                <BellRing className="size-3.5" />
+                {enablingPush ? 'Turning on…' : 'Turn on notifications'}
+              </Button>
+            )}
+            {onOpenPushSettings && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={onOpenPushSettings}
+              >
+                <Settings className="size-3.5" />
+                Settings
+              </Button>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss push notification prompt"
+              onClick={() => setPushBannerDismissed(true)}
+              className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Search & Filters Toolbar + Count Pill */}
       <div className="flex flex-col gap-3">
@@ -772,7 +900,7 @@ export function DevicesView({
             </div>
           </form>
         ) : pairingOutput.pairedAs ? (
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-4" data-testid="device-paired-success">
             <div className="flex items-center gap-3">
               <CheckCircle2 className="size-6 shrink-0 text-emerald-600 dark:text-emerald-400" />
               <div className="flex flex-col gap-0.5">
@@ -782,9 +910,118 @@ export function DevicesView({
                 </span>
               </div>
             </div>
-            <div className="flex justify-end">
-              <Button size="sm" onClick={closePairModal}>
-                Done
+
+            {pairingOutput.platform === 'ios' &&
+              !hostedMode &&
+              pushSettings &&
+              (!pushSettings.pushConfigured || pushEnableSuccess) && (
+                <div
+                  data-testid="post-pair-push-prompt"
+                  className="rounded-xl border border-border bg-muted/30 p-4 flex flex-col gap-3"
+                >
+                  {pushEnableSuccess || pushSettings.pushConfigured ? (
+                    <>
+                      <div className="flex items-start gap-2.5">
+                        <ShieldCheck className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-sm font-semibold text-foreground">
+                            iPhone notifications are on
+                          </span>
+                          <span className="text-xs text-muted-foreground">
+                            Approvals will now alert your lock screen even when the app is closed.
+                          </span>
+                        </div>
+                      </div>
+                      {testPushSent && (
+                        <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                          Test notification sent — check your iPhone!
+                        </p>
+                      )}
+                      {pushEnableError && (
+                        <p className="text-xs text-destructive" role="alert">
+                          {pushEnableError}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onTestNotification && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={sendingTestPush}
+                            onClick={() => void handleSendTestPush()}
+                          >
+                            <BellRing className="size-3.5" />
+                            {sendingTestPush ? 'Sending…' : testPushSent ? 'Send again' : 'Send test notification'}
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  ) : pushSettings.canConfigure ? (
+                    <>
+                      <div className="flex items-start gap-2.5">
+                        <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                          <BellRing className="size-3.5" />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-sm font-semibold text-foreground">
+                            Turn on iPhone notifications?
+                          </span>
+                          <span className="text-xs leading-relaxed text-muted-foreground">
+                            Get alerted on your lock screen when an AI asks for approval, even when the app is closed.
+                            Only a generic &ldquo;Open Glassgate&rdquo; alert goes through our relay — your data never
+                            leaves your server.
+                          </span>
+                        </div>
+                      </div>
+                      {pushEnableError && (
+                        <p className="text-xs text-destructive" role="alert">
+                          {pushEnableError}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {onEnrollPushRelay && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            data-testid="post-pair-enable-push-btn"
+                            disabled={enablingPush}
+                            onClick={() => void handleEnableOfficialPush()}
+                          >
+                            <BellRing className="size-3.5" />
+                            {enablingPush ? 'Turning on…' : 'Turn on notifications'}
+                          </Button>
+                        )}
+                        {onOpenPushSettings && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              closePairModal();
+                              onOpenPushSettings();
+                            }}
+                          >
+                            More options in Settings
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex items-start gap-2.5">
+                      <BellRing className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                      <span className="text-xs leading-relaxed text-muted-foreground">
+                        iPhone notifications are off on this server. Ask the server owner to turn them on in Settings
+                        so approvals reach your lock screen.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+            <div className="flex justify-end gap-2">
+              <Button size="sm" variant={pairingOutput.platform === 'ios' && !hostedMode && pushSettings?.canConfigure && !pushSettings.pushConfigured && !pushEnableSuccess ? 'outline' : 'default'} onClick={closePairModal}>
+                {pairingOutput.platform === 'ios' && !hostedMode && pushSettings?.canConfigure && !pushSettings.pushConfigured && !pushEnableSuccess ? 'Not now' : 'Done'}
               </Button>
             </div>
           </div>

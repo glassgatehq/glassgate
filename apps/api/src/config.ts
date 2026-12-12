@@ -1,7 +1,7 @@
 import net from 'node:net';
 import type { TelemetryClient } from '@glassgate/telemetry';
 import { loadExecutorAuthTokenFromEnv, validateExecutorAuthToken } from '@glassgate/credentials';
-import { isBlockedIp, isValidCimdClientIdUrl, parseMcpToolTimeoutMs } from '@glassgate/integrations';
+import { isBlockedIp, isValidCimdClientIdUrl, parseMcpToolTimeoutMs, type RelayHttpRequester } from '@glassgate/integrations';
 
 export interface ApiConfig {
   port: number;
@@ -36,6 +36,8 @@ export interface ApiConfig {
   googleAuthClientId?: string;
   googleAuthClientSecret?: string;
   googleAuthFetchImpl?: typeof fetch;
+  pushRelayRequester?: RelayHttpRequester;
+  allowLocalPushRelayForTest?: boolean;
   tlsSpkiPins: string[];
   trustProxy: boolean | string | string[] | ((address: string, hop: number) => boolean);
   trustCfConnectingIp: boolean;
@@ -284,6 +286,8 @@ export function loadConfig(overrides: Partial<ApiConfig> = {}): ApiConfig {
     googleAuthClientId,
     googleAuthClientSecret,
     googleAuthFetchImpl: overrides.googleAuthFetchImpl,
+    pushRelayRequester: overrides.pushRelayRequester,
+    allowLocalPushRelayForTest: overrides.allowLocalPushRelayForTest,
     tlsSpkiPins: overrides.tlsSpkiPins ?? rawTlsSpkiPins,
     trustProxy: overrides.trustProxy ?? parseTrustProxy(process.env.GLASSGATE_TRUST_PROXY),
     trustCfConnectingIp:

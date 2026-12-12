@@ -483,3 +483,42 @@ export interface PolicyRecord {
   rules: PolicyRule[];
   created_at: string;
 }
+
+export type PushDeliveryMode = 'off' | 'relay' | 'direct_apns';
+
+export interface InstancePushSettings {
+  isInstanceOwner: boolean;
+  hostedMode: boolean;
+  effectiveMode: PushDeliveryMode;
+  pushConfigured: boolean;
+  canConfigure: boolean;
+  mode?: PushDeliveryMode;
+  managedByEnv?: boolean;
+  relayPreset?: 'official' | 'custom';
+  relayUrl?: string;
+  defaultRelayUrl?: string;
+  relayHost?: string | null;
+  relayAuthMode?: 'ed25519_pop' | 'static_bearer';
+  relayInstanceId?: string | null;
+  hasRelayCredentials?: boolean;
+  relayCertExpiresAt?: string | null;
+  directApnsEnvReady?: boolean;
+  apnsBundleId?: string;
+  apnsSandboxDefault?: boolean;
+  stepUpVerified?: boolean;
+  updatedAt?: string | null;
+}
+
+export interface PushRelayCheckResult {
+  reachable: boolean;
+  latencyMs: number;
+  protocolVersion?: number;
+  authMode?: string;
+  bundleId?: string;
+  environments?: string[];
+  version?: string;
+  commitSha?: string;
+  registrationPaused?: boolean;
+  forwardingPaused?: boolean;
+  error?: string;
+}
