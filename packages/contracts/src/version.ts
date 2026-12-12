@@ -1,4 +1,4 @@
-export const GLASSGATE_VERSION = '0.3.1';
+export const GLASSGATE_VERSION = '0.4.0';
 
 export interface GlassgateBuildInfo {
   version: string;

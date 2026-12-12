@@ -6,11 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
 ### Added
 - **Self-Hosted iPhone Push Relay & Web Settings (`@glassgate/database`, `@glassgate/integrations`, `apps/api`, `apps/worker`, `apps/web`):** Added additive migration `0032_instance_push_settings.sql` with PostgreSQL column-level secret isolation (blocking `glassgate_app` from `SELECT`ing relay private keys/tokens), 1-click Ed25519 Proof-of-Possession + Proof-of-Work push relay enrollment (`POST /v1/instance/push-settings/enroll-relay`), IP-pinned SSRF-guarded custom relay support (step-up gated), automatic 30-day relay certificate renewal + `410 Unregistered` dead-token pruning + burst coalescing + transient retry in `apps/worker`, an **iPhone Push Notifications** configuration card in **Settings → General**, and a 1-click post-pairing push prompt right after pairing a new iPhone in **Devices** (zero iOS app release required).
 
 ### Fixed
 - **Configurable Long-Running MCP Tool Timeouts (`@glassgate/integrations`, `apps/api`, `apps/executor`, `compose.yaml`):** Added `GLASSGATE_MCP_TOOL_TIMEOUT_MS` (default `180000` ms / 3 min, clamped `5000`–`600000` ms) for upstream federated MCP `tools/call` executions while keeping MCP initialization/discovery handshakes fast (`15000` ms), raised Fastify `requestTimeout` on `apps/api` and `apps/executor`, and switched timed `fetchExecutor()` calls to `node:http`/`node:https` (`nodeFetchWithTimeout`) so long-running tools (such as deep research) are not prematurely aborted by undici's 300s `headersTimeout` ceiling or hardcoded 20–25s `AbortSignal` timeouts.
+
+### Upgrade Notes
+- **Forward-only database migration (`0032_instance_push_settings.sql`):** Adds the singleton `instance_push_settings` table (default `mode = 'off'`) with column-level ACLs isolating relay credentials to `glassgate_worker`. Docker Compose runs `migrate` automatically on startup.
+- **Backward compatible:** Existing self-hosted `.env` files, `APNS_*` configurations, and shipped iOS/macOS companions continue working without modification; no iOS app update is required to enable the self-hosted Push Relay (`https://push.glassgate.org`) from Web Settings.
 
 ## [0.3.1] - 2026-12-12
 
