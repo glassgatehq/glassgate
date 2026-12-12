@@ -310,7 +310,7 @@ struct DeviceDiagnosticsView: View {
             Section {
                 HStack {
                     Label("Live Stream (SSE)", systemImage: "bolt.horizontal.circle.fill")
-                        .foregroundStyle(.primary, client.isDemoMode ? .accentColor : (client.sseConnected ? .green : (client.sseConnecting ? .orange : .secondary)))
+                        .foregroundStyle(.primary, client.isDemoMode ? Color.accentColor : (client.sseConnected ? Color.green : (client.sseConnecting ? Color.orange : Color.secondary)))
                     Spacer()
                     if client.isDemoMode {
                         Text("Demo (Simulated)")

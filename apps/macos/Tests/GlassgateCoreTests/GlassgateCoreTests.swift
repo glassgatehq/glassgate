@@ -398,6 +398,91 @@ final class GlassgateCoreTests: XCTestCase {
         XCTAssertNil(stableOnly)
     }
 
+    func testGitHubReleaseSelectorSupportsIndependentMacTagTrackAndSkipsServerOrIosTags() {
+        XCTAssertEqual(GitHubReleaseSelector.parseMacReleaseVersion(tagName: "macos-v0.4.0"), GlassgateSemVer("0.4.0"))
+        XCTAssertEqual(GitHubReleaseSelector.parseMacReleaseVersion(tagName: "macos-v0.4.1-beta.2"), GlassgateSemVer("0.4.1-beta.2"))
+        XCTAssertEqual(GitHubReleaseSelector.parseMacReleaseVersion(tagName: "v0.3.0"), GlassgateSemVer("0.3.0"))
+        XCTAssertNil(GitHubReleaseSelector.parseMacReleaseVersion(tagName: "ios-v0.9.0"))
+        XCTAssertNil(GitHubReleaseSelector.parseMacReleaseVersion(tagName: "nightly"))
+        XCTAssertNil(GitHubReleaseSelector.parseMacReleaseVersion(tagName: "macos-nightly"))
+
+        let current = GlassgateSemVer("0.3.0")!
+        let serverOnlyRelease = GitHubReleaseDTO(
+            tag_name: "v0.5.0",
+            name: "Glassgate v0.5.0",
+            draft: false,
+            prerelease: false,
+            html_url: "https://github.com/glassgatehq/glassgate/releases/tag/v0.5.0",
+            assets: []
+        )
+        let iosRelease = GitHubReleaseDTO(
+            tag_name: "ios-v0.9.0",
+            name: "Glassgate iOS v0.9.0",
+            draft: false,
+            prerelease: false,
+            html_url: "https://github.com/glassgatehq/glassgate/releases/tag/ios-v0.9.0",
+            assets: [
+                GitHubReleaseAssetDTO(
+                    name: "Glassgate-0.9.0-macos-universal.zip",
+                    browser_download_url: "https://github.com/glassgatehq/glassgate/releases/download/ios-v0.9.0/Glassgate-0.9.0-macos-universal.zip",
+                    digest: "sha256:" + String(repeating: "a", count: 64)
+                )
+            ]
+        )
+        let macStable = GitHubReleaseDTO(
+            tag_name: "macos-v0.3.1",
+            name: "Glassgate for Mac v0.3.1",
+            draft: false,
+            prerelease: false,
+            html_url: "https://github.com/glassgatehq/glassgate/releases/tag/macos-v0.3.1",
+            assets: [
+                GitHubReleaseAssetDTO(
+                    name: "Glassgate-0.3.1-macos-universal.zip",
+                    browser_download_url: "https://github.com/glassgatehq/glassgate/releases/download/macos-v0.3.1/Glassgate-0.3.1-macos-universal.zip",
+                    size: 9_876_543
+                ),
+                GitHubReleaseAssetDTO(
+                    name: "SHA256SUMS.txt",
+                    browser_download_url: "https://github.com/glassgatehq/glassgate/releases/download/macos-v0.3.1/SHA256SUMS.txt"
+                )
+            ]
+        )
+        let macBeta = GitHubReleaseDTO(
+            tag_name: "macos-v0.4.0-beta.1",
+            name: "Glassgate for Mac v0.4.0-beta.1",
+            draft: false,
+            prerelease: true,
+            html_url: "https://github.com/glassgatehq/glassgate/releases/tag/macos-v0.4.0-beta.1",
+            assets: [
+                GitHubReleaseAssetDTO(
+                    name: "Glassgate-0.4.0-beta.1-macos-universal.zip",
+                    browser_download_url: "https://github.com/glassgatehq/glassgate/releases/download/macos-v0.4.0-beta.1/Glassgate-0.4.0-beta.1-macos-universal.zip",
+                    size: 9_999_999
+                ),
+                GitHubReleaseAssetDTO(
+                    name: "SHA256SUMS.txt",
+                    browser_download_url: "https://github.com/glassgatehq/glassgate/releases/download/macos-v0.4.0-beta.1/SHA256SUMS.txt"
+                )
+            ]
+        )
+
+        let stableChoice = GitHubReleaseSelector.selectLatestUpdate(
+            from: [serverOnlyRelease, iosRelease, macBeta, macStable],
+            currentVersion: current,
+            includePrereleases: false
+        )
+        XCTAssertEqual(stableChoice?.tagName, "macos-v0.3.1")
+        XCTAssertEqual(stableChoice?.version, GlassgateSemVer("0.3.1"))
+
+        let betaChoice = GitHubReleaseSelector.selectLatestUpdate(
+            from: [serverOnlyRelease, iosRelease, macBeta, macStable],
+            currentVersion: current,
+            includePrereleases: true
+        )
+        XCTAssertEqual(betaChoice?.tagName, "macos-v0.4.0-beta.1")
+        XCTAssertEqual(betaChoice?.version, GlassgateSemVer("0.4.0-beta.1"))
+    }
+
     func testSha256SumsParsingAndFailClosedVerification() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("glassgate-mac-upd-\(UUID().uuidString)")

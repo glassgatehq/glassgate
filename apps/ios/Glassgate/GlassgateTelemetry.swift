@@ -62,13 +62,14 @@ public final class GlassgateTelemetry: @unchecked Sendable {
     }
 
     public static func sanitizeProperties(_ raw: [String: Any]) -> [String: Any] {
+        let appVersion = GlassgateAppVersion.current
         var out: [String: Any] = [
             "$process_person_profile": false,
             "$geoip_disable": true,
             "$lib": "glassgate-telemetry-swift",
-            "$lib_version": "0.3.0",
+            "$lib_version": appVersion,
             "service": "glassgate-ios",
-            "version": "0.3.0",
+            "version": appVersion,
             "platform": "ios",
         ]
         for (k, v) in raw {

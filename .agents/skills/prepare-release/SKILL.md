@@ -16,9 +16,12 @@ description: Run Glassgate's open-source release readiness checklist across test
 
 ## Steps
 
-1. **Bump & verify cross-package version consistency:**
-   - Run `pnpm release:bump <semver>` (or trigger `.github/workflows/prepare-release.yml`) to sync all 17 version targets (`package.json`, TypeScript contracts/telemetry, Dockerfiles, `CITATION.cff`, `README.md`, Python firewall, iOS, and macOS) and scaffold the dated `CHANGELOG.md` heading.
-   - Verify with `pnpm release:check`.
+1. **Bump & verify track version consistency:**
+   - Run the track-appropriate bump script (or trigger `.github/workflows/prepare-release.yml` with `target: server | macos | ios`):
+     - Server & Web: `pnpm release:bump <semver>` (syncs `package.json`, TypeScript contracts/telemetry, Dockerfiles, `CITATION.cff`, `README.md`, Python firewall, and scaffolds `## [<semver>]` in `CHANGELOG.md`).
+     - macOS Companion: `pnpm release:bump:macos <semver>` (syncs `apps/macos/VERSION`, `apps/macos/Sources/Core/Models.swift`, and scaffolds `## [macos-<semver>]`).
+     - iOS Companion: `pnpm release:bump:ios <semver>` (syncs `apps/ios/project.yml`, `apps/ios/Glassgate/GlassgateClient.swift`, increments build number, and scaffolds `## [ios-<semver>]`; regenerate `Glassgate.xcodeproj` via `cd apps/ios && xcodegen generate`).
+   - Verify all three tracks with `pnpm release:check`.
 2. **Verify full build & automated test suites:**
    - Run TypeScript typecheck, lint, build, unit tests, security tests, and integration tests.
    - Check Python firewall syntax (`python3 -m py_compile apps/firewall/server.py`).

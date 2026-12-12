@@ -1331,9 +1331,24 @@ private struct StatusResponse: Decodable {
     let ok: Bool?
 }
 
+public let glassgateIOSFallbackVersion = "0.3.0"
+
+public enum GlassgateAppVersion {
+    /// Marketing version of the running iOS build (reads `CFBundleShortVersionString` from Info.plist when bundled).
+    public static var current: String {
+        if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return glassgateIOSFallbackVersion
+    }
+}
+
 @MainActor
 public final class GlassgateClient: ObservableObject {
-    public static let appVersion = "0.3.0"
+    public nonisolated static var appVersion: String { GlassgateAppVersion.current }
     private static let profilesStorageKey = "com.glassgate.companion.profiles.v2"
     private static let selectedProfileStorageKey = "com.glassgate.companion.selectedProfileID.v2"
 
