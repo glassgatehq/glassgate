@@ -5,12 +5,16 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  Plug,
   ShieldAlert,
   Sparkles,
   Lock,
   Unlock,
   X,
 } from 'lucide-react';
+import { groupConnectionsByApp } from '../../lib/connection-identity';
+import { groupFlaggedToolsByApp, isToolTrustApproval } from '../../lib/flagged-tools';
+import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
 import { GatewayTopology } from '../GatewayTopology';
 import {
   ApprovalLogoPair,
@@ -28,6 +32,7 @@ import type {
   ApprovalItem,
   ConnectionItem,
   DeviceItem,
+  FlaggedToolItem,
   GrantMode,
   HarnessItem,
   MemoryVaultItem,
@@ -68,6 +73,7 @@ export function OverviewView({
   memoryVaults = [],
   skills = [],
   approvals,
+  flaggedTools = [],
   receipts,
   security,
   lockedDown,
@@ -87,6 +93,7 @@ export function OverviewView({
   onRestore,
   onApprove,
   onDeny,
+  onReviewConnectionTools,
 }: {
   workspaceId?: string;
   currentUserRole?: string;
@@ -100,6 +107,7 @@ export function OverviewView({
   devices?: DeviceItem[];
   members?: WorkspaceMember[];
   approvals: ApprovalItem[];
+  flaggedTools?: FlaggedToolItem[];
   receipts: ReceiptItem[];
   security: SecurityState;
   lockedDown?: boolean;
@@ -126,6 +134,12 @@ export function OverviewView({
     grantTarget?: string,
   ) => Promise<void>;
   onDeny: (id: string, targetWorkspaceId?: string) => Promise<void>;
+  onReviewConnectionTools?: (
+    connectionId: string,
+    targetWorkspaceId: string,
+    decision: 'approve' | 'block',
+    opts?: { includeBlocked?: boolean; appName?: string },
+  ) => Promise<void>;
 }) {
   const [reviewApproval, setReviewApproval] = useState<ApprovalItem | null>(null);
   const [selectedMode, setSelectedMode] = useState<GrantMode>('once');
@@ -133,6 +147,7 @@ export function OverviewView({
   const [modalBusy, setModalBusy] = useState<'approve' | 'deny' | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [rowDenyBusyId, setRowDenyBusyId] = useState<string | null>(null);
+  const [bundleAcceptBusyKey, setBundleAcceptBusyKey] = useState<string | null>(null);
 
   const activeHarnesses = harnesses.filter(
     (h) =>
@@ -145,11 +160,30 @@ export function OverviewView({
   const standaloneActiveAgents = agents.filter((a) => a.status === 'active' && !harnessAgentIds.has(a.id));
   const totalActiveAgentsCount = activeHarnesses.length + standaloneActiveAgents.length;
   const activeConnections = connections.filter((c) => c.status === 'active');
-  const totalToolsCount = activeConnections.reduce((acc, c) => acc + (c.tool_count ?? 0), 0);
+  const connectedAppGroups = useMemo(() => groupConnectionsByApp(activeConnections), [activeConnections]);
+  const totalToolsCount = connectedAppGroups.reduce((acc, g) => acc + g.maxToolsCount, 0);
   const reconnectNeededConns = activeConnections.filter(
     (c) => c.upstream_revocation_status && c.upstream_revocation_status !== 'not_revoked',
   );
   const pendingApprovals = approvals.filter((a) => a.status === 'pending' && !isApprovalExpired(a));
+  const regularPendingApprovals = useMemo(
+    () => pendingApprovals.filter((a) => !isToolTrustApproval(a)),
+    [pendingApprovals],
+  );
+  const toolReviewBundles = useMemo(
+    () =>
+      groupFlaggedToolsByApp({
+        flaggedTools,
+        pendingApprovals,
+        connections,
+        includeBlocked: false,
+      }),
+    [flaggedTools, pendingApprovals, connections],
+  );
+  const totalWaitingCount =
+    regularPendingApprovals.length +
+    toolReviewBundles.reduce((sum, b) => sum + b.pendingCount, 0);
+  const hasWaitingItems = regularPendingApprovals.length > 0 || toolReviewBundles.length > 0;
   const agentLookup = useMemo(
     () => buildAgentLookup(harnesses, agents, standaloneAgents),
     [harnesses, agents, standaloneAgents],
@@ -304,9 +338,14 @@ export function OverviewView({
           onClick={() => onNavigate('connections')}
           className="bg-card px-4 py-3.5 sm:px-5 text-left transition-colors hover:bg-muted/50 cursor-pointer"
         >
-          <div className="text-xl font-semibold tracking-tight tabular-nums">{activeConnections.length}</div>
+          <div className="text-xl font-semibold tracking-tight tabular-nums">{connectedAppGroups.length}</div>
           <div className="mt-0.5 text-xs text-muted-foreground">
-            Connected apps{totalToolsCount > 0 ? ` · ${totalToolsCount} tools` : ''}
+            Connected apps
+            {activeConnections.length > connectedAppGroups.length
+              ? ` · ${activeConnections.length} accounts`
+              : totalToolsCount > 0
+                ? ` · ${totalToolsCount} tools`
+                : ''}
           </div>
         </button>
 
@@ -343,20 +382,20 @@ export function OverviewView({
           className="bg-card px-4 py-3.5 sm:px-5 text-left transition-colors hover:bg-muted/50 cursor-pointer"
         >
           <div
-            className={`text-xl font-semibold tracking-tight tabular-nums ${pendingApprovals.length > 0 ? 'text-primary' : ''}`}
+            className={`text-xl font-semibold tracking-tight tabular-nums ${totalWaitingCount > 0 ? 'text-primary' : ''}`}
           >
-            {pendingApprovals.length}
+            {totalWaitingCount}
           </div>
           <div className="mt-0.5 text-xs text-muted-foreground">Waiting on you</div>
         </button>
       </div>
 
       {/* Approvals (only prominent when pending) & Recent Activity */}
-      <div className={`grid grid-cols-1 gap-6 ${pendingApprovals.length > 0 ? 'lg:grid-cols-2' : ''}`}>
-        {pendingApprovals.length > 0 && (
+      <div className={`grid grid-cols-1 gap-6 ${hasWaitingItems ? 'lg:grid-cols-2' : ''}`}>
+        {hasWaitingItems && (
           <div className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">Waiting for your approval ({pendingApprovals.length})</h2>
+              <h2 className="text-sm font-semibold">Waiting for your approval ({totalWaitingCount})</h2>
               <button
                 type="button"
                 onClick={() => onNavigate('approvals')}
@@ -367,7 +406,82 @@ export function OverviewView({
             </div>
 
             <div className="divide-y divide-border/70 border-t border-b border-border/70">
-              {pendingApprovals.slice(0, 4).map((a) => {
+              {toolReviewBundles.slice(0, 3).map((bundle) => {
+                const brand = resolveConnectionBrand({
+                  provider: bundle.provider,
+                  base_url: bundle.baseUrl,
+                  server_metadata: bundle.serverMetadata,
+                });
+                const isAccepting = bundleAcceptBusyKey === bundle.key;
+                return (
+                  <div
+                    key={bundle.key}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3.5 px-1 -mx-1 rounded-lg hover:bg-muted/35 transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('approvals')}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-white dark:bg-muted/60 p-1 shadow-2xs">
+                        <BrandIcon
+                          name={bundle.appName}
+                          domain={brand.domain}
+                          simpleIconSlug={brand.simpleIconSlug}
+                          iconUrl={brand.iconUrl}
+                          fallbackIcon={<Plug className="size-3.5" />}
+                          className="size-3.5"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-sm font-medium truncate">
+                          {bundle.appName} · {bundle.pendingCount} scanned {bundle.pendingCount === 1 ? 'tool' : 'tools'}
+                        </span>
+                        <span className="text-xs text-muted-foreground truncate">
+                          Held by Safety Shield for review
+                        </span>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onReviewConnectionTools && bundle.connectionId && (bundle.workspaceId ?? workspaceId) && (
+                        <Button
+                          size="sm"
+                          className="flex-1 sm:flex-initial"
+                          disabled={isAccepting}
+                          onClick={async () => {
+                            const targetWs = bundle.workspaceId ?? workspaceId;
+                            if (!bundle.connectionId || !targetWs) return;
+                            setBundleAcceptBusyKey(bundle.key);
+                            try {
+                              await onReviewConnectionTools(bundle.connectionId, targetWs, 'approve', {
+                                appName: bundle.appName,
+                              });
+                            } finally {
+                              setBundleAcceptBusyKey(null);
+                            }
+                          }}
+                        >
+                          <Check />
+                          {isAccepting
+                            ? 'Accepting...'
+                            : bundle.pendingCount === 1
+                              ? 'Allow'
+                              : `Accept all (${bundle.pendingCount})`}
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="flex-1 sm:flex-initial"
+                        onClick={() => onNavigate('approvals')}
+                      >
+                        Review
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+              {regularPendingApprovals.slice(0, Math.max(0, 4 - Math.min(toolReviewBundles.length, 3))).map((a) => {
                 const isDenying = rowDenyBusyId === a.id;
                 return (
                   <div
@@ -425,7 +539,7 @@ export function OverviewView({
           </div>
         )}
 
-        {(receipts.length > 0 || pendingApprovals.length > 0) && (
+        {(receipts.length > 0 || hasWaitingItems) && (
           <div className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold">Recent activity</h2>

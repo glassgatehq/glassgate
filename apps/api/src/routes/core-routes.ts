@@ -92,6 +92,10 @@ import type { ApiConfig } from '../config.js';
 import { FirewallService } from '../firewall-service.js';
 import { requireHuman, requireWorkspaceAccess, requireWorkspaceRole } from '../auth-middleware.js';
 import {
+  ensureConnectedAppForConnection,
+  syncProfileAccountGrants,
+} from '../connection-app-helpers.js';
+import {
   ensureStarterProfiles,
   lockNewConnectionInWorkspace,
   rulesForWorkspaceProfile,
@@ -3089,7 +3093,25 @@ export function registerCoreRoutes(
     if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
 
     const profiles = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
-      return ensureStarterProfiles(client, workspaceId);
+      const list = await ensureStarterProfiles(client, workspaceId);
+      const grantsRes = await client.query<{
+        profile_id: string;
+        connection_id: string;
+        access_mode: string;
+      }>(
+        'SELECT profile_id, connection_id, access_mode FROM profile_account_grants WHERE workspace_id = $1',
+        [workspaceId],
+      );
+      const grantsByProfile = new Map<string, Array<{ connectionId: string; accessMode: string }>>();
+      for (const g of grantsRes.rows) {
+        const arr = grantsByProfile.get(g.profile_id) ?? [];
+        arr.push({ connectionId: g.connection_id, accessMode: g.access_mode });
+        grantsByProfile.set(g.profile_id, arr);
+      }
+      return list.map((p) => ({
+        ...p,
+        account_grants: grantsByProfile.get(p.id) ?? [],
+      }));
     }, { role: 'glassgate_app' });
 
     return { profiles };
@@ -3210,6 +3232,7 @@ export function registerCoreRoutes(
         [body.workspaceId],
       );
       const created = res.rows[0]!;
+      await syncProfileAccountGrants(client, body.workspaceId, created.id, created.allowed_scopes);
       let syncedCount = 0;
 
       if (body.agentIds && body.agentIds.length > 0) {
@@ -3351,6 +3374,8 @@ export function registerCoreRoutes(
       const updatedProfile = res.rows[0];
       if (!updatedProfile) return null;
 
+      await syncProfileAccountGrants(client, body.workspaceId, updatedProfile.id, updatedProfile.allowed_scopes);
+
       if (body.agentIds !== undefined) {
         // Detach any agents removed from this profile's selection
         await client.query(
@@ -3478,16 +3503,19 @@ export function registerCoreRoutes(
 
     const connections = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
       const res = await client.query(
-        `SELECT c.id, c.workspace_id, c.provider, c.display_name, c.status, c.base_url,
+        `SELECT c.id, c.workspace_id, c.app_id, ca.app_key, ca.display_name AS app_display_name,
+                c.provider, c.display_name, c.status, c.base_url,
                 c.allowed_scopes, c.allowed_resources, c.upstream_revocation_status,
                 COALESCE(c.server_metadata, '{}'::jsonb) AS server_metadata,
                 c.created_at,
                 cr.id AS credential_ref_id, cr.kind AS credential_kind, cr.alias,
                 COALESCE(cr.allowed_hosts, '[]'::jsonb) AS allowed_hosts,
                 COALESCE((SELECT count(*)::int FROM tools t WHERE t.connection_id = c.id AND t.workspace_id = c.workspace_id), 0) AS tool_count,
+                COALESCE((SELECT count(*)::int FROM tools t WHERE t.connection_id = c.id AND t.workspace_id = c.workspace_id AND t.firewall_status <> 'clean' AND COALESCE(t.metadata->>'firewall_review', '') <> 'blocked'), 0) AS flagged_tool_count,
                 COALESCE((SELECT count(*)::int FROM connection_resources cr2 WHERE cr2.connection_id = c.id AND cr2.workspace_id = c.workspace_id), 0) AS resource_count,
                 COALESCE((SELECT count(*)::int FROM connection_prompts cp WHERE cp.connection_id = c.id AND cp.workspace_id = c.workspace_id), 0) AS prompt_count
          FROM connections c
+         LEFT JOIN connected_apps ca ON ca.id = c.app_id AND ca.workspace_id = c.workspace_id
          LEFT JOIN credential_refs cr ON cr.connection_id = c.id AND cr.workspace_id = c.workspace_id
          WHERE c.workspace_id = $1
          ORDER BY c.created_at DESC`,
@@ -3496,7 +3524,36 @@ export function registerCoreRoutes(
       return res.rows;
     }, { role: 'glassgate_app' });
 
-    return { connections };
+    const connectedAppsMap = new Map<
+      string,
+      {
+        id: string | null;
+        appKey: string;
+        provider: string;
+        displayName: string;
+        endpointUrl: string | null;
+        accountIds: string[];
+      }
+    >();
+    for (const c of connections as Array<Record<string, unknown>>) {
+      if (c.status !== 'active') continue;
+      const appKey = String(c.app_key ?? c.provider);
+      const existing = connectedAppsMap.get(appKey);
+      if (existing) {
+        existing.accountIds.push(String(c.id));
+      } else {
+        connectedAppsMap.set(appKey, {
+          id: typeof c.app_id === 'string' ? c.app_id : null,
+          appKey,
+          provider: String(c.provider),
+          displayName: String(c.app_display_name ?? c.display_name),
+          endpointUrl: typeof c.base_url === 'string' ? c.base_url : null,
+          accountIds: [String(c.id)],
+        });
+      }
+    }
+
+    return { connections, connectedApps: Array.from(connectedAppsMap.values()) };
   });
 
   app.get('/v1/tools', async (req, reply) => {
@@ -3662,6 +3719,12 @@ export function registerCoreRoutes(
         ],
       );
       const connectionId = connRes.rows[0]!.id;
+      await ensureConnectedAppForConnection(client, input.workspaceId, {
+        connectionId,
+        provider: input.provider,
+        displayName: input.displayName,
+        baseUrl: input.baseUrl ?? null,
+      });
 
       const refRes = await client.query<{ id: string }>(
         `INSERT INTO credential_refs (workspace_id, connection_id, kind, alias, allowed_hosts)

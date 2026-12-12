@@ -9,6 +9,7 @@ import {
   Eye,
   KeyRound,
   Link2,
+  Mail,
   Pencil,
   Plus,
   RotateCw,
@@ -18,9 +19,15 @@ import {
   Sparkles,
   Trash2,
   Unplug,
+  User,
 } from 'lucide-react';
 import { ClientSnippetModal, type ClientFormat } from '../ClientSnippetModal';
 import { getMcpUrl } from '../../lib/api';
+import {
+  getConnectionAccountIdentity,
+  groupConnectionsByApp,
+  type LogicalAppGroup,
+} from '../../lib/connection-identity';
 import { isNoAccessAssignment, NO_ACCESS_MEMORY_ROUTING } from '../../lib/grants';
 import type {
   AgentItem,
@@ -33,7 +40,7 @@ import type {
   Workspace,
 } from '../types';
 import { AgentLogo } from '../ui/AgentLogo';
-import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
+import { BrandIcon, getConnectorBrand, resolveConnectionBrand } from '../ui/BrandIcon';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { ConfirmDialog } from '../ui/confirm-dialog';
@@ -539,6 +546,33 @@ export function AgentsView({
       return cleaned;
     });
   }
+
+  function setGroupMode(group: LogicalAppGroup, mode: 'off' | 'read' | 'write' | 'ask' | 'allow') {
+    setPermMode('custom');
+    setPermPreset('custom');
+    setPermScopes((prev) => {
+      const groupConnIds = new Set(group.accounts.map((a) => a.id));
+      const sameProviderAllCovered =
+        !group.isCustom &&
+        activeConns.filter((c) => c.provider === group.provider).every((c) => groupConnIds.has(c.id));
+      const cleaned = prev.filter((s) => {
+        for (const cid of groupConnIds) {
+          if (s.startsWith(`conn:${cid}:`)) return false;
+        }
+        if (sameProviderAllCovered && s.startsWith(`app:${group.provider}:`)) return false;
+        return true;
+      });
+      if (mode !== 'off' && !cleaned.includes('mcp:tools')) {
+        cleaned.push('mcp:tools');
+      }
+      return [...cleaned, ...group.accounts.map((a) => `conn:${a.id}:${mode}`)];
+    });
+  }
+
+  const agentAppGroups = useMemo(
+    () => groupConnectionsByApp(activeConns, (provider) => getConnectorBrand(provider).name),
+    [activeConns],
+  );
 
   const chosenProfile = profiles.find((p) => p.id === selectedProfileId) ?? null;
 
@@ -1688,58 +1722,159 @@ export function AgentsView({
                       </div>
                     </div>
 
-                    {hasScope('mcp:tools') && activeConns.length > 0 && (
+                    {hasScope('mcp:tools') && agentAppGroups.length > 0 && (
                       <div className="flex flex-col gap-2">
                         <span className="text-xs font-semibold">Apps</span>
                         <div className="rounded-xl border border-border divide-y divide-border">
-                          {activeConns.map((c) => {
-                            const mode = getAppMode(permScopes, c.provider, c.id);
-                            const isOn = mode !== 'off';
-                            const brand = resolveConnectionBrand(c);
-                            return (
-                              <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-white/95 dark:bg-muted/60 p-1">
-                                    <BrandIcon
-                                      name={c.display_name}
-                                      domain={brand.domain}
-                                      simpleIconSlug={brand.simpleIconSlug}
-                                      iconUrl={brand.iconUrl}
-                                      className="size-4"
+                          {agentAppGroups.map((group) => {
+                            const brand = resolveConnectionBrand(group.primary);
+                            if (group.accounts.length === 1) {
+                              const c = group.primary;
+                              const mode = getAppMode(permScopes, c.provider, c.id);
+                              const isOn = mode !== 'off';
+                              const accInfo = getConnectionAccountIdentity(c);
+                              return (
+                                <div key={group.appKey} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-white/95 dark:bg-muted/60 p-1">
+                                      <BrandIcon
+                                        name={c.display_name}
+                                        domain={brand.domain}
+                                        simpleIconSlug={brand.simpleIconSlug}
+                                        iconUrl={brand.iconUrl}
+                                        className="size-4"
+                                      />
+                                    </div>
+                                    <div className="min-w-0 flex flex-col">
+                                      <span className="text-xs font-medium truncate">{c.display_name}</span>
+                                      {accInfo.identityLabel && accInfo.identityLabel !== c.display_name && (
+                                        <span className="text-[10px] text-muted-foreground truncate">
+                                          {accInfo.identityLabel}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2.5 shrink-0">
+                                    {isOn ? (
+                                      <TabsList>
+                                        {(
+                                          [
+                                            ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
+                                            ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
+                                            ['ask', 'Ask all', 'Always ask for approval before every read or write'],
+                                            ['allow', 'Allow', 'Reads and writes run automatically without asking'],
+                                          ] as const
+                                        ).map(([m, label, title]) => (
+                                          <TabsTrigger
+                                            key={m}
+                                            active={mode === m}
+                                            title={title}
+                                            onClick={() => setAppMode(c.provider, m, c.id)}
+                                            className="px-2 py-0.5 text-[11px]"
+                                          >
+                                            {label}
+                                          </TabsTrigger>
+                                        ))}
+                                      </TabsList>
+                                    ) : (
+                                      <span className="text-[11px] text-muted-foreground">Off</span>
+                                    )}
+                                    <Switch
+                                      checked={isOn}
+                                      aria-label={`Enable ${c.display_name}`}
+                                      onCheckedChange={(val) => setAppMode(c.provider, val ? 'write' : 'off', c.id)}
                                     />
                                   </div>
-                                  <span className="text-xs font-medium truncate">{c.display_name}</span>
                                 </div>
-                                <div className="flex items-center gap-2.5 shrink-0">
-                                  {isOn ? (
-                                    <TabsList>
-                                      {(
-                                        [
-                                          ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
-                                          ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
-                                          ['ask', 'Ask all', 'Always ask for approval before every read or write'],
-                                          ['allow', 'Allow', 'Reads and writes run automatically without asking'],
-                                        ] as const
-                                      ).map(([m, label, title]) => (
-                                        <TabsTrigger
-                                          key={m}
-                                          active={mode === m}
-                                          title={title}
-                                          onClick={() => setAppMode(c.provider, m, c.id)}
-                                          className="px-2 py-0.5 text-[11px]"
-                                        >
-                                          {label}
-                                        </TabsTrigger>
-                                      ))}
-                                    </TabsList>
-                                  ) : (
-                                    <span className="text-[11px] text-muted-foreground">Off</span>
-                                  )}
+                              );
+                            }
+
+                            const enabledInGroup = group.accounts.filter(
+                              (a) => getAppMode(permScopes, a.provider, a.id) !== 'off',
+                            );
+                            const anyOn = enabledInGroup.length > 0;
+                            return (
+                              <div key={group.appKey} className="flex flex-col">
+                                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-white/95 dark:bg-muted/60 p-1">
+                                      <BrandIcon
+                                        name={group.appName}
+                                        domain={brand.domain}
+                                        simpleIconSlug={brand.simpleIconSlug}
+                                        iconUrl={brand.iconUrl}
+                                        className="size-4"
+                                      />
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                      <span className="text-xs font-semibold truncate">{group.appName}</span>
+                                      <RowTag tone={anyOn ? 'accent' : 'neutral'}>
+                                        {enabledInGroup.length} of {group.accounts.length} accounts
+                                      </RowTag>
+                                    </div>
+                                  </div>
                                   <Switch
-                                    checked={isOn}
-                                    aria-label={`Enable ${c.display_name}`}
-                                    onCheckedChange={(val) => setAppMode(c.provider, val ? 'write' : 'off', c.id)}
+                                    checked={anyOn}
+                                    aria-label={`Enable all ${group.appName} accounts`}
+                                    onCheckedChange={(val) => setGroupMode(group, val ? 'write' : 'off')}
                                   />
+                                </div>
+                                <div className="border-t border-border/60 bg-muted/15 divide-y divide-border/50">
+                                  {group.accounts.map((acc) => {
+                                    const mode = getAppMode(permScopes, acc.provider, acc.id);
+                                    const isOn = mode !== 'off';
+                                    const accInfo = getConnectionAccountIdentity(acc);
+                                    return (
+                                      <div key={acc.id} className="flex flex-wrap items-center justify-between gap-2 pl-10 pr-4 py-2">
+                                        <div className="min-w-0 flex flex-col">
+                                          <div className="flex items-center gap-1.5 min-w-0">
+                                            {accInfo.email ? (
+                                              <Mail className="size-3 shrink-0 text-muted-foreground/80" />
+                                            ) : (
+                                              <User className="size-3 shrink-0 text-muted-foreground/80" />
+                                            )}
+                                            <span className="text-xs font-medium truncate">{acc.display_name}</span>
+                                          </div>
+                                          {accInfo.identityLabel && accInfo.identityLabel !== acc.display_name && (
+                                            <span className="pl-4.5 text-[10px] text-muted-foreground truncate">
+                                              {accInfo.identityLabel}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-2.5 shrink-0">
+                                          {isOn ? (
+                                            <TabsList>
+                                              {(
+                                                [
+                                                  ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
+                                                  ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
+                                                  ['ask', 'Ask all', 'Always ask for approval before every read or write'],
+                                                  ['allow', 'Allow', 'Reads and writes run automatically without asking'],
+                                                ] as const
+                                              ).map(([m, label, title]) => (
+                                                <TabsTrigger
+                                                  key={m}
+                                                  active={mode === m}
+                                                  title={title}
+                                                  onClick={() => setAppMode(acc.provider, m, acc.id)}
+                                                  className="px-2 py-0.5 text-[11px]"
+                                                >
+                                                  {label}
+                                                </TabsTrigger>
+                                              ))}
+                                            </TabsList>
+                                          ) : (
+                                            <span className="text-[11px] text-muted-foreground">Off</span>
+                                          )}
+                                          <Switch
+                                            checked={isOn}
+                                            aria-label={`Enable ${acc.display_name}`}
+                                            onCheckedChange={(val) => setAppMode(acc.provider, val ? 'write' : 'off', acc.id)}
+                                          />
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </div>
                             );

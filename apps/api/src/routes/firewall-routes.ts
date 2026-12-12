@@ -124,12 +124,15 @@ export function registerFirewallRoutes(
 
     const flaggedTools: Array<{
       id: string;
+      connection_id: string;
       workspace_id: string;
       workspace_name: string;
       name: string;
       description: string | null;
       provider: string;
       connection_name: string;
+      base_url: string | null;
+      server_metadata: Record<string, unknown>;
       firewall_status: string;
       firewall_findings: unknown;
     }> = [];
@@ -205,21 +208,25 @@ export function registerFirewallRoutes(
               );
               const flaggedRes = await client.query<{
                 id: string;
+                connection_id: string;
                 name: string;
                 description: string | null;
                 provider: string;
                 connection_name: string;
+                base_url: string | null;
+                server_metadata: Record<string, unknown>;
                 firewall_status: string;
                 firewall_findings: unknown;
               }>(
-                `SELECT t.id, t.name, t.description, c.provider, c.display_name AS connection_name,
+                `SELECT t.id, t.connection_id, t.name, t.description, c.provider, c.display_name AS connection_name,
+                        c.base_url, COALESCE(c.server_metadata, '{}'::jsonb) AS server_metadata,
                         CASE WHEN t.metadata->>'firewall_review' = 'blocked' THEN 'blocked' ELSE t.firewall_status END AS firewall_status,
                         t.firewall_findings
                  FROM tools t
                  JOIN connections c ON c.id = t.connection_id AND c.workspace_id = t.workspace_id
                  WHERE t.workspace_id = $1 AND c.status = 'active' AND t.firewall_status <> 'clean'
-                 ORDER BY CASE WHEN t.metadata->>'firewall_review' = 'blocked' THEN 1 ELSE 0 END, t.created_at DESC
-                 LIMIT 20`,
+                 ORDER BY CASE WHEN t.metadata->>'firewall_review' = 'blocked' THEN 1 ELSE 0 END, c.display_name ASC, t.name ASC
+                 LIMIT 200`,
                 [w.id],
               );
               const evRes = await client.query<{
@@ -335,7 +342,7 @@ export function registerFirewallRoutes(
         cleanToolsCount,
         flaggedToolsCount,
       },
-      flaggedTools: flaggedTools.slice(0, 20),
+      flaggedTools: flaggedTools.slice(0, 200),
       recentEvents: recentEvents.slice(0, 20),
       spaces,
     };
@@ -416,21 +423,25 @@ export function registerFirewallRoutes(
         );
         const flaggedTools = await client.query<{
           id: string;
+          connection_id: string;
           name: string;
           description: string | null;
           provider: string;
           connection_name: string;
+          base_url: string | null;
+          server_metadata: Record<string, unknown>;
           firewall_status: string;
           firewall_findings: unknown;
         }>(
-          `SELECT t.id, t.name, t.description, c.provider, c.display_name AS connection_name,
+          `SELECT t.id, t.connection_id, t.name, t.description, c.provider, c.display_name AS connection_name,
+                  c.base_url, COALESCE(c.server_metadata, '{}'::jsonb) AS server_metadata,
                   CASE WHEN t.metadata->>'firewall_review' = 'blocked' THEN 'blocked' ELSE t.firewall_status END AS firewall_status,
                   t.firewall_findings
            FROM tools t
            JOIN connections c ON c.id = t.connection_id AND c.workspace_id = t.workspace_id
            WHERE t.workspace_id = $1 AND c.status = 'active' AND t.firewall_status <> 'clean'
-           ORDER BY CASE WHEN t.metadata->>'firewall_review' = 'blocked' THEN 1 ELSE 0 END, t.created_at DESC
-           LIMIT 20`,
+           ORDER BY CASE WHEN t.metadata->>'firewall_review' = 'blocked' THEN 1 ELSE 0 END, c.display_name ASC, t.name ASC
+           LIMIT 200`,
           [workspaceId],
         );
         const recentEvents = await client.query<{
@@ -1148,8 +1159,8 @@ export function registerFirewallRoutes(
       pool,
       body.workspaceId,
       async (client) => {
-        const cur = await client.query<{ id: string; name: string; firewall_status: string; provider: string; connection_name: string }>(
-          `SELECT t.id, t.name, t.firewall_status, c.provider, c.display_name AS connection_name
+        const cur = await client.query<{ id: string; connection_id: string; name: string; firewall_status: string; provider: string; connection_name: string }>(
+          `SELECT t.id, t.connection_id, t.name, t.firewall_status, c.provider, c.display_name AS connection_name
            FROM tools t
            JOIN connections c ON c.id = t.connection_id AND c.workspace_id = t.workspace_id
            WHERE t.id = $1 AND t.workspace_id = $2
@@ -1171,12 +1182,20 @@ export function registerFirewallRoutes(
             [toolId, body.workspaceId],
           );
           await client.query(
-            `UPDATE approvals
-             SET status = 'approved', revision = revision + 1, decided_at = now()
+            `WITH updated_approvals AS (
+               UPDATE approvals
+               SET status = 'approved', revision = revision + 1, decided_at = now()
+               WHERE workspace_id = $1
+                 AND action = 'mcp.tool.trust'
+                 AND status = 'pending'
+                 AND trusted_facts->>'toolId' = $2
+               RETURNING invocation_id
+             )
+             UPDATE invocations
+             SET state = 'succeeded', updated_at = now()
              WHERE workspace_id = $1
-               AND action = 'mcp.tool.trust'
-               AND status = 'pending'
-               AND trusted_facts->>'toolId' = $2`,
+               AND id IN (SELECT invocation_id FROM updated_approvals WHERE invocation_id IS NOT NULL)
+               AND state = 'pending'`,
             [body.workspaceId, toolId],
           );
           await recordAccessReceipt(client, {
@@ -1191,6 +1210,11 @@ export function registerFirewallRoutes(
             resultStatus: 'owner_approved',
             traceId: req.id,
           });
+          await client.query(
+            `INSERT INTO outbox_events (workspace_id, event_type, payload)
+             VALUES ($1, 'connection.updated', $2::jsonb)`,
+            [body.workspaceId, JSON.stringify({ connectionId: cur.rows[0].connection_id, provider: cur.rows[0].provider, toolId, decision: 'approve' })],
+          );
           return { toolId, name: cur.rows[0].name, firewallStatus: 'clean', approvedByOwner: true };
         }
 
@@ -1202,12 +1226,20 @@ export function registerFirewallRoutes(
           [toolId, body.workspaceId],
         );
         await client.query(
-          `UPDATE approvals
-           SET status = 'denied', revision = revision + 1, decided_at = now()
+          `WITH updated_approvals AS (
+             UPDATE approvals
+             SET status = 'denied', revision = revision + 1, decided_at = now()
+             WHERE workspace_id = $1
+               AND action = 'mcp.tool.trust'
+               AND status = 'pending'
+               AND trusted_facts->>'toolId' = $2
+             RETURNING invocation_id
+           )
+           UPDATE invocations
+           SET state = 'denied', updated_at = now()
            WHERE workspace_id = $1
-             AND action = 'mcp.tool.trust'
-             AND status = 'pending'
-             AND trusted_facts->>'toolId' = $2`,
+             AND id IN (SELECT invocation_id FROM updated_approvals WHERE invocation_id IS NOT NULL)
+             AND state = 'pending'`,
           [body.workspaceId, toolId],
         );
         await recordAccessReceipt(client, {
@@ -1222,6 +1254,11 @@ export function registerFirewallRoutes(
           resultStatus: 'owner_blocked',
           traceId: req.id,
         });
+        await client.query(
+          `INSERT INTO outbox_events (workspace_id, event_type, payload)
+           VALUES ($1, 'connection.updated', $2::jsonb)`,
+          [body.workspaceId, JSON.stringify({ connectionId: cur.rows[0].connection_id, provider: cur.rows[0].provider, toolId, decision: 'block' })],
+        );
         return { toolId, name: cur.rows[0].name, firewallStatus: 'blocked', approvedByOwner: false };
       },
       { role: 'glassgate_app' },
@@ -1232,6 +1269,197 @@ export function registerFirewallRoutes(
     }
 
     return updated;
+  });
+
+  app.post('/v1/firewall/connections/:connectionId/tools/review', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const connectionId = UuidSchema.parse((req.params as { connectionId?: string }).connectionId);
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        decision: z.enum(['approve', 'block']),
+        toolIds: z.array(UuidSchema).max(500).optional(),
+        includeBlocked: z.boolean().default(false),
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner', 'approver'], reply, req.id))) {
+      return;
+    }
+
+    const result = await withWorkspaceTransaction(
+      pool,
+      body.workspaceId,
+      async (client) => {
+        const connRes = await client.query<{ id: string; provider: string; display_name: string }>(
+          'SELECT id, provider, display_name FROM connections WHERE id = $1 AND workspace_id = $2',
+          [connectionId, body.workspaceId],
+        );
+        const conn = connRes.rows[0];
+        if (!conn) return null;
+
+        const explicitIds = body.toolIds && body.toolIds.length > 0 ? body.toolIds : null;
+        const targetsRes = explicitIds
+          ? await client.query<{ id: string; name: string }>(
+              `SELECT id, name
+               FROM tools
+               WHERE workspace_id = $1
+                 AND connection_id = $2
+                 AND firewall_status <> 'clean'
+                 AND id = ANY($3::uuid[])
+               FOR UPDATE`,
+              [body.workspaceId, connectionId, explicitIds],
+            )
+          : body.decision === 'approve' && body.includeBlocked
+            ? await client.query<{ id: string; name: string }>(
+                `SELECT id, name
+                 FROM tools
+                 WHERE workspace_id = $1
+                   AND connection_id = $2
+                   AND firewall_status <> 'clean'
+                 FOR UPDATE`,
+                [body.workspaceId, connectionId],
+              )
+            : await client.query<{ id: string; name: string }>(
+                `SELECT id, name
+                 FROM tools
+                 WHERE workspace_id = $1
+                   AND connection_id = $2
+                   AND firewall_status <> 'clean'
+                   AND COALESCE(metadata->>'firewall_review', '') <> 'blocked'
+                 FOR UPDATE`,
+                [body.workspaceId, connectionId],
+              );
+
+        const targetToolIds = targetsRes.rows.map((r) => r.id);
+        const reviewedCount = targetToolIds.length;
+        const resolveWholeConnectionApprovals = !explicitIds;
+
+        if (body.decision === 'approve') {
+          if (reviewedCount > 0) {
+            await client.query(
+              `UPDATE tools
+               SET firewall_status = 'clean',
+                   approved_by_owner = true,
+                   metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{firewall_review}', '"approved"'::jsonb, true)
+               WHERE workspace_id = $1
+                 AND connection_id = $2
+                 AND id = ANY($3::uuid[])`,
+              [body.workspaceId, connectionId, targetToolIds],
+            );
+          }
+          await client.query(
+            `WITH updated_approvals AS (
+               UPDATE approvals
+               SET status = 'approved', revision = revision + 1, decided_at = now()
+               WHERE workspace_id = $1
+                 AND action = 'mcp.tool.trust'
+                 AND status = 'pending'
+                 AND (
+                   trusted_facts->>'toolId' = ANY($2::text[])
+                   OR ($3::boolean = true AND trusted_facts->>'connectionId' = $4)
+                 )
+               RETURNING invocation_id
+             )
+             UPDATE invocations
+             SET state = 'succeeded', updated_at = now()
+             WHERE workspace_id = $1
+               AND id IN (SELECT invocation_id FROM updated_approvals WHERE invocation_id IS NOT NULL)
+               AND state = 'pending'`,
+            [body.workspaceId, targetToolIds, resolveWholeConnectionApprovals, connectionId],
+          );
+          if (reviewedCount > 0) {
+            await recordAccessReceipt(client, {
+              workspaceId: body.workspaceId,
+              adapter: 'firewall',
+              action: 'firewall.tool.approved',
+              stage: 'written_upstream',
+              plainSummary: `Allowed ${reviewedCount} flagged ${conn.display_name} ${reviewedCount === 1 ? 'tool' : 'tools'} after Safety Shield review.`,
+              coverageMode: 'native_resource',
+              policyRevision: 1,
+              destination: conn.provider,
+              resultStatus: 'owner_approved',
+              traceId: req.id,
+            });
+          }
+        } else {
+          if (reviewedCount > 0) {
+            await client.query(
+              `UPDATE tools
+               SET approved_by_owner = false,
+                   metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{firewall_review}', '"blocked"'::jsonb, true)
+               WHERE workspace_id = $1
+                 AND connection_id = $2
+                 AND id = ANY($3::uuid[])`,
+              [body.workspaceId, connectionId, targetToolIds],
+            );
+          }
+          await client.query(
+            `WITH updated_approvals AS (
+               UPDATE approvals
+               SET status = 'denied', revision = revision + 1, decided_at = now()
+               WHERE workspace_id = $1
+                 AND action = 'mcp.tool.trust'
+                 AND status = 'pending'
+                 AND (
+                   trusted_facts->>'toolId' = ANY($2::text[])
+                   OR ($3::boolean = true AND trusted_facts->>'connectionId' = $4)
+                 )
+               RETURNING invocation_id
+             )
+             UPDATE invocations
+             SET state = 'denied', updated_at = now()
+             WHERE workspace_id = $1
+               AND id IN (SELECT invocation_id FROM updated_approvals WHERE invocation_id IS NOT NULL)
+               AND state = 'pending'`,
+            [body.workspaceId, targetToolIds, resolveWholeConnectionApprovals, connectionId],
+          );
+          if (reviewedCount > 0) {
+            await recordAccessReceipt(client, {
+              workspaceId: body.workspaceId,
+              adapter: 'firewall',
+              action: 'firewall.tool.blocked',
+              stage: 'blocked',
+              plainSummary: `Kept ${reviewedCount} flagged ${conn.display_name} ${reviewedCount === 1 ? 'tool' : 'tools'} blocked after Safety Shield review.`,
+              coverageMode: 'native_resource',
+              policyRevision: 1,
+              destination: conn.provider,
+              resultStatus: 'owner_blocked',
+              traceId: req.id,
+            });
+          }
+        }
+
+        await client.query(
+          `INSERT INTO outbox_events (workspace_id, event_type, payload)
+           VALUES ($1, 'connection.updated', $2::jsonb)`,
+          [
+            body.workspaceId,
+            JSON.stringify({
+              connectionId,
+              provider: conn.provider,
+              reviewedCount,
+              decision: body.decision,
+            }),
+          ],
+        );
+
+        return {
+          connectionId,
+          connectionName: conn.display_name,
+          decision: body.decision,
+          reviewedCount,
+          toolIds: targetToolIds,
+        };
+      },
+      { role: 'glassgate_app' },
+    );
+
+    if (!result) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Connection not found', requestId: req.id });
+    }
+
+    return result;
   });
 
   app.post('/v1/firewall/connections/:connectionId/trust', async (req, reply) => {

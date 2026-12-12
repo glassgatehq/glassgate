@@ -37,13 +37,31 @@ describe('Mandatory Security Release Tests (RLS, Replay, Race, Lockdown, Scope)'
   it('enforces PostgreSQL FORCE RLS across workspaces and blocks glassgate_app from reading credential ciphertext', async () => {
     const refId = crypto.randomUUID();
     const connId = crypto.randomUUID();
+    const appId = crypto.randomUUID();
     const rootKey = crypto.randomBytes(32).toString('hex');
 
     await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
       await client.query(
-        `INSERT INTO connections (id, workspace_id, provider, display_name) VALUES ($1,$2,'manual_secret','Test Secret')`,
-        [connId, DEMO_IDS.workspaceId],
+        `INSERT INTO connected_apps (id, workspace_id, app_key, provider, display_name)
+         VALUES ($1,$2,$3,'manual_secret','Test Secret App')`,
+        [appId, DEMO_IDS.workspaceId, `manual_secret:${connId}`],
       );
+      await client.query(
+        `INSERT INTO connections (id, workspace_id, app_id, provider, display_name) VALUES ($1,$2,$3,'manual_secret','Test Secret')`,
+        [connId, DEMO_IDS.workspaceId, appId],
+      );
+      const profRow = await client.query<{ id: string }>(
+        'SELECT id FROM permission_profiles WHERE workspace_id = $1 LIMIT 1',
+        [DEMO_IDS.workspaceId],
+      );
+      if (profRow.rows[0]) {
+        await client.query(
+          `INSERT INTO profile_account_grants (workspace_id, profile_id, connection_id, access_mode)
+           VALUES ($1,$2,$3,'off')
+           ON CONFLICT (workspace_id, profile_id, connection_id) DO NOTHING`,
+          [DEMO_IDS.workspaceId, profRow.rows[0].id, connId],
+        );
+      }
       await client.query(
         `INSERT INTO credential_refs (id, workspace_id, connection_id, kind, alias) VALUES ($1,$2,$3,'encrypted_secret','test_alias')`,
         [refId, DEMO_IDS.workspaceId, connId],
@@ -61,12 +79,18 @@ describe('Mandatory Security Release Tests (RLS, Replay, Race, Lockdown, Scope)'
       );
     }, { role: 'glassgate_executor' });
 
-    // Workspace 2 under glassgate_app role MUST see 0 connections from Workspace 1
-    const ws2Count = await withWorkspaceTransaction(pool, DEMO_IDS.secondWorkspaceId, async (client) => {
-      const res = await client.query('SELECT id FROM connections WHERE id = $1', [connId]);
-      return res.rowCount ?? 0;
+    // Workspace 2 under glassgate_app role MUST see 0 connections, connected_apps, or profile_account_grants from Workspace 1
+    const ws2Isolation = await withWorkspaceTransaction(pool, DEMO_IDS.secondWorkspaceId, async (client) => {
+      const connRes = await client.query('SELECT id FROM connections WHERE id = $1', [connId]);
+      const appRes = await client.query('SELECT id FROM connected_apps WHERE id = $1', [appId]);
+      const grantRes = await client.query('SELECT connection_id FROM profile_account_grants WHERE connection_id = $1', [connId]);
+      return {
+        connections: connRes.rowCount ?? 0,
+        connectedApps: appRes.rowCount ?? 0,
+        profileAccountGrants: grantRes.rowCount ?? 0,
+      };
     }, { role: 'glassgate_app' });
-    expect(ws2Count).toBe(0);
+    expect(ws2Isolation).toEqual({ connections: 0, connectedApps: 0, profileAccountGrants: 0 });
 
     // glassgate_app role MUST NOT be able to read encrypted_credentials.ciphertext
     await expect(

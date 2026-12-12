@@ -9,10 +9,12 @@ import {
   ChevronUp,
   Database,
   Layers,
+  Mail,
   Pencil,
   Plus,
   ShieldCheck,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
 import type {
@@ -24,8 +26,13 @@ import type {
   PermissionProfileItem,
   WorkspaceToolItem,
 } from '../types';
+import {
+  getConnectionAccountIdentity,
+  groupConnectionsByApp,
+  type LogicalAppGroup,
+} from '../../lib/connection-identity';
 import { resolveActiveWorkspaceAgents } from '../../lib/profile-agents';
-import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
+import { BrandIcon, getConnectorBrand, resolveConnectionBrand } from '../ui/BrandIcon';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { ConfirmDialog } from '../ui/confirm-dialog';
@@ -161,7 +168,11 @@ export function ProfilesView({
   ) => Promise<void>;
   onOpenBackup?: () => void;
 }) {
-  const activeConns = connections.filter((c) => c.status === 'active');
+  const activeConns = useMemo(() => connections.filter((c) => c.status === 'active'), [connections]);
+  const appGroups = useMemo(
+    () => groupConnectionsByApp(activeConns, (provider) => getConnectorBrand(provider).name),
+    [activeConns],
+  );
   const resolvedAgents = useMemo(
     () => resolveActiveWorkspaceAgents({ workspaceId, agents, harnesses, profiles }),
     [workspaceId, agents, harnesses, profiles],
@@ -203,21 +214,32 @@ export function ProfilesView({
   function setToolMode(provider: string, rawName: string, mode: 'inherit' | AppMode, connectionId?: string) {
     const prefix = connectionId ? `tool:${connectionId}:${rawName}` : `tool:${provider}:${rawName}`;
     const legacyPrefix = `tool:${provider}:${rawName}`;
+    const sameProviderCount = activeConns.filter((c) => c.provider === provider).length;
+    const clearLegacy = !connectionId || sameProviderCount <= 1;
     setBasePreset('custom');
     setScopes((prev) => {
-      const cleaned = prev.filter(
-        (s) =>
-          s !== `${prefix}:off` &&
-          s !== `${prefix}:read` &&
-          s !== `${prefix}:write` &&
-          s !== `${prefix}:ask` &&
-          s !== `${prefix}:allow` &&
-          s !== `${legacyPrefix}:off` &&
-          s !== `${legacyPrefix}:read` &&
-          s !== `${legacyPrefix}:write` &&
-          s !== `${legacyPrefix}:ask` &&
-          s !== `${legacyPrefix}:allow`,
-      );
+      const cleaned = prev.filter((s) => {
+        if (
+          s === `${prefix}:off` ||
+          s === `${prefix}:read` ||
+          s === `${prefix}:write` ||
+          s === `${prefix}:ask` ||
+          s === `${prefix}:allow`
+        ) {
+          return false;
+        }
+        if (
+          clearLegacy &&
+          (s === `${legacyPrefix}:off` ||
+            s === `${legacyPrefix}:read` ||
+            s === `${legacyPrefix}:write` ||
+            s === `${legacyPrefix}:ask` ||
+            s === `${legacyPrefix}:allow`)
+        ) {
+          return false;
+        }
+        return true;
+      });
       if (mode === 'inherit') return cleaned;
       return [...cleaned, `${prefix}:${mode}`];
     });
@@ -295,6 +317,27 @@ export function ProfilesView({
       if (mode === 'ask') return [...cleaned, `app:${provider}:ask`];
       if (mode === 'allow') return [...cleaned, `app:${provider}:allow`];
       return cleaned;
+    });
+  }
+
+  function setGroupAppMode(group: LogicalAppGroup, mode: AppMode) {
+    setBasePreset('custom');
+    setScopes((prev) => {
+      const groupConnIds = new Set(group.accounts.map((a) => a.id));
+      const sameProviderAllCovered =
+        !group.isCustom &&
+        activeConns.filter((c) => c.provider === group.provider).every((c) => groupConnIds.has(c.id));
+      const cleaned = prev.filter((s) => {
+        for (const cid of groupConnIds) {
+          if (s.startsWith(`conn:${cid}:`)) return false;
+        }
+        if (sameProviderAllCovered && s.startsWith(`app:${group.provider}:`)) return false;
+        return true;
+      });
+      if (!cleaned.includes('mcp:tools') && mode !== 'off') {
+        cleaned.push('mcp:tools');
+      }
+      return [...cleaned, ...group.accounts.map((a) => `conn:${a.id}:${mode}`)];
     });
   }
 
@@ -489,12 +532,24 @@ export function ProfilesView({
                   const canUseSkills = pScopes.includes('skills:read');
                   const memSummary = summarizeMemoryRouting(p.memory_routing, memoryVaults, pScopes, p.base_preset);
 
+                  const enabledAccountsCount = activeConns.filter(
+                    (c) => getAppModeFromScopes(pScopes, c.provider, p.base_preset, c.id) !== 'off',
+                  ).length;
+                  const enabledAppsCount = appGroups.filter((g) =>
+                    g.accounts.some(
+                      (c) => getAppModeFromScopes(pScopes, c.provider, p.base_preset, c.id) !== 'off',
+                    ),
+                  ).length;
+                  const appsSummaryLabel = !canUseApps
+                    ? null
+                    : activeConns.length === 0
+                      ? 'Apps'
+                      : enabledAccountsCount > enabledAppsCount
+                        ? `Apps (${enabledAppsCount} · ${enabledAccountsCount} accounts)`
+                        : `Apps (${enabledAppsCount})`;
+
                   const enabledCaps = [
-                    canUseApps
-                      ? activeConns.length > 0
-                        ? `Apps (${activeConns.filter((c) => getAppModeFromScopes(pScopes, c.provider, p.base_preset, c.id) !== 'off').length})`
-                        : 'Apps'
-                      : null,
+                    appsSummaryLabel,
                     memSummary,
                     canUseSkills ? 'Skills' : null,
                     p.allow_access_requests === false ? 'No access requests' : null,
@@ -1152,127 +1207,296 @@ export function ProfilesView({
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-border divide-y divide-border">
-                    {activeConns.map((c) => {
-                      const mode = getAppModeFromScopes(scopes, c.provider, basePreset, c.id);
-                      const isOn = mode !== 'off';
-                      const brand = resolveConnectionBrand(c);
-                      const connTools = tools.filter((t) => t.connection_id === c.id);
-                      const overrideCount = connTools.filter(
-                        (t) => getToolMode(c.provider, t.raw_name, c.id) !== 'inherit',
-                      ).length;
-                      const isExpanded = expandedToolConnId === c.id;
+                  <div className="rounded-xl border border-border divide-y divide-border" data-testid="profile-app-rules">
+                    {appGroups.map((group) => {
+                      const isMultiAccount = group.accounts.length > 1;
+                      const primaryBrand = resolveConnectionBrand(group.primary);
+
+                      const renderToolOverrides = (c: ConnectionItem, connTools: WorkspaceToolItem[]) => (
+                        <div className="border-t border-border/60 bg-muted/20 px-4 py-2.5 flex flex-col gap-1.5 max-h-48 overflow-y-auto">
+                          {connTools.map((t) => {
+                            const tMode = getToolMode(c.provider, t.raw_name, c.id);
+                            return (
+                              <div
+                                key={t.id}
+                                className="flex flex-wrap items-center justify-between gap-2 py-1 text-[11px]"
+                              >
+                                <div className="min-w-0 flex items-center gap-1.5">
+                                  <span className="font-mono truncate max-w-full sm:max-w-[320px]" title={t.raw_name}>
+                                    {t.raw_name}
+                                  </span>
+                                  <span className="text-[10px] text-muted-foreground">({t.access_mode})</span>
+                                </div>
+                                <TabsList>
+                                  {(['inherit', 'off', 'read', 'write', 'allow'] as const).map((m) => (
+                                    <TabsTrigger
+                                      key={m}
+                                      active={tMode === m}
+                                      onClick={() => setToolMode(c.provider, t.raw_name, m, c.id)}
+                                      className="px-1.5 py-0.5 text-[10px]"
+                                    >
+                                      {m === 'inherit'
+                                        ? 'Default'
+                                        : m === 'off'
+                                          ? 'Off'
+                                          : m === 'read'
+                                            ? 'Read'
+                                            : m === 'write'
+                                              ? 'Ask'
+                                              : 'Allow'}
+                                    </TabsTrigger>
+                                  ))}
+                                </TabsList>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+
+                      if (!isMultiAccount) {
+                        const c = group.primary;
+                        const mode = getAppModeFromScopes(scopes, c.provider, basePreset, c.id);
+                        const isOn = mode !== 'off';
+                        const accInfo = getConnectionAccountIdentity(c);
+                        const subtitleIdentity =
+                          accInfo.identityLabel && accInfo.identityLabel !== c.display_name
+                            ? accInfo.identityLabel
+                            : group.isCustom && group.hostLabel
+                              ? group.hostLabel
+                              : null;
+                        const connTools = tools.filter((t) => t.connection_id === c.id);
+                        const overrideCount = connTools.filter(
+                          (t) => getToolMode(c.provider, t.raw_name, c.id) !== 'inherit',
+                        ).length;
+                        const isExpanded = expandedToolConnId === c.id;
+
+                        return (
+                          <div key={group.appKey} className="flex flex-col" data-testid={`profile-app-group-${group.appKey}`}>
+                            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-white/95 dark:bg-muted/60 p-1">
+                                  <BrandIcon
+                                    name={c.display_name}
+                                    domain={primaryBrand.domain}
+                                    simpleIconSlug={primaryBrand.simpleIconSlug}
+                                    iconUrl={primaryBrand.iconUrl}
+                                    className="size-4"
+                                  />
+                                </div>
+                                <div className="min-w-0 flex flex-col">
+                                  <span className="text-xs font-medium truncate">{c.display_name}</span>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
+                                    {subtitleIdentity && (
+                                      <span className="truncate max-w-[220px]">{subtitleIdentity}</span>
+                                    )}
+                                    {connTools.length > 0 && isOn && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setExpandedToolConnId(isExpanded ? null : c.id)}
+                                        className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer text-left"
+                                      >
+                                        <span>
+                                          {connTools.length} actions
+                                          {overrideCount > 0 ? ` · ${overrideCount} custom` : ''}
+                                        </span>
+                                        {isExpanded ? <ChevronUp className="size-2.5" /> : <ChevronDown className="size-2.5" />}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                {isOn ? (
+                                  <TabsList>
+                                    {(
+                                      [
+                                        ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
+                                        ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
+                                        ['ask', 'Ask all', 'Always ask for approval before every read or write'],
+                                        ['allow', 'Allow', 'Reads and writes run automatically without asking'],
+                                      ] as const
+                                    ).map(([m, label, title]) => (
+                                      <TabsTrigger
+                                        key={m}
+                                        active={mode === m}
+                                        title={title}
+                                        onClick={() => setAppMode(c.provider, m, c.id)}
+                                        className="px-2 py-0.5 text-[11px]"
+                                      >
+                                        {label}
+                                      </TabsTrigger>
+                                    ))}
+                                  </TabsList>
+                                ) : (
+                                  <span className="text-[11px] text-muted-foreground">Off</span>
+                                )}
+                                <Switch
+                                  checked={isOn}
+                                  aria-label={`Enable ${c.display_name}`}
+                                  onCheckedChange={(checked) =>
+                                    setAppMode(
+                                      c.provider,
+                                      checked ? (basePreset === 'read-only' ? 'read' : 'write') : 'off',
+                                      c.id,
+                                    )
+                                  }
+                                />
+                              </div>
+                            </div>
+
+                            {isOn && isExpanded && connTools.length > 0 && renderToolOverrides(c, connTools)}
+                          </div>
+                        );
+                      }
+
+                      // Multi-account App group: App parent header + nested per-account grants
+                      const enabledInGroup = group.accounts.filter(
+                        (a) => getAppModeFromScopes(scopes, a.provider, basePreset, a.id) !== 'off',
+                      );
+                      const anyOn = enabledInGroup.length > 0;
+                      const allOn = enabledInGroup.length === group.accounts.length;
 
                       return (
-                        <div key={c.id} className="flex flex-col">
-                          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+                        <div
+                          key={group.appKey}
+                          className="flex flex-col"
+                          data-testid={`profile-app-group-${group.appKey}`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-background">
                             <div className="flex items-center gap-2.5 min-w-0">
                               <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-white/95 dark:bg-muted/60 p-1">
                                 <BrandIcon
-                                  name={c.display_name}
-                                  domain={brand.domain}
-                                  simpleIconSlug={brand.simpleIconSlug}
-                                  iconUrl={brand.iconUrl}
+                                  name={group.appName}
+                                  domain={primaryBrand.domain}
+                                  simpleIconSlug={primaryBrand.simpleIconSlug}
+                                  iconUrl={primaryBrand.iconUrl}
                                   className="size-4"
                                 />
                               </div>
                               <div className="min-w-0 flex flex-col">
-                                <span className="text-xs font-medium truncate">{c.display_name}</span>
-                                {connTools.length > 0 && isOn && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setExpandedToolConnId(isExpanded ? null : c.id)}
-                                    className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground cursor-pointer text-left"
-                                  >
-                                    <span>
-                                      {connTools.length} actions
-                                      {overrideCount > 0 ? ` · ${overrideCount} custom` : ''}
-                                    </span>
-                                    {isExpanded ? <ChevronUp className="size-2.5" /> : <ChevronDown className="size-2.5" />}
-                                  </button>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-foreground truncate">
+                                    {group.appName}
+                                  </span>
+                                  <RowTag tone={anyOn ? 'accent' : 'neutral'}>
+                                    {enabledInGroup.length} of {group.accounts.length} accounts
+                                  </RowTag>
+                                </div>
+                                {group.isCustom && group.hostLabel && (
+                                  <span className="text-[10px] text-muted-foreground truncate">
+                                    {group.hostLabel}
+                                  </span>
                                 )}
                               </div>
                             </div>
 
                             <div className="flex items-center gap-2.5 shrink-0">
-                              {isOn ? (
-                                <TabsList>
-                                  {(
-                                    [
-                                      ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
-                                      ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
-                                      ['ask', 'Ask all', 'Always ask for approval before every read or write'],
-                                      ['allow', 'Allow', 'Reads and writes run automatically without asking'],
-                                    ] as const
-                                  ).map(([m, label, title]) => (
-                                    <TabsTrigger
-                                      key={m}
-                                      active={mode === m}
-                                      title={title}
-                                      onClick={() => setAppMode(c.provider, m, c.id)}
-                                      className="px-2 py-0.5 text-[11px]"
-                                    >
-                                      {label}
-                                    </TabsTrigger>
-                                  ))}
-                                </TabsList>
-                              ) : (
-                                <span className="text-[11px] text-muted-foreground">Off</span>
-                              )}
+                              <span className="text-[11px] text-muted-foreground">
+                                {allOn ? 'All accounts' : anyOn ? 'Selected accounts' : 'Off'}
+                              </span>
                               <Switch
-                                checked={isOn}
-                                aria-label={`Enable ${c.display_name}`}
+                                checked={anyOn}
+                                aria-label={`Enable all ${group.appName} accounts`}
                                 onCheckedChange={(checked) =>
-                                  setAppMode(
-                                    c.provider,
+                                  setGroupAppMode(
+                                    group,
                                     checked ? (basePreset === 'read-only' ? 'read' : 'write') : 'off',
-                                    c.id,
                                   )
                                 }
                               />
                             </div>
                           </div>
 
-                          {isOn && isExpanded && connTools.length > 0 && (
-                            <div className="border-t border-border/60 bg-muted/20 px-4 py-2.5 flex flex-col gap-1.5 max-h-48 overflow-y-auto">
-                              {connTools.map((t) => {
-                                const tMode = getToolMode(c.provider, t.raw_name, c.id);
-                                return (
-                                  <div
-                                    key={t.id}
-                                    className="flex flex-wrap items-center justify-between gap-2 py-1 text-[11px]"
-                                  >
-                                    <div className="min-w-0 flex items-center gap-1.5">
-                                      <span className="font-mono truncate max-w-full sm:max-w-[320px]" title={t.raw_name}>
-                                        {t.raw_name}
-                                      </span>
-                                      <span className="text-[10px] text-muted-foreground">({t.access_mode})</span>
+                          <div className="border-t border-border/60 bg-muted/15 divide-y divide-border/50">
+                            {group.accounts.map((acc) => {
+                              const mode = getAppModeFromScopes(scopes, acc.provider, basePreset, acc.id);
+                              const isOn = mode !== 'off';
+                              const accInfo = getConnectionAccountIdentity(acc);
+                              const connTools = tools.filter((t) => t.connection_id === acc.id);
+                              const overrideCount = connTools.filter(
+                                (t) => getToolMode(acc.provider, t.raw_name, acc.id) !== 'inherit',
+                              ).length;
+                              const isExpanded = expandedToolConnId === acc.id;
+
+                              return (
+                                <div key={acc.id} className="flex flex-col" data-testid={`profile-account-row-${acc.id}`}>
+                                  <div className="flex flex-wrap items-center justify-between gap-3 pl-10 pr-4 py-2">
+                                    <div className="min-w-0 flex flex-col">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        {accInfo.email ? (
+                                          <Mail className="size-3 shrink-0 text-muted-foreground/80" />
+                                        ) : (
+                                          <User className="size-3 shrink-0 text-muted-foreground/80" />
+                                        )}
+                                        <span className="text-xs font-medium text-foreground truncate">
+                                          {acc.display_name}
+                                        </span>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4.5 text-[10px] text-muted-foreground">
+                                        {accInfo.identityLabel && accInfo.identityLabel !== acc.display_name && (
+                                          <span className="truncate max-w-[240px]">{accInfo.identityLabel}</span>
+                                        )}
+                                        {connTools.length > 0 && isOn && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setExpandedToolConnId(isExpanded ? null : acc.id)}
+                                            className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer text-left"
+                                          >
+                                            <span>
+                                              {connTools.length} actions
+                                              {overrideCount > 0 ? ` · ${overrideCount} custom` : ''}
+                                            </span>
+                                            {isExpanded ? <ChevronUp className="size-2.5" /> : <ChevronDown className="size-2.5" />}
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
-                                    <TabsList>
-                                      {(['inherit', 'off', 'read', 'write', 'allow'] as const).map((m) => (
-                                        <TabsTrigger
-                                          key={m}
-                                          active={tMode === m}
-                                          onClick={() => setToolMode(c.provider, t.raw_name, m, c.id)}
-                                          className="px-1.5 py-0.5 text-[10px]"
-                                        >
-                                          {m === 'inherit'
-                                            ? 'Default'
-                                            : m === 'off'
-                                              ? 'Off'
-                                              : m === 'read'
-                                                ? 'Read'
-                                                : m === 'write'
-                                                  ? 'Ask'
-                                                  : 'Allow'}
-                                        </TabsTrigger>
-                                      ))}
-                                    </TabsList>
+
+                                    <div className="flex items-center gap-2.5 shrink-0">
+                                      {isOn ? (
+                                        <TabsList>
+                                          {(
+                                            [
+                                              ['read', 'Read', 'View only — reads run automatically; changes are blocked'],
+                                              ['write', 'Ask writes', 'Reads run automatically; writes ask for approval'],
+                                              ['ask', 'Ask all', 'Always ask for approval before every read or write'],
+                                              ['allow', 'Allow', 'Reads and writes run automatically without asking'],
+                                            ] as const
+                                          ).map(([m, label, title]) => (
+                                            <TabsTrigger
+                                              key={m}
+                                              active={mode === m}
+                                              title={title}
+                                              onClick={() => setAppMode(acc.provider, m, acc.id)}
+                                              className="px-2 py-0.5 text-[11px]"
+                                            >
+                                              {label}
+                                            </TabsTrigger>
+                                          ))}
+                                        </TabsList>
+                                      ) : (
+                                        <span className="text-[11px] text-muted-foreground">Off</span>
+                                      )}
+                                      <Switch
+                                        checked={isOn}
+                                        aria-label={`Enable ${acc.display_name}`}
+                                        onCheckedChange={(checked) =>
+                                          setAppMode(
+                                            acc.provider,
+                                            checked ? (basePreset === 'read-only' ? 'read' : 'write') : 'off',
+                                            acc.id,
+                                          )
+                                        }
+                                      />
+                                    </div>
                                   </div>
-                                );
-                              })}
-                            </div>
-                          )}
+
+                                  {isOn && isExpanded && connTools.length > 0 && renderToolOverrides(acc, connTools)}
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
                       );
                     })}

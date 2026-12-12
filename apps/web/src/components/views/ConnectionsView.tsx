@@ -39,7 +39,23 @@ import {
   OAuthIconTile,
 } from '../oauth/OAuthConnectShell';
 import { getApiBase } from '../../lib/api';
-import type { ConnectionItem, FirewallConnectionBoundary, PermissionProfileItem } from '../types';
+import {
+  getConnectionAccountIdentity,
+  getConnectionAppLabels,
+  groupConnectionsByApp,
+  isCustomAppProvider,
+  isSameLogicalApp,
+  type LogicalAppGroup,
+} from '../../lib/connection-identity';
+import { groupFlaggedToolsByApp, type FlaggedToolAppBundle } from '../../lib/flagged-tools';
+import { FlaggedToolBundles } from '../FlaggedToolBundles';
+import type {
+  ConnectionItem,
+  FirewallConnectionBoundary,
+  FlaggedToolFinding,
+  FlaggedToolItem,
+  PermissionProfileItem,
+} from '../types';
 import { BrandIcon, extractBrandDomainFromUrl, resolveConnectionBrand } from '../ui/BrandIcon';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -1359,6 +1375,8 @@ type ConnectionDetailTool = {
   access_mode: string;
   access_mode_override?: string | null;
   approved_by_owner?: boolean;
+  firewall_status?: string;
+  firewall_findings?: FlaggedToolFinding[] | null;
   metadata?: Record<string, unknown>;
 };
 
@@ -1368,10 +1386,14 @@ export function ConnectionsView({
   connections,
   profiles = [],
   firewallBoundaries = [],
+  flaggedTools = [],
+  canReviewTools = true,
   safetyCeiling = 'none',
   onOpenProfiles,
   onUpdateProfile,
   onSetConnectionBoundary,
+  onReviewFlaggedTool,
+  onReviewConnectionTools,
   oauthCallbackUrl,
   catalogMeta,
   initialConnectProvider = null,
@@ -1392,6 +1414,8 @@ export function ConnectionsView({
   connections: ConnectionItem[];
   profiles?: PermissionProfileItem[];
   firewallBoundaries?: FirewallConnectionBoundary[];
+  flaggedTools?: FlaggedToolItem[];
+  canReviewTools?: boolean;
   safetyCeiling?: 'none' | 'ask_writes' | 'read_only';
   onOpenProfiles?: () => void;
   onUpdateProfile?: (
@@ -1405,6 +1429,17 @@ export function ConnectionsView({
     connectionId: string,
     boundary: 'private' | 'external' | 'default',
     displayName?: string,
+  ) => Promise<void>;
+  onReviewFlaggedTool?: (
+    toolId: string,
+    workspaceId: string,
+    decision: 'approve' | 'block',
+  ) => Promise<void>;
+  onReviewConnectionTools?: (
+    connectionId: string,
+    workspaceId: string,
+    decision: 'approve' | 'block',
+    opts?: { includeBlocked?: boolean; appName?: string },
   ) => Promise<void>;
   oauthCallbackUrl?: string;
   initialConnectProvider?: ConnectorProvider | null;
@@ -1522,13 +1557,19 @@ export function ConnectionsView({
     id: string;
     provider: string;
     displayName: string;
+    appName?: string;
+    accounts?: Array<{ id: string; provider: string; displayName: string; identityLabel?: string | null }>;
     isNewConnection: boolean;
   } | null>(null);
-  const [profileGrantModes, setProfileGrantModes] = useState<Record<string, ProfileAppMode>>({});
+  const [profileGrantActiveConnId, setProfileGrantActiveConnId] = useState<string | null>(null);
+  const [profileGrantModesByConn, setProfileGrantModesByConn] = useState<
+    Record<string, Record<string, ProfileAppMode>>
+  >({});
   const [profileGrantBoundary, setProfileGrantBoundary] = useState<'private' | 'external' | 'default' | null>(null);
   const [savingProfileGrants, setSavingProfileGrants] = useState(false);
   const [savingBoundaryId, setSavingBoundaryId] = useState<string | null>(null);
   const [profileGrantError, setProfileGrantError] = useState<string | null>(null);
+  const [profileGrantFlaggedTools, setProfileGrantFlaggedTools] = useState<ConnectionDetailTool[]>([]);
 
   const [displayName, setDisplayName] = useState('');
   const [resourceInput, setResourceInput] = useState('');
@@ -1585,15 +1626,25 @@ export function ConnectionsView({
     });
   }, [search, category, activeByProvider]);
 
-  function openConnectModal(item: CatalogItem, suggestedSuffix?: string) {
+  function openConnectModal(
+    item: CatalogItem,
+    suggestedSuffix?: string,
+    prefill?: {
+      baseUrl?: string;
+      baseDisplayName?: string;
+      existingCount?: number;
+    },
+  ) {
     setModalItem(item);
-    const existingCount = (activeByProvider.get(item.provider) ?? []).length;
+    const isCustom = isCustomAppProvider(item.provider);
+    const existingCount = prefill?.existingCount ?? (isCustom ? 0 : (activeByProvider.get(item.provider) ?? []).length);
+    const baseName = prefill?.baseDisplayName?.trim() || item.name;
     setDisplayName(
       suggestedSuffix
-        ? `${item.name} (${suggestedSuffix})`
+        ? `${baseName} (${suggestedSuffix})`
         : existingCount > 0
-          ? `${item.name} (${existingCount + 1})`
-          : item.name,
+          ? `${baseName} (${existingCount + 1})`
+          : baseName,
     );
     const meta = catalogMeta?.find((m) => m.provider === item.provider);
     const effectiveAuthMode =
@@ -1604,7 +1655,7 @@ export function ConnectionsView({
           ? 'oauth_app'
           : 'remote_mcp');
     setResourceInput('');
-    setBaseUrlInput(meta?.defaultMcpUrl ?? '');
+    setBaseUrlInput(prefill?.baseUrl ?? meta?.defaultMcpUrl ?? '');
     setSecretTokenInput('');
     setOauthClientId('');
     setOauthClientSecret('');
@@ -1655,19 +1706,75 @@ export function ConnectionsView({
   }, [connections, detailsConn?.id]);
 
   function openProfileGrantModal(
-    target: { id: string; provider: string; displayName: string },
+    target: {
+      id: string;
+      provider: string;
+      displayName: string;
+      appName?: string;
+      accounts?: ConnectionItem[];
+    },
     isNewConnection: boolean,
   ) {
-    const initial: Record<string, ProfileAppMode> = {};
-    for (const p of profiles) {
-      initial[p.id] = isNewConnection
-        ? 'off'
-        : getProfileAppMode(p.allowed_scopes ?? [], target.provider, p.base_preset, target.id);
+    const targetConn = connections.find((c) => c.id === target.id);
+    const groupAccounts: Array<{ id: string; provider: string; displayName: string; identityLabel?: string | null }> =
+      !isNewConnection && target.accounts && target.accounts.length > 0
+        ? target.accounts.map((acc) => ({
+            id: acc.id,
+            provider: acc.provider,
+            displayName: acc.display_name,
+            identityLabel: getConnectionAccountIdentity(acc).identityLabel,
+          }))
+        : !isNewConnection && targetConn
+          ? connections
+              .filter((c) => c.status === 'active' && isSameLogicalApp(c, targetConn))
+              .map((acc) => ({
+                id: acc.id,
+                provider: acc.provider,
+                displayName: acc.display_name,
+                identityLabel: getConnectionAccountIdentity(acc).identityLabel,
+              }))
+          : [{ id: target.id, provider: target.provider, displayName: target.displayName, identityLabel: null }];
+
+    const effectiveAccounts =
+      groupAccounts.length > 0
+        ? groupAccounts
+        : [{ id: target.id, provider: target.provider, displayName: target.displayName, identityLabel: null }];
+
+    const initialByConn: Record<string, Record<string, ProfileAppMode>> = {};
+    for (const acc of effectiveAccounts) {
+      const perProfile: Record<string, ProfileAppMode> = {};
+      for (const p of profiles) {
+        perProfile[p.id] =
+          isNewConnection && acc.id === target.id
+            ? 'off'
+            : getProfileAppMode(p.allowed_scopes ?? [], acc.provider, p.base_preset, acc.id);
+      }
+      initialByConn[acc.id] = perProfile;
     }
-    setProfileGrantModes(initial);
+
+    setProfileGrantModesByConn(initialByConn);
+    setProfileGrantActiveConnId(target.id);
     setProfileGrantBoundary(null);
     setProfileGrantError(null);
-    setProfileGrantTarget({ ...target, isNewConnection });
+    setProfileGrantFlaggedTools([]);
+    setProfileGrantTarget({
+      id: target.id,
+      provider: target.provider,
+      displayName: target.displayName,
+      appName: target.appName,
+      accounts: effectiveAccounts,
+      isNewConnection,
+    });
+    if (onListCatalog) {
+      void onListCatalog(target.id)
+        .then((cat) => {
+          const flagged = (cat.tools ?? []).filter(
+            (t) => t.firewall_status && t.firewall_status !== 'clean' && t.firewall_status !== 'blocked',
+          );
+          setProfileGrantFlaggedTools(flagged);
+        })
+        .catch(() => {});
+    }
   }
 
   useEffect(() => {
@@ -1739,6 +1846,32 @@ export function ConnectionsView({
     [connections],
   );
 
+  const connectedAppGroups = useMemo(
+    () =>
+      groupConnectionsByApp(
+        activeConnections,
+        (provider) => CATALOG.find((m) => m.provider.toLowerCase() === provider.toLowerCase())?.name,
+      ),
+    [activeConnections],
+  );
+
+  function openAddAccountForGroup(group: LogicalAppGroup) {
+    const targetCatalog =
+      CATALOG.find((m) => m.provider.toLowerCase() === group.provider.toLowerCase()) ??
+      CATALOG.find((m) => m.provider === 'remote_mcp')!;
+    const prefill = group.isCustom
+      ? {
+          baseUrl: group.primary.base_url ?? undefined,
+          baseDisplayName: group.appName,
+          existingCount: group.accounts.length,
+        }
+      : {
+          baseDisplayName: group.appName,
+          existingCount: group.accounts.length,
+        };
+    openConnectModal(targetCatalog, undefined, prefill);
+  }
+
   const displayedCatalog = useMemo(() => {
     if (showAllCatalog || search.trim() || category !== 'all') return filteredCatalog;
     return filteredCatalog.slice(0, 8);
@@ -1765,19 +1898,24 @@ export function ConnectionsView({
         </Button>
       </div>
 
-      {/* Connected Accounts Table */}
-      {activeConnections.length > 0 && (
+      {/* Connected Apps Table (1 row per logical app, accounts nested cleanly inside) */}
+      {connectedAppGroups.length > 0 && (
         <div className="flex flex-col gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <CountPill
-              filtered={activeConnections.length}
-              total={activeConnections.length}
+              filtered={connectedAppGroups.length}
+              total={connectedAppGroups.length}
               singular="connected app"
               plural="connected apps"
             />
+            {activeConnections.length > connectedAppGroups.length && (
+              <span className="inline-flex items-center rounded-md bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground tabular-nums">
+                {activeConnections.length} accounts
+              </span>
+            )}
           </div>
 
-          <div className="w-full">
+          <div className="w-full" data-testid="connected-apps-table">
             <div className="hidden md:grid md:grid-cols-[minmax(200px,1.8fr)_120px_minmax(140px,1.2fr)_120px_40px] items-center gap-4 border-b border-border py-2.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               <div>App</div>
               <div>Actions</div>
@@ -1789,27 +1927,54 @@ export function ConnectionsView({
             </div>
 
             <div className="divide-y divide-border/70 border-t border-border md:border-t-0">
-              {activeConnections.map((c) => {
-                const meta = CATALOG.find((m) => m.provider.toLowerCase() === c.provider.toLowerCase());
-                const resolvedBrand = resolveConnectedBrand(c, meta);
-                const isLocalToolless = c.provider === 'filesystem';
-                const needsReconnect = Boolean(
-                  c.upstream_revocation_status && c.upstream_revocation_status !== 'not_revoked',
+              {connectedAppGroups.map((group) => {
+                const c = group.primary;
+                const isMultiAccount = group.accounts.length > 1;
+                const meta = CATALOG.find((m) => m.provider.toLowerCase() === group.provider.toLowerCase());
+                const resolvedBrand = resolveConnectedBrand(c, group.isCustom ? undefined : meta);
+                const isLocalToolless = group.provider === 'filesystem';
+                const needsReconnect = group.needsReconnectCount > 0;
+                const hasWarning = needsReconnect || (!isLocalToolless && group.maxToolsCount === 0);
+
+                const accountsInProfilesCount = group.accounts.filter((acc) =>
+                  profiles.some(
+                    (p) => getProfileAppMode(p.allowed_scopes ?? [], acc.provider, p.base_preset, acc.id) !== 'off',
+                  ),
+                ).length;
+                const unassignedAccountsCount = group.accounts.length - accountsInProfilesCount;
+                const needsProfileAssignment =
+                  profiles.length > 0 && unassignedAccountsCount > 0 && Boolean(onUpdateProfile);
+
+                const pendingFlaggedCount = group.accounts.reduce(
+                  (sum, acc) =>
+                    sum +
+                    Math.max(
+                      acc.flagged_tool_count ?? 0,
+                      flaggedTools.filter((t) => t.connection_id === acc.id && t.firewall_status !== 'blocked').length,
+                    ),
+                  0,
                 );
-                const hasWarning = needsReconnect || (!isLocalToolless && (c.tool_count ?? 0) === 0);
-                const scopeText =
-                  c.allowed_resources.length > 0 && !c.allowed_resources[0]?.startsWith('http')
+                const firstFlaggedAccount =
+                  group.accounts.find(
+                    (acc) =>
+                      (acc.flagged_tool_count ?? 0) > 0 ||
+                      flaggedTools.some((t) => t.connection_id === acc.id && t.firewall_status !== 'blocked'),
+                  ) ?? c;
+
+                const appLabels = getConnectionAppLabels(c, meta?.name);
+                const rowTitle = isMultiAccount ? group.appName : c.display_name;
+                const scopeText = isMultiAccount
+                  ? profiles.length > 0
+                    ? `${accountsInProfilesCount} of ${group.accounts.length} in profiles`
+                    : `${group.accounts.length} accounts`
+                  : c.allowed_resources.length > 0 && !c.allowed_resources[0]?.startsWith('http')
                     ? c.allowed_resources.join(', ')
                     : null;
-                const enabledProfiles = profiles.filter(
-                  (p) => getProfileAppMode(p.allowed_scopes ?? [], c.provider, p.base_preset, c.id) !== 'off',
-                );
-                const needsProfileAssignment =
-                  profiles.length > 0 && enabledProfiles.length === 0 && Boolean(onUpdateProfile);
 
                 return (
                   <div
-                    key={c.id}
+                    key={group.appKey}
+                    data-testid={`connected-app-row-${group.appKey}`}
                     className="relative grid grid-cols-1 gap-2 py-3.5 transition-colors hover:bg-muted/35 md:grid-cols-[minmax(200px,1.8fr)_120px_minmax(140px,1.2fr)_120px_40px] md:items-center md:gap-4"
                   >
                     <div className="flex items-start gap-3 min-w-0 pr-10 md:pr-0">
@@ -1817,10 +1982,10 @@ export function ConnectionsView({
                         type="button"
                         onClick={() => openDetailsSheet(c)}
                         className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-white/95 dark:bg-muted/60 p-1.5 cursor-pointer"
-                        aria-label={`Manage ${c.display_name}`}
+                        aria-label={`Manage ${rowTitle}`}
                       >
                         <BrandIcon
-                          name={c.display_name}
+                          name={rowTitle}
                           domain={resolvedBrand.domain}
                           simpleIconSlug={resolvedBrand.simpleIconSlug}
                           iconUrl={resolvedBrand.iconUrl}
@@ -1834,40 +1999,101 @@ export function ConnectionsView({
                           onClick={() => openDetailsSheet(c)}
                           className="block max-w-full text-left cursor-pointer"
                         >
-                          <div className="text-sm font-semibold text-foreground truncate hover:underline">
-                            {c.display_name}
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="text-sm font-semibold text-foreground truncate hover:underline">
+                              {rowTitle}
+                            </span>
+                            {isMultiAccount && (
+                              <RowTag tone="accent">{group.accounts.length} accounts</RowTag>
+                            )}
                           </div>
-                          <div className="text-xs text-muted-foreground truncate">
-                            {(() => {
-                              const accInfo = getConnectionAccountInfo(c);
-                              const providerLabel = meta?.name ?? c.provider;
-                              return accInfo.identityLabel && accInfo.identityLabel !== c.display_name
-                                ? `${providerLabel} · ${accInfo.identityLabel}`
-                                : providerLabel;
-                            })()}
-                          </div>
+                          {!isMultiAccount ? (
+                            <div className="text-xs text-muted-foreground truncate">
+                              {(() => {
+                                const accInfo = getConnectionAccountIdentity(c);
+                                const providerLabel = appLabels.providerLabel;
+                                return accInfo.identityLabel && accInfo.identityLabel !== c.display_name
+                                  ? `${providerLabel} · ${accInfo.identityLabel}`
+                                  : providerLabel;
+                              })()}
+                            </div>
+                          ) : group.isCustom && group.hostLabel ? (
+                            <div className="text-xs text-muted-foreground truncate">{group.hostLabel}</div>
+                          ) : null}
                         </button>
-                        {(needsReconnect || hasWarning || needsProfileAssignment) && (
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+
+                        {isMultiAccount && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            {group.accounts.map((acc) => {
+                              const accInfo = getConnectionAccountIdentity(acc);
+                              const accNeedsReconnect = Boolean(
+                                acc.upstream_revocation_status && acc.upstream_revocation_status !== 'not_revoked',
+                              );
+                              const chipLabel = accInfo.identityLabel ?? acc.display_name;
+                              return (
+                                <button
+                                  key={acc.id}
+                                  type="button"
+                                  onClick={() => void openDetailsSheet(acc)}
+                                  title={`${acc.display_name}${accInfo.identityLabel ? ` (${accInfo.identityLabel})` : ''}`}
+                                  className="inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-border/80 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-foreground/30 hover:bg-muted/50 transition-colors cursor-pointer"
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={`size-1.5 shrink-0 rounded-full ${
+                                      acc.status === 'active' && !accNeedsReconnect
+                                        ? 'bg-emerald-500'
+                                        : 'bg-amber-500'
+                                    }`}
+                                  />
+                                  <span className="truncate">{chipLabel}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {(needsReconnect || hasWarning || needsProfileAssignment || pendingFlaggedCount > 0) && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             {needsReconnect ? (
-                              <RowTag tone="warning">Session expired · Reconnect</RowTag>
+                              <RowTag tone="warning">
+                                {isMultiAccount
+                                  ? `${group.needsReconnectCount} ${group.needsReconnectCount === 1 ? 'account needs' : 'accounts need'} reconnect`
+                                  : 'Session expired · Reconnect'}
+                              </RowTag>
                             ) : hasWarning ? (
                               <RowTag tone="warning">No actions synced</RowTag>
                             ) : null}
+                            {pendingFlaggedCount > 0 && (
+                              <RowTag tone="warning" onClick={() => void openDetailsSheet(firstFlaggedAccount)}>
+                                {pendingFlaggedCount}{' '}
+                                {pendingFlaggedCount === 1 ? 'tool needs review' : 'tools need review'}
+                              </RowTag>
+                            )}
                             {needsProfileAssignment && (
                               <>
-                                <RowTag tone="warning">Not in any profile</RowTag>
+                                <RowTag tone="warning">
+                                  {isMultiAccount && accountsInProfilesCount > 0
+                                    ? `${unassignedAccountsCount} ${unassignedAccountsCount === 1 ? 'account' : 'accounts'} not in any profile`
+                                    : 'Not in any profile'}
+                                </RowTag>
                                 <button
                                   type="button"
                                   onClick={() =>
                                     openProfileGrantModal(
-                                      { id: c.id, provider: c.provider, displayName: c.display_name },
+                                      {
+                                        id: c.id,
+                                        provider: group.provider,
+                                        displayName: rowTitle,
+                                        appName: group.appName,
+                                        accounts: group.accounts,
+                                      },
                                       false,
                                     )
                                   }
                                   className="text-[11px] font-medium text-primary hover:underline cursor-pointer"
                                 >
-                                  Add to profile
+                                  {isMultiAccount ? 'Manage profile access' : 'Add to profile'}
                                 </button>
                               </>
                             )}
@@ -1878,8 +2104,8 @@ export function ConnectionsView({
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pl-11 md:contents">
                       <div className="text-xs text-foreground tabular-nums">
-                        {typeof c.tool_count === 'number' && c.tool_count > 0
-                          ? `${c.tool_count} ${c.tool_count === 1 ? 'action' : 'actions'}`
+                        {group.maxToolsCount > 0
+                          ? `${group.maxToolsCount} ${group.maxToolsCount === 1 ? 'action' : 'actions'}`
                           : isLocalToolless
                             ? 'Local'
                             : '0 actions'}
@@ -1899,13 +2125,18 @@ export function ConnectionsView({
 
                     <div className="absolute right-0 top-3.5 md:static md:flex md:justify-end">
                       <RowMenu
-                        ariaLabel={`Actions for ${c.display_name}`}
+                        ariaLabel={`Actions for ${rowTitle}`}
                         className="border-transparent bg-transparent hover:border-border hover:bg-muted"
                         items={[
                           {
-                            label: 'Manage app',
+                            label: isMultiAccount ? `Manage app (${group.accounts.length})` : 'Manage app',
                             icon: <Store />,
                             onSelect: () => void openDetailsSheet(c),
+                          },
+                          {
+                            label: 'Add another account',
+                            icon: <Plus />,
+                            onSelect: () => openAddAccountForGroup(group),
                           },
                           ...(onUpdateProfile && profiles.length > 0
                             ? [
@@ -1914,13 +2145,19 @@ export function ConnectionsView({
                                   icon: <ShieldCheck />,
                                   onSelect: () =>
                                     openProfileGrantModal(
-                                      { id: c.id, provider: c.provider, displayName: c.display_name },
+                                      {
+                                        id: c.id,
+                                        provider: group.provider,
+                                        displayName: rowTitle,
+                                        appName: group.appName,
+                                        accounts: group.accounts,
+                                      },
                                       false,
                                     ),
                                 },
                               ]
                             : []),
-                          ...(onSyncTools && !isLocalToolless
+                          ...(onSyncTools && !isLocalToolless && !isMultiAccount
                             ? [
                                 {
                                   label: 'Re-sync actions',
@@ -1929,13 +2166,17 @@ export function ConnectionsView({
                                 },
                               ]
                             : []),
-                          {
-                            label: 'Disconnect',
-                            icon: <Plug />,
-                            destructive: true,
-                            separatorBefore: true,
-                            onSelect: () => setConfirmRevokeConn(c),
-                          },
+                          ...(!isMultiAccount
+                            ? [
+                                {
+                                  label: 'Disconnect',
+                                  icon: <Plug />,
+                                  destructive: true,
+                                  separatorBefore: true,
+                                  onSelect: () => setConfirmRevokeConn(c),
+                                },
+                              ]
+                            : []),
                         ]}
                       />
                     </div>
@@ -2768,9 +3009,11 @@ export function ConnectionsView({
         const detailsAccountInfo = detailsConn
           ? getConnectionAccountInfo(detailsConn)
           : undefined;
-        const detailsProviderName = detailsConn
-          ? (detailsCatalogItem?.name ?? detailsConn.provider)
-          : '';
+        const detailsAppLabels = detailsConn
+          ? getConnectionAppLabels(detailsConn, detailsCatalogItem?.name)
+          : null;
+        const detailsProviderName = detailsAppLabels?.providerLabel ?? '';
+        const detailsAddAccountName = detailsAppLabels?.addAccountAppName ?? detailsProviderName;
         const detailsNeedsReconnect = Boolean(
           detailsConn?.upstream_revocation_status &&
             detailsConn.upstream_revocation_status !== 'not_revoked',
@@ -2846,14 +3089,37 @@ export function ConnectionsView({
             }
           >
             {detailsConn && (() => {
-              const sameProviderAccounts = connections.filter(
-                (c) => c.provider === detailsConn.provider && c.status === 'active',
+              const sameAppAccounts = connections.filter(
+                (c) => c.status === 'active' && isSameLogicalApp(c, detailsConn),
               );
               const unsortedAccounts =
-                sameProviderAccounts.length > 0 ? sameProviderAccounts : [detailsConn];
+                sameAppAccounts.length > 0 ? sameAppAccounts : [detailsConn];
               const connectedAccountsList = [...unsortedAccounts].sort((a, b) =>
                 a.id === detailsConn.id ? -1 : b.id === detailsConn.id ? 1 : 0,
               );
+              const detailsFlaggedTools = detailsTools.filter(
+                (t) => Boolean(t.firewall_status) && t.firewall_status !== 'clean',
+              );
+              const detailsFlaggedBundles: FlaggedToolAppBundle[] =
+                detailsFlaggedTools.length > 0
+                  ? groupFlaggedToolsByApp({
+                      flaggedTools: detailsFlaggedTools.map((t) => ({
+                        id: t.id,
+                        connection_id: detailsConn.id,
+                        workspace_id: workspaceId,
+                        name: t.name,
+                        description: t.description,
+                        provider: detailsConn.provider,
+                        connection_name: detailsConn.display_name,
+                        base_url: detailsConn.base_url,
+                        server_metadata: detailsConn.server_metadata,
+                        firewall_status: t.firewall_status ?? 'poisoning_suspected',
+                        firewall_findings: t.firewall_findings,
+                      })),
+                      connections: [detailsConn],
+                      includeBlocked: true,
+                    })
+                  : [];
               const filteredTools = detailsTools.filter((t) => {
                 const q = toolSearch.trim().toLowerCase();
                 if (!q) return true;
@@ -2864,6 +3130,69 @@ export function ConnectionsView({
               });
               return (
                 <div className="flex flex-col gap-5">
+                  {connectedAccountsList.length > 1 && (
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-muted/20 p-2"
+                      data-testid="connection-account-switcher"
+                    >
+                      {connectedAccountsList.map((acc) => {
+                        const isCurrent = acc.id === detailsConn.id;
+                        const accInfo = getConnectionAccountIdentity(acc);
+                        const accNeedsReconnect = Boolean(
+                          acc.upstream_revocation_status && acc.upstream_revocation_status !== 'not_revoked',
+                        );
+                        const pillLabel = accInfo.identityLabel ?? acc.display_name;
+                        return (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            onClick={() => {
+                              if (!isCurrent) void openDetailsSheet(acc);
+                            }}
+                            className={`inline-flex max-w-[200px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                              isCurrent
+                                ? 'bg-background text-foreground shadow-2xs ring-1 ring-border'
+                                : 'text-muted-foreground hover:bg-background/60 hover:text-foreground'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`size-1.5 shrink-0 rounded-full ${
+                                acc.status === 'active' && !accNeedsReconnect
+                                  ? 'bg-emerald-500'
+                                  : 'bg-amber-500'
+                              }`}
+                            />
+                            <span className="truncate">{pillLabel}</span>
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetCatalog =
+                            detailsCatalogItem ?? CATALOG.find((m) => m.provider === 'remote_mcp')!;
+                          const prefill = isCustomAppProvider(detailsConn.provider)
+                            ? {
+                                baseUrl: detailsConn.base_url ?? undefined,
+                                baseDisplayName: detailsAddAccountName,
+                                existingCount: connectedAccountsList.length,
+                              }
+                            : {
+                                baseDisplayName: detailsAddAccountName,
+                                existingCount: connectedAccountsList.length,
+                              };
+                          setDetailsConn(null);
+                          openConnectModal(targetCatalog, undefined, prefill);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-background/60 hover:text-foreground transition-colors cursor-pointer"
+                      >
+                        <Plus className="size-3" />
+                        Add
+                      </button>
+                    </div>
+                  )}
+
                   {(() => {
                     const providerMeta = catalogMeta?.find((m) => m.provider === detailsConn.provider);
                     const supportsOAuthReconnect =
@@ -3110,6 +3439,8 @@ export function ConnectionsView({
                                 id: detailsConn.id,
                                 provider: detailsConn.provider,
                                 displayName: detailsConn.display_name,
+                                appName: detailsAddAccountName,
+                                accounts: connectedAccountsList,
                               },
                               false,
                             )
@@ -3339,6 +3670,55 @@ export function ConnectionsView({
                   )}
                 </div>
 
+                {detailsFlaggedBundles.length > 0 && (onReviewConnectionTools || onReviewFlaggedTool) && (
+                  <div
+                    className="rounded-xl border border-amber-500/35 bg-amber-500/5 p-3 space-y-2"
+                    data-testid="connection-detail-flagged-tools"
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <AlertTriangle className="size-3.5 text-amber-500 shrink-0" />
+                      <span>Safety Shield tool review</span>
+                    </div>
+                    <FlaggedToolBundles
+                      bundles={detailsFlaggedBundles}
+                      canReview={canReviewTools}
+                      compact
+                      onAcceptAll={async (bundle) => {
+                        if (workspaceId && onReviewConnectionTools) {
+                          await onReviewConnectionTools(detailsConn.id, workspaceId, 'approve', {
+                            includeBlocked: bundle.pendingCount === 0,
+                            appName: detailsConn.display_name,
+                          });
+                        } else if (workspaceId && onReviewFlaggedTool) {
+                          for (const t of bundle.tools) {
+                            if (t.toolId) await onReviewFlaggedTool(t.toolId, workspaceId, 'approve');
+                          }
+                        }
+                        await refreshDetailsCatalog(detailsConn.id);
+                      }}
+                      onBlockAll={async (bundle) => {
+                        if (workspaceId && onReviewConnectionTools) {
+                          await onReviewConnectionTools(detailsConn.id, workspaceId, 'block', {
+                            appName: detailsConn.display_name,
+                          });
+                        } else if (workspaceId && onReviewFlaggedTool) {
+                          for (const t of bundle.tools) {
+                            if (t.toolId && t.firewallStatus !== 'blocked') {
+                              await onReviewFlaggedTool(t.toolId, workspaceId, 'block');
+                            }
+                          }
+                        }
+                        await refreshDetailsCatalog(detailsConn.id);
+                      }}
+                      onReviewTool={async (t, decision) => {
+                        if (!t.toolId || !workspaceId || !onReviewFlaggedTool) return;
+                        await onReviewFlaggedTool(t.toolId, workspaceId, decision);
+                        await refreshDetailsCatalog(detailsConn.id);
+                      }}
+                    />
+                  </div>
+                )}
+
                 {detailsTools.length > 5 && (
                   <Input
                     value={toolSearch}
@@ -3376,13 +3756,15 @@ export function ConnectionsView({
                         .replace(/^[^:]+:/, '')
                         .replace(/_/g, ' ')
                         .replace(/\b\w/g, (ch) => ch.toUpperCase());
-                      const isEnabled = t.approved_by_owner !== false;
+                      const isFlaggedByFirewall =
+                        Boolean(t.firewall_status) && t.firewall_status !== 'clean';
+                      const isEnabled = !isFlaggedByFirewall && t.approved_by_owner !== false;
                       const isExpanded = expandedToolId === t.id;
                       return (
                         <div
                           key={t.id}
                           className={`flex items-start justify-between gap-3 px-3 py-2.5 transition-colors ${
-                            !isEnabled ? 'bg-muted/20 opacity-60' : 'bg-background'
+                            !isEnabled ? 'bg-muted/20 opacity-75' : 'bg-background'
                           }`}
                         >
                           <button
@@ -3402,7 +3784,11 @@ export function ConnectionsView({
                               </p>
                             )}
                           </button>
-                          {onUpdateTool && (
+                          {isFlaggedByFirewall ? (
+                            <RowTag tone={t.firewall_status === 'blocked' ? 'danger' : 'warning'} className="shrink-0">
+                              {t.firewall_status === 'blocked' ? 'Blocked' : 'Needs review'}
+                            </RowTag>
+                          ) : onUpdateTool ? (
                             <Switch
                               aria-label={`Enable ${cleanName}`}
                               checked={isEnabled}
@@ -3419,7 +3805,7 @@ export function ConnectionsView({
                                 }
                               }}
                             />
-                          )}
+                          ) : null}
                         </div>
                       );
                     })}
@@ -3509,7 +3895,10 @@ export function ConnectionsView({
                   {connectedAccountsList.map((acc) => {
                     const isCurrent = acc.id === detailsConn.id;
                     const accInfo = getConnectionAccountInfo(acc);
-                    const accBrand = resolveConnectedBrand(acc, detailsCatalogItem);
+                    const accBrand = resolveConnectedBrand(
+                      acc,
+                      isCustomAppProvider(acc.provider) ? undefined : detailsCatalogItem,
+                    );
                     const accNeedsReconnect = Boolean(
                       acc.upstream_revocation_status && acc.upstream_revocation_status !== 'not_revoked',
                     );
@@ -3621,8 +4010,15 @@ export function ConnectionsView({
                     onClick={() => {
                       const targetCatalog =
                         detailsCatalogItem ?? CATALOG.find((m) => m.provider === 'remote_mcp')!;
+                      const prefill = isCustomAppProvider(detailsConn.provider)
+                        ? {
+                            baseUrl: detailsConn.base_url ?? undefined,
+                            baseDisplayName: detailsAddAccountName,
+                            existingCount: connectedAccountsList.length,
+                          }
+                        : undefined;
                       setDetailsConn(null);
-                      openConnectModal(targetCatalog);
+                      openConnectModal(targetCatalog, undefined, prefill);
                     }}
                     className="flex w-full items-center justify-between gap-3 border-t border-border bg-muted/15 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/45 cursor-pointer"
                   >
@@ -3633,7 +4029,7 @@ export function ConnectionsView({
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-foreground">Add another account</div>
                         <div className="text-[11px] text-muted-foreground truncate">
-                          Link another {detailsProviderName} account
+                          Link another {detailsAddAccountName} account
                         </div>
                       </div>
                     </div>
@@ -3704,28 +4100,171 @@ export function ConnectionsView({
           }
         }}
       >
-        {profileGrantTarget && (
+        {profileGrantTarget && (() => {
+          const modalAccounts =
+            profileGrantTarget.accounts && profileGrantTarget.accounts.length > 0
+              ? profileGrantTarget.accounts
+              : [
+                  {
+                    id: profileGrantTarget.id,
+                    provider: profileGrantTarget.provider,
+                    displayName: profileGrantTarget.displayName,
+                    identityLabel: null,
+                  },
+                ];
+          const activeAccount =
+            modalAccounts.find((a) => a.id === profileGrantActiveConnId) ?? modalAccounts[0]!;
+          const activeConnModes = profileGrantModesByConn[activeAccount.id] ?? {};
+          const isMultiAccountModal = modalAccounts.length > 1;
+
+          return (
           <>
             <div className="border-b border-border px-5 py-4 pr-12 shrink-0">
               <DialogHeader className="pb-0">
                 <DialogTitle>
                   {profileGrantTarget.isNewConnection
                     ? `Connected ${profileGrantTarget.displayName}`
-                    : `Profile access · ${profileGrantTarget.displayName}`}
+                    : `Profile access · ${profileGrantTarget.appName ?? profileGrantTarget.displayName}`}
                 </DialogTitle>
                 <DialogDescription>
                   {profileGrantTarget.isNewConnection
                     ? 'Choose which profiles can use this app. Everything starts Off by default.'
-                    : 'Choose which profiles can access this app and what they are allowed to do.'}
+                    : isMultiAccountModal
+                      ? 'Choose which profiles can access each account of this app.'
+                      : 'Choose which profiles can access this app and what they are allowed to do.'}
                 </DialogDescription>
               </DialogHeader>
             </div>
 
             <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-4">
+              {isMultiAccountModal && (
+                <div className="flex flex-col gap-1.5" data-testid="profile-grant-account-tabs">
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Account ({modalAccounts.length})
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {modalAccounts.map((acc) => {
+                      const selected = acc.id === activeAccount.id;
+                      const accModes = profileGrantModesByConn[acc.id] ?? {};
+                      const enabledCount = profiles.filter((p) => {
+                        const m =
+                          accModes[p.id] ??
+                          getProfileAppMode(p.allowed_scopes ?? [], acc.provider, p.base_preset, acc.id);
+                        return m !== 'off';
+                      }).length;
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => setProfileGrantActiveConnId(acc.id)}
+                          className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition-colors cursor-pointer ${
+                            selected
+                              ? 'border-primary bg-primary/8 text-foreground font-medium'
+                              : 'border-border bg-background text-muted-foreground hover:text-foreground hover:bg-muted/40'
+                          }`}
+                        >
+                          <span className="truncate max-w-[200px]">
+                            {acc.displayName}
+                            {acc.identityLabel && acc.identityLabel !== acc.displayName
+                              ? ` · ${acc.identityLabel}`
+                              : ''}
+                          </span>
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
+                            {enabledCount}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {(() => {
+                const targetConn = connections.find((c) => c.id === activeAccount.id);
+                const mergedFlagged: FlaggedToolItem[] = [
+                  ...flaggedTools.filter(
+                    (t) => t.connection_id === activeAccount.id && t.firewall_status !== 'blocked',
+                  ),
+                  ...(activeAccount.id === profileGrantTarget.id
+                    ? profileGrantFlaggedTools.map((t) => ({
+                        id: t.id,
+                        connection_id: activeAccount.id,
+                        workspace_id: workspaceId,
+                        name: t.name,
+                        description: t.description,
+                        provider: targetConn?.provider ?? activeAccount.provider,
+                        connection_name: targetConn?.display_name ?? activeAccount.displayName,
+                        base_url: targetConn?.base_url ?? null,
+                        server_metadata: targetConn?.server_metadata ?? null,
+                        firewall_status: t.firewall_status ?? 'poisoning_suspected',
+                        firewall_findings: t.firewall_findings ?? null,
+                      }))
+                    : []),
+                ];
+                const postConnectBundles = groupFlaggedToolsByApp({
+                  flaggedTools: mergedFlagged,
+                  connections: targetConn ? [targetConn] : [],
+                  includeBlocked: false,
+                });
+                if (postConnectBundles.length === 0 || (!onReviewConnectionTools && !onReviewFlaggedTool)) {
+                  return null;
+                }
+                return (
+                  <div
+                    className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 space-y-2"
+                    data-testid="post-connect-flagged-tools"
+                  >
+                    <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                      <AlertTriangle className="size-4 text-amber-500 shrink-0" />
+                      <span>Scanned tools held by Safety Shield</span>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Review these tools or accept all for {activeAccount.displayName} so agents can use them.
+                    </p>
+                    <FlaggedToolBundles
+                      bundles={postConnectBundles}
+                      canReview={canReviewTools}
+                      compact
+                      onAcceptAll={async (bundle) => {
+                        if (workspaceId && onReviewConnectionTools) {
+                          await onReviewConnectionTools(activeAccount.id, workspaceId, 'approve', {
+                            appName: activeAccount.displayName,
+                          });
+                        } else if (workspaceId && onReviewFlaggedTool) {
+                          for (const t of bundle.tools) {
+                            if (t.toolId) await onReviewFlaggedTool(t.toolId, workspaceId, 'approve');
+                          }
+                        }
+                        if (activeAccount.id === profileGrantTarget.id) setProfileGrantFlaggedTools([]);
+                      }}
+                      onBlockAll={async (bundle) => {
+                        if (workspaceId && onReviewConnectionTools) {
+                          await onReviewConnectionTools(activeAccount.id, workspaceId, 'block', {
+                            appName: activeAccount.displayName,
+                          });
+                        } else if (workspaceId && onReviewFlaggedTool) {
+                          for (const t of bundle.tools) {
+                            if (t.toolId) await onReviewFlaggedTool(t.toolId, workspaceId, 'block');
+                          }
+                        }
+                        if (activeAccount.id === profileGrantTarget.id) setProfileGrantFlaggedTools([]);
+                      }}
+                      onReviewTool={async (t, decision) => {
+                        if (!t.toolId || !workspaceId || !onReviewFlaggedTool) return;
+                        await onReviewFlaggedTool(t.toolId, workspaceId, decision);
+                        if (activeAccount.id === profileGrantTarget.id) {
+                          setProfileGrantFlaggedTools((prev) => prev.filter((item) => item.id !== t.toolId));
+                        }
+                      }}
+                    />
+                  </div>
+                );
+              })()}
+
               <div className="rounded-xl border border-border bg-muted/30 px-3.5 py-2.5 text-xs text-muted-foreground flex items-start gap-2.5">
                 <ShieldCheck className="size-4 shrink-0 text-primary mt-0.5" />
                 <span>
-                  For security, newly connected apps stay <strong className="text-foreground">Off</strong> across all profiles until you explicitly allow them.
+                  For security, newly connected accounts stay <strong className="text-foreground">Off</strong> across all profiles until you explicitly allow them.
                 </span>
               </div>
 
@@ -3750,12 +4289,12 @@ export function ConnectionsView({
                 <div className="rounded-xl border border-border divide-y divide-border">
                   {profiles.map((p) => {
                     const mode =
-                      profileGrantModes[p.id] ??
+                      activeConnModes[p.id] ??
                       getProfileAppMode(
                         p.allowed_scopes ?? [],
-                        profileGrantTarget.provider,
+                        activeAccount.provider,
                         p.base_preset,
-                        profileGrantTarget.id,
+                        activeAccount.id,
                       );
                     const isOn = mode !== 'off';
                     const isReadOnlyProfile = p.base_preset === 'read-only' || safetyCeiling === 'read_only';
@@ -3804,9 +4343,12 @@ export function ConnectionsView({
                                   active={mode === m}
                                   title={title}
                                   onClick={() =>
-                                    setProfileGrantModes((prev) => ({
+                                    setProfileGrantModesByConn((prev) => ({
                                       ...prev,
-                                      [p.id]: m,
+                                      [activeAccount.id]: {
+                                        ...(prev[activeAccount.id] ?? {}),
+                                        [p.id]: m,
+                                      },
                                     }))
                                   }
                                   className="px-2 py-0.5 text-[11px]"
@@ -3820,11 +4362,14 @@ export function ConnectionsView({
                           )}
                           <Switch
                             checked={isOn}
-                            aria-label={`Allow ${profileGrantTarget.displayName} in ${p.name}`}
+                            aria-label={`Allow ${activeAccount.displayName} in ${p.name}`}
                             onCheckedChange={(checked) =>
-                              setProfileGrantModes((prev) => ({
+                              setProfileGrantModesByConn((prev) => ({
                                 ...prev,
-                                [p.id]: checked ? defaultOnMode : 'off',
+                                [activeAccount.id]: {
+                                  ...(prev[activeAccount.id] ?? {}),
+                                  [p.id]: checked ? defaultOnMode : 'off',
+                                },
                               }))
                             }
                           />
@@ -3836,7 +4381,7 @@ export function ConnectionsView({
               )}
 
               {onSetConnectionBoundary && (() => {
-                const boundary = firewallBoundaries.find((b) => b.id === profileGrantTarget.id);
+                const boundary = firewallBoundaries.find((b) => b.id === activeAccount.id);
                 if (boundary?.lockedHighImpact) return null;
                 const currentDefault: 'private' | 'external' = boundary?.effectiveBoundary ?? 'external';
                 const effectiveBoundary =
@@ -3845,7 +4390,7 @@ export function ConnectionsView({
                     : currentDefault;
                 const isUnknownOrCustom =
                   boundary?.provenance === 'unknown' ||
-                  profileGrantTarget.provider.toLowerCase() === 'remote_mcp';
+                  activeAccount.provider.toLowerCase() === 'remote_mcp';
                 return (
                   <div
                     className="flex flex-col gap-2 rounded-xl border border-border bg-muted/20 px-3.5 py-3 text-xs"
@@ -3858,7 +4403,7 @@ export function ConnectionsView({
                           <RowTag tone="warning">Unknown app</RowTag>
                         )}
                       </div>
-                      <TabsList aria-label={`Firewall trust for ${profileGrantTarget.displayName}`}>
+                      <TabsList aria-label={`Firewall trust for ${activeAccount.displayName}`}>
                         <TabsTrigger
                           type="button"
                           active={effectiveBoundary === 'private'}
@@ -3916,36 +4461,65 @@ export function ConnectionsView({
                     setSavingProfileGrants(true);
                     setProfileGrantError(null);
                     try {
-                      const sameProviderCount = activeConnections.filter(
-                        (c) => c.provider === profileGrantTarget.provider,
-                      ).length;
-                      for (const p of profiles) {
-                        const initialMode = profileGrantTarget.isNewConnection
-                          ? 'off'
-                          : getProfileAppMode(
-                              p.allowed_scopes ?? [],
-                              profileGrantTarget.provider,
-                              p.base_preset,
-                              profileGrantTarget.id,
-                            );
-                        const nextMode = profileGrantModes[p.id] ?? initialMode;
-                        if (nextMode === initialMode) continue;
+                      const editedConnIds = new Set(modalAccounts.map((a) => a.id));
+                      const sameProviderAllCovered =
+                        !isCustomAppProvider(profileGrantTarget.provider) &&
+                        activeConnections
+                          .filter((c) => c.provider === profileGrantTarget.provider)
+                          .every((c) => editedConnIds.has(c.id));
 
+                      for (const p of profiles) {
+                        const changedAccounts: Array<{ id: string; nextMode: ProfileAppMode }> = [];
+                        for (const acc of modalAccounts) {
+                          const initialMode =
+                            profileGrantTarget.isNewConnection && acc.id === profileGrantTarget.id
+                              ? 'off'
+                              : getProfileAppMode(
+                                  p.allowed_scopes ?? [],
+                                  acc.provider,
+                                  p.base_preset,
+                                  acc.id,
+                                );
+                          const nextMode = profileGrantModesByConn[acc.id]?.[p.id] ?? initialMode;
+                          if (nextMode !== initialMode) {
+                            changedAccounts.push({ id: acc.id, nextMode });
+                          }
+                        }
+                        if (changedAccounts.length === 0) continue;
+
+                        const changedIds = new Set(changedAccounts.map((a) => a.id));
                         const cleaned = (p.allowed_scopes ?? []).filter((s) => {
-                          if (s.startsWith(`conn:${profileGrantTarget.id}:`)) return false;
-                          if (sameProviderCount <= 1 && s.startsWith(`app:${profileGrantTarget.provider}:`)) return false;
-                          if (safetyCeiling === 'read_only' && (s === 'memory:propose' || s === 'memory:write')) return false;
+                          for (const cid of changedIds) {
+                            if (s.startsWith(`conn:${cid}:`)) return false;
+                          }
+                          if (
+                            sameProviderAllCovered &&
+                            changedIds.size === editedConnIds.size &&
+                            s.startsWith(`app:${profileGrantTarget.provider}:`)
+                          ) {
+                            return false;
+                          }
+                          if (safetyCeiling === 'read_only' && (s === 'memory:propose' || s === 'memory:write')) {
+                            return false;
+                          }
                           return true;
                         });
-                        if (nextMode !== 'off' && !cleaned.includes('mcp:tools')) {
+                        if (changedAccounts.some((a) => a.nextMode !== 'off') && !cleaned.includes('mcp:tools')) {
                           cleaned.push('mcp:tools');
                         }
-                        const nextScopes = [...cleaned, `conn:${profileGrantTarget.id}:${nextMode}`];
+                        const nextScopes = [
+                          ...cleaned,
+                          ...changedAccounts.map((a) => `conn:${a.id}:${a.nextMode}`),
+                        ];
                         let nextPreset: 'read-only' | 'balanced' | 'custom' = p.base_preset;
                         if (p.base_preset === 'read-only') {
-                          nextPreset = nextMode === 'off' || nextMode === 'read' ? 'read-only' : 'custom';
+                          nextPreset = changedAccounts.every((a) => a.nextMode === 'off' || a.nextMode === 'read')
+                            ? 'read-only'
+                            : 'custom';
                         } else if (p.base_preset === 'balanced') {
-                          nextPreset = nextMode === 'off' || nextMode === 'write' ? 'balanced' : 'custom';
+                          nextPreset = changedAccounts.every((a) => a.nextMode === 'off' || a.nextMode === 'write')
+                            ? 'balanced'
+                            : 'custom';
                         }
                         await onUpdateProfile(p.id, {
                           basePreset: nextPreset,
@@ -3953,15 +4527,15 @@ export function ConnectionsView({
                         });
                       }
                       if (profileGrantBoundary && onSetConnectionBoundary) {
-                        const existingBoundary = firewallBoundaries.find((b) => b.id === profileGrantTarget.id);
+                        const existingBoundary = firewallBoundaries.find((b) => b.id === activeAccount.id);
                         if (
                           !existingBoundary?.lockedHighImpact &&
                           profileGrantBoundary !== existingBoundary?.effectiveBoundary
                         ) {
                           await onSetConnectionBoundary(
-                            profileGrantTarget.id,
+                            activeAccount.id,
                             profileGrantBoundary,
-                            profileGrantTarget.displayName,
+                            activeAccount.displayName,
                           );
                         }
                       }
@@ -3978,7 +4552,8 @@ export function ConnectionsView({
               )}
             </div>
           </>
-        )}
+          );
+        })()}
       </Dialog>
     </section>
   );

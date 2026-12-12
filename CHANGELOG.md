@@ -6,11 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Multi-Account Connected Apps & Per-Account Profile Access (`@glassgate/database`, `apps/api`, `@glassgate/approvals`, `@glassgate/policy`, `apps/web`):**
+  - Added additive migration `0031_connected_apps_and_account_grants.sql` introducing `connected_apps` (`UNIQUE (workspace_id, app_key)`), `connections.app_id`, and `profile_account_grants` with `FORCE ROW LEVEL SECURITY` and least-privilege role grants, keeping `permission_profiles.allowed_scopes` synchronized for full backward compatibility.
+  - Upgraded the Web Cockpit to group accounts under one logical App row in **Connected Apps** (with clickable inline account chips, **Add another account**, Manage Sheet account switcher, and multi-account Profile Access tabs) and an **App → nested Accounts** hierarchy with independent per-account and per-tool rules in **Profiles** and **Agents**.
+  - Made the `/mcp` gateway account-aware: `glassgate_context` and `search_capabilities` surface `connectionId` and non-secret `account` labels, `request_access` fails closed with `ACCOUNT_SELECTION_REQUIRED` when multiple accounts of the same provider are locked, `execute_capability` fails closed with `CAPABILITY_AMBIGUOUS` on colliding unqualified tool names, `direct` tool mode disambiguates colliding tools with account labels in descriptions, federated tool approvals surface `Account` in Trusted Verified Facts, and Safety Shield deduplicates already owner-approved tool digests across sibling accounts of the same logical app.
+
 ### Changed
 - **Independent Monorepo Release Tracks & Cloud iOS Pipeline (`.github/workflows/`, `scripts/bump-version.mjs`, `apps/macos`, `apps/ios`, `apps/web`):** Decoupled releases into three independent tag tracks inside the single monorepo—Server & Web (`v*`, GHCR + GitHub Latest Release), macOS Companion (`macos-v*`, signed & notarized Universal `.dmg`/`.zip` with `make_latest: false`), and iOS Companion (`ios-v*` / manual dispatch → automated cloud `xcodegen` + simulator tests + signed archive → App Store Connect / TestFlight)—added subsystem path filtering to `ci.yml`, `build-images.yml`, and `nightly.yml`, switched iOS and macOS telemetry/version lookups to read bundle metadata dynamically, and updated `MacAppUpdater` and `/api/downloads` to resolve `macos-v*` releases cleanly across server-only `v*` updates.
 
 ### Fixed
+- **Per-App Bundled MCP Tool Review & One-Click Accept All (`apps/api`, `apps/web`):** Bundled flagged MCP tools per connected app across **Overview**, **Approvals**, and **Safety Shield** with expandable tool details and a bulk `POST /v1/firewall/connections/:id/tools/review` (**Accept all** / **Block all**) flow.
+- **Custom MCP App Identity Isolation (`apps/web`, `apps/api`):** Keyed custom (`remote_mcp` / `custom_mcp`) connections by their endpoint identity (`remote_mcp:<origin><path>`) instead of the shared `remote_mcp` provider slug so distinct custom apps display their own name, icon, and brand instead of collapsing under a single "Connected accounts" label.
 - **macOS Companion Self-Update Relaunch & Server-Authoritative Web Cockpit URL (`apps/macos`, `apps/api`):** Dismiss attached update sheets and windows before terminating during **Install & Relaunch**, spawn the relaunch helper in a detached session (`POSIX_SPAWN_SETSID`) that waits for the previous PID to exit cleanly (plus single-instance cleanup on launch when upgrading from older builds), and resolve **Open Web Cockpit** from the server's configured `webOrigin` (`GET /v1/account/overview`, `POST /v1/devices/enroll`, `GET /v1/auth/public-config`, with `/.well-known/oauth-client.json` `client_uri` discovery for existing deployments) instead of guessing by stripping `api.` from the API hostname.
+
+### Upgrade Notes
+- **Forward-only database migration (`0031_connected_apps_and_account_grants.sql`):** Adds `connected_apps`, nullable `connections.app_id`, and `profile_account_grants`, and backfills existing connections and profile scopes cleanly. Docker Compose runs `migrate` automatically on startup; take an encrypted backup (`scripts/backup-restore.sh`) before upgrading.
 
 ## [0.3.0] - 2026-12-12
 

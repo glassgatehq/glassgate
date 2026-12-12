@@ -56,6 +56,7 @@ import type { ApiConfig } from '../config.js';
 import { resolveAgentAuth, type AgentAuthContext } from '../auth-middleware.js';
 import { FirewallService, firewallUsageAttribution } from '../firewall-service.js';
 import { resolveEffectiveMemoryRouting } from '../profile-helpers.js';
+import { computeCanonicalAppKey, extractAccountLabel } from '../connection-app-helpers.js';
 import { MAX_ELICITATION_ROUNDS, enqueueElicitationApproval } from '../approval-dispatch.js';
 import { buildGlassgateMcpServerInfo } from '../brand-assets.js';
 
@@ -805,46 +806,79 @@ export function registerMcpRoutes(
       })
       .filter((x): x is { connection: FederatedConnectionMetaRow; instructions: string } => x !== null);
 
-    const authorizedAppNames = Array.from(
-      new Set([
-        ...visibleFederated.map((t) => t.display_name),
-        ...federatedResources
-          .filter((r) =>
-            isToolPermittedByAgent(
-              agent,
-              {
-                requiredScope: 'mcp:tools',
-                provider: r.provider,
-                connectionId: r.connection_id,
-                accessMode: 'read',
-              },
-              initialActiveRules,
-            ).allowed,
-          )
-          .map((r) => r.display_name),
-        ...federatedPrompts
-          .filter((p) =>
-            isToolPermittedByAgent(
-              agent,
-              {
-                requiredScope: 'mcp:tools',
-                provider: p.provider,
-                connectionId: p.connection_id,
-                accessMode: 'read',
-              },
-              initialActiveRules,
-            ).allowed,
-          )
-          .map((p) => p.display_name),
-      ]),
-    );
-    const lockedAppNames = Array.from(
-      new Set(
-        federatedTools
-          .filter((t) => !authorizedAppNames.includes(t.display_name))
-          .map((t) => t.display_name),
-      ),
-    );
+    const connById = new Map(federatedConnections.map((c) => [c.id, c]));
+    const providerConnCount = new Map<string, number>();
+    const displayNameConnCount = new Map<string, number>();
+    for (const c of federatedConnections) {
+      providerConnCount.set(c.provider, (providerConnCount.get(c.provider) ?? 0) + 1);
+      displayNameConnCount.set(c.display_name, (displayNameConnCount.get(c.display_name) ?? 0) + 1);
+    }
+    const formatConnectionBriefLabel = (c: {
+      provider: string;
+      display_name: string;
+      server_metadata?: {
+        accountEmail?: unknown;
+        accountHandle?: unknown;
+        accountName?: unknown;
+      } | null;
+    }): string => {
+      const accountLabel = extractAccountLabel(c.server_metadata);
+      const needsDisambiguation =
+        (providerConnCount.get(c.provider) ?? 0) > 1 || (displayNameConnCount.get(c.display_name) ?? 0) > 1;
+      if (accountLabel && accountLabel !== c.display_name && needsDisambiguation) {
+        return `${c.display_name} (${accountLabel})`;
+      }
+      return c.display_name;
+    };
+
+    const authorizedConnIds = new Set<string>([
+      ...visibleFederated.map((t) => t.connection_id),
+      ...federatedResources
+        .filter((r) =>
+          isToolPermittedByAgent(
+            agent,
+            {
+              requiredScope: 'mcp:tools',
+              provider: r.provider,
+              connectionId: r.connection_id,
+              accessMode: 'read',
+            },
+            initialActiveRules,
+          ).allowed,
+        )
+        .map((r) => r.connection_id),
+      ...federatedPrompts
+        .filter((p) =>
+          isToolPermittedByAgent(
+            agent,
+            {
+              requiredScope: 'mcp:tools',
+              provider: p.provider,
+              connectionId: p.connection_id,
+              accessMode: 'read',
+            },
+            initialActiveRules,
+          ).allowed,
+        )
+        .map((p) => p.connection_id),
+    ]);
+    const authorizedAppNames = Array.from(authorizedConnIds).map((cid) => {
+      const c = connById.get(cid);
+      if (c) return formatConnectionBriefLabel(c);
+      const fallbackTool = visibleFederated.find((t) => t.connection_id === cid);
+      return fallbackTool?.display_name ?? cid;
+    });
+
+    const lockedConnIds = new Set<string>();
+    for (const t of federatedTools) {
+      if (!authorizedConnIds.has(t.connection_id)) {
+        lockedConnIds.add(t.connection_id);
+      }
+    }
+    const lockedConnections = Array.from(lockedConnIds)
+      .map((cid) => connById.get(cid))
+      .filter((c): c is FederatedConnectionMetaRow => Boolean(c));
+    const lockedAppNames = lockedConnections.map((c) => formatConnectionBriefLabel(c));
     const dynamicInstructionsParts = [
       ...(agent.allowAccessRequests
         ? [...GLASSGATE_MCP_BASE_INSTRUCTIONS, GLASSGATE_MCP_REQUEST_ACCESS_INSTRUCTION]
@@ -1901,8 +1935,10 @@ export function registerMcpRoutes(
               ],
             );
             const invocationId = inv.rows[0]!.id;
+            const accountLabel = extractAccountLabel(tool.server_metadata);
             const trustedFacts = {
               service: tool.display_name,
+              ...(accountLabel ? { accountLabel } : {}),
               provider: tool.provider,
               connectionId: tool.connection_id,
               tool: rawName,
@@ -1929,12 +1965,16 @@ export function registerMcpRoutes(
               ruleTtlSeconds: decision.constraints?.ttlSeconds,
               matchedRuleId: decision.matchedRuleId,
             });
+            const resourceLabel =
+              accountLabel && accountLabel !== tool.display_name
+                ? `${tool.display_name} (${accountLabel})`
+                : tool.display_name;
             const appRes = await createPendingApproval(client, {
               workspaceId: agent.workspaceId,
               invocationId,
               subjectId: agent.agentId,
               action: actionName,
-              resourceSummary: `${tool.display_name}: ${rawName}`,
+              resourceSummary: `${resourceLabel}: ${rawName}`,
               destination,
               operationDigest: digest,
               policyRevision,
@@ -4403,13 +4443,14 @@ export function registerMcpRoutes(
     if (agent.allowAccessRequests) {
     server.tool(
       'request_access',
-      'Ask the workspace owner (via iPhone or Web Cockpit) to unlock View-only or Ask-first access to a connected app when blocked by your current profile',
+      'Ask the workspace owner (via iPhone or Web Cockpit) to unlock View-only or Ask-first access to a specific connected app account when blocked by your current profile. Pass connectionId (from glassgate_context lockedServices) when an app has multiple accounts.',
       {
-        provider: z.string().min(1).max(64),
+        provider: z.string().min(1).max(64).optional(),
+        connectionId: z.string().uuid().optional(),
         accessLevel: z.enum(['read', 'ask_writes']).default('read'),
         reason: z.string().min(3).max(300),
       },
-      async ({ provider, accessLevel, reason }) => {
+      async ({ provider: requestedProvider, connectionId: requestedConnectionId, accessLevel, reason }) => {
         if (!agent.allowAccessRequests) {
           return {
             isError: true,
@@ -4424,10 +4465,26 @@ export function registerMcpRoutes(
             ],
           };
         }
+        if (!requestedConnectionId && !requestedProvider) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'INVALID_REQUEST',
+                  message: 'Provide either connectionId or provider to request access.',
+                }),
+              },
+            ],
+          };
+        }
         const sec = await getSecurityState(pool);
         if (sec.lockedDown) {
           return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'LOCKDOWN_ACTIVE' }) }] };
         }
+
+        const activeRules = await loadActiveAgentRules(sec.securityEpoch).catch(() => []);
 
         const prep = await withWorkspaceTransaction(pool, agent.workspaceId, async (client) => {
           const wsRes = await client.query<{
@@ -4447,14 +4504,81 @@ export function registerMcpRoutes(
             return { error: 'ACCESS_REQUESTS_DISABLED' as const, message: 'Access requests are disabled in Settings.' };
           }
 
-          const connRes = await client.query<{ id: string; provider: string; display_name: string }>(
-            "SELECT id, provider, display_name FROM connections WHERE workspace_id = $1 AND status = 'active'",
+          const connRes = await client.query<{
+            id: string;
+            provider: string;
+            display_name: string;
+            base_url: string | null;
+            server_metadata: Record<string, unknown> | null;
+          }>(
+            `SELECT id, provider, display_name, base_url, COALESCE(server_metadata, '{}'::jsonb) AS server_metadata
+             FROM connections
+             WHERE workspace_id = $1 AND status = 'active'`,
             [agent.workspaceId],
           );
-          const targetConn = connRes.rows.find((c) => c.provider === provider);
-          if (!targetConn) {
-            return { error: 'CONNECTION_NOT_FOUND' as const, message: `No active "${provider}" connection found.` };
+
+          let targetConn: (typeof connRes.rows)[number] | undefined;
+          if (requestedConnectionId) {
+            targetConn = connRes.rows.find(
+              (c) =>
+                c.id === requestedConnectionId &&
+                (!requestedProvider || c.provider === requestedProvider),
+            );
+            if (!targetConn) {
+              return {
+                error: 'CONNECTION_NOT_FOUND' as const,
+                message: `No active connection found for connectionId "${requestedConnectionId}".`,
+              };
+            }
+          } else {
+            const matchingProviderConns = connRes.rows.filter((c) => c.provider === requestedProvider);
+            if (matchingProviderConns.length === 0) {
+              return {
+                error: 'CONNECTION_NOT_FOUND' as const,
+                message: `No active "${requestedProvider}" connection found.`,
+              };
+            }
+            if (matchingProviderConns.length === 1) {
+              targetConn = matchingProviderConns[0]!;
+            } else {
+              const requiredMode: 'read' | 'write' = accessLevel === 'read' ? 'read' : 'write';
+              const lockedMatches = matchingProviderConns.filter(
+                (c) =>
+                  !isToolPermittedByAgent(
+                    agent,
+                    {
+                      requiredScope: 'mcp:tools',
+                      provider: c.provider,
+                      connectionId: c.id,
+                      accessMode: requiredMode,
+                    },
+                    activeRules,
+                  ).allowed,
+              );
+              if (lockedMatches.length === 1) {
+                targetConn = lockedMatches[0]!;
+              } else {
+                const candidateList = lockedMatches.length > 0 ? lockedMatches : matchingProviderConns;
+                return {
+                  error: 'ACCOUNT_SELECTION_REQUIRED' as const,
+                  message: `Multiple "${requestedProvider}" accounts are connected. Re-call request_access with a specific connectionId.`,
+                  accounts: candidateList.map((c) => ({
+                    connectionId: c.id,
+                    provider: c.provider,
+                    displayName: c.display_name,
+                    accountLabel: extractAccountLabel(c.server_metadata),
+                  })),
+                };
+              }
+            }
           }
+
+          const provider = targetConn.provider;
+          const accountLabel = extractAccountLabel(targetConn.server_metadata);
+          const displayTargetLabel =
+            accountLabel && accountLabel !== targetConn.display_name
+              ? `${targetConn.display_name} (${accountLabel})`
+              : targetConn.display_name;
 
           const pvRes = await client.query<{ current_revision: number }>(
             'SELECT current_revision FROM policies WHERE workspace_id = $1 ORDER BY created_at ASC LIMIT 1',
@@ -4462,14 +4586,12 @@ export function registerMcpRoutes(
           );
           const policyRevision = pvRes.rows[0]?.current_revision ?? 1;
 
-          // Compute minimal additive scope transition (never allow_all from an agent request),
-          // clearing both legacy app:<provider>:* and connection-scoped conn:<id>:* restrictions.
-          const providerConnIds = new Set(connRes.rows.filter((c) => c.provider === provider).map((c) => c.id));
+          // Compute minimal additive scope transition scoped strictly to `targetConn.id`
+          // (never allow_all from an agent request, and never silently unlock sibling accounts of the same provider).
+          const sameProviderConns = connRes.rows.filter((c) => c.provider === provider);
           const cleaned = agent.scopes.filter((s) => {
-            if (s.startsWith(`app:${provider}:`)) return false;
-            for (const cid of providerConnIds) {
-              if (s.startsWith(`conn:${cid}:`)) return false;
-            }
+            if (s.startsWith(`conn:${targetConn.id}:`)) return false;
+            if (sameProviderConns.length <= 1 && s.startsWith(`app:${provider}:`)) return false;
             return true;
           });
           if (!cleaned.includes('mcp:tools')) cleaned.push('mcp:tools');
@@ -4478,22 +4600,18 @@ export function registerMcpRoutes(
             agent.preset === 'read-only' ? 'read-only' : agent.preset === 'custom' ? 'custom' : 'balanced';
           let nextPreset: 'read-only' | 'balanced' | 'custom' = currentPreset === 'read-only' ? 'custom' : currentPreset;
           if (accessLevel === 'read') {
-            for (const cid of providerConnIds) {
-              cleaned.push(`conn:${cid}:read`);
-            }
-            if (providerConnIds.size <= 1) {
+            cleaned.push(`conn:${targetConn.id}:read`);
+            if (sameProviderConns.length <= 1) {
               cleaned.push(`app:${provider}:read`);
             }
             if (currentPreset === 'read-only') nextPreset = 'read-only';
           } else {
-            for (const cid of providerConnIds) {
-              cleaned.push(`conn:${cid}:write`);
-            }
-            // If currently read-only globally, preserve read-only for other connected apps while enabling ask-first on this one
+            cleaned.push(`conn:${targetConn.id}:write`);
+            // If currently read-only globally, preserve read-only for every other connection (including sibling accounts)
             if (currentPreset === 'read-only') {
               nextPreset = 'custom';
               for (const c of connRes.rows) {
-                if (c.provider === provider) continue;
+                if (c.id === targetConn.id) continue;
                 const hasExplicitOther =
                   cleaned.some((s) => s.startsWith(`conn:${c.id}:`)) ||
                   cleaned.includes(`app:${c.provider}:off`) ||
@@ -4528,7 +4646,7 @@ export function registerMcpRoutes(
             workspaceId: agent.workspaceId,
             subjectId: agent.agentId,
             action: 'profile.access.request',
-            resource: { provider, accessLevel },
+            resource: { provider, connectionId: targetConn.id, accessLevel },
             destination: provider,
             argumentsHash: computeOperationDigest({
               workspaceId: agent.workspaceId,
@@ -4551,7 +4669,7 @@ export function registerMcpRoutes(
             [
               agent.workspaceId,
               agent.agentId,
-              `${targetConn.display_name} (${accessLevel === 'read' ? 'View only' : 'Ask first'})`,
+              `${displayTargetLabel} (${accessLevel === 'read' ? 'View only' : 'Ask first'})`,
               provider,
               digest,
               policyRevision,
@@ -4560,7 +4678,9 @@ export function registerMcpRoutes(
               JSON.stringify({
                 kind: 'access_request',
                 provider,
+                connectionId: targetConn.id,
                 displayName: targetConn.display_name,
+                ...(accountLabel ? { accountLabel } : {}),
                 accessLevel,
                 nextPreset,
                 nextScopes,
@@ -4571,7 +4691,9 @@ export function registerMcpRoutes(
           const accessTrustedFacts = {
             agentName: agent.name,
             provider,
+            connectionId: targetConn.id,
             service: targetConn.display_name,
+            ...(accountLabel ? { accountLabel } : {}),
             accessLevel,
             plainImpacts: impact.plainImpacts,
             riskFindings: impact.riskFindings,
@@ -4582,6 +4704,7 @@ export function registerMcpRoutes(
             trustedFacts: accessTrustedFacts,
             resultSummary: {
               kind: 'access_request',
+              connectionId: targetConn.id,
               accessLevel,
             },
           });
@@ -4590,7 +4713,7 @@ export function registerMcpRoutes(
             invocationId,
             subjectId: agent.agentId,
             action: 'profile.access.request',
-            resourceSummary: `Unlock ${targetConn.display_name} (${accessLevel === 'read' ? 'View only' : 'Ask first'}) for ${agent.name}`,
+            resourceSummary: `Unlock ${displayTargetLabel} (${accessLevel === 'read' ? 'View only' : 'Ask first'}) for ${agent.name}`,
             destination: provider,
             operationDigest: digest,
             policyRevision,
@@ -4604,6 +4727,9 @@ export function registerMcpRoutes(
             invocationId,
             approvalId: appRes.approvalId,
             ttlSeconds: appRes.ttlSeconds,
+            connectionId: targetConn.id,
+            displayName: targetConn.display_name,
+            ...(accountLabel ? { accountLabel } : {}),
             impact,
           };
         }, { role: 'glassgate_app' });
@@ -4623,6 +4749,9 @@ export function registerMcpRoutes(
                 status: 'approval_required',
                 requestId: prep.invocationId,
                 approvalId: prep.approvalId,
+                connectionId: prep.connectionId,
+                displayName: prep.displayName,
+                ...(prep.accountLabel ? { accountLabel: prep.accountLabel } : {}),
                 expiresIn: prep.ttlSeconds,
                 message: 'Access request sent to owner (iPhone & Cockpit). Call approval_status with requestId after approval.',
               }),
@@ -4634,15 +4763,33 @@ export function registerMcpRoutes(
     }
 
     // 7. Token-Efficient Central MCP Gateway Router: glassgate_context + search_capabilities + execute_capability + optional direct tools
-    const serviceSummaryMap = new Map<string, { provider: string; displayName: string; toolsCount: number }>();
+    const serviceSummaryMap = new Map<
+      string,
+      {
+        connectionId: string;
+        appKey: string;
+        provider: string;
+        displayName: string;
+        accountLabel?: string;
+        toolsCount: number;
+      }
+    >();
     for (const t of visibleFederated) {
       const existing = serviceSummaryMap.get(t.connection_id);
       if (existing) {
         existing.toolsCount += 1;
       } else {
+        const accountLabel = extractAccountLabel(t.server_metadata);
         serviceSummaryMap.set(t.connection_id, {
+          connectionId: t.connection_id,
+          appKey: computeCanonicalAppKey({
+            connectionId: t.connection_id,
+            provider: t.provider,
+            baseUrl: t.base_url,
+          }),
           provider: t.provider,
           displayName: t.display_name,
+          ...(accountLabel ? { accountLabel } : {}),
           toolsCount: 1,
         });
       }
@@ -4749,6 +4896,24 @@ export function registerMcpRoutes(
                 },
                 toolExposureMode: effectiveToolMode,
                 connectedServices: Array.from(serviceSummaryMap.values()),
+                ...(agent.allowAccessRequests && lockedConnections.length > 0
+                  ? {
+                      lockedServices: lockedConnections.map((c) => {
+                        const accountLabel = extractAccountLabel(c.server_metadata);
+                        return {
+                          connectionId: c.id,
+                          appKey: computeCanonicalAppKey({
+                            connectionId: c.id,
+                            provider: c.provider,
+                            baseUrl: c.base_url,
+                          }),
+                          provider: c.provider,
+                          displayName: c.display_name,
+                          ...(accountLabel ? { accountLabel } : {}),
+                        };
+                      }),
+                    }
+                  : {}),
                 availableFederatedToolsCount: visibleFederated.length,
                 ...(directlyVisibleSkills.length > 0
                   ? {
@@ -4801,7 +4966,8 @@ export function registerMcpRoutes(
             const capability = hasDup
               ? `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}`
               : `${t.provider}__${raw}`;
-            const haystack = `${capability} ${t.display_name} ${t.description ?? ''}`.toLowerCase();
+            const accountLabel = extractAccountLabel(t.server_metadata);
+            const haystack = `${capability} ${t.display_name} ${accountLabel ?? ''} ${t.description ?? ''}`.toLowerCase();
             let score = 0;
             if (!q) {
               score = 1;
@@ -4812,7 +4978,7 @@ export function registerMcpRoutes(
                 if (haystack.includes(term)) score += 10;
               }
             }
-            return { row: t, raw, capability, score };
+            return { row: t, raw, capability, accountLabel, score };
           })
           .filter((item) => item.score > 0)
           .sort((a, b) => b.score - a.score);
@@ -4822,7 +4988,9 @@ export function registerMcpRoutes(
           const inlineSchema = includeSchemas || (Boolean(q) && idx < schemaLimit);
           return {
             capability: item.capability,
+            connectionId: item.row.connection_id,
             service: item.row.display_name,
+            ...(item.accountLabel ? { account: item.accountLabel } : {}),
             provider: item.row.provider,
             tool: item.raw,
             accessMode: item.row.access_mode,
@@ -4908,9 +5076,38 @@ export function registerMcpRoutes(
 
     const BatchCallItemSchema = z.object({
       capability: z.string().min(1),
+      connectionId: z.string().uuid().optional(),
       args: z.record(z.string(), z.unknown()).default({}),
       reason: z.string().max(300).optional(),
     });
+
+    function findCapabilityTarget(capability: string, connectionId?: string):
+      | { status: 'found'; tool: DiscoveredToolRow }
+      | { status: 'not_found' }
+      | { status: 'ambiguous'; matches: DiscoveredToolRow[] } {
+      const candidates = connectionId
+        ? visibleFederated.filter((t) => t.connection_id === connectionId)
+        : visibleFederated;
+
+      // 1. Exact connection-qualified match (`provider_<conn4|conn8>__tool`) always wins unambiguously
+      const exactQualified = candidates.find((t) => {
+        const raw = extractRawToolName(t.name);
+        return (
+          `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}` === capability ||
+          `${t.provider}_${t.connection_id.slice(0, 8)}__${raw}` === capability
+        );
+      });
+      if (exactQualified) return { status: 'found', tool: exactQualified };
+
+      // 2. Unqualified match (`provider__tool` or `tool`): fail closed if multiple accounts expose the same tool
+      const unqualifiedMatches = candidates.filter((t) => {
+        const raw = extractRawToolName(t.name);
+        return `${t.provider}__${raw}` === capability || raw === capability;
+      });
+      if (unqualifiedMatches.length === 0) return { status: 'not_found' };
+      if (unqualifiedMatches.length > 1) return { status: 'ambiguous', matches: unqualifiedMatches };
+      return { status: 'found', tool: unqualifiedMatches[0]! };
+    }
 
     async function resolveAndExecuteCapability(
       capability: string,
@@ -4920,22 +5117,41 @@ export function registerMcpRoutes(
         pendingReadApprovals: Map<string, { requestId: string; approvalId: string; ttlSeconds: number }>;
         connectionLocks: Map<string, Promise<unknown>>;
       },
+      connectionId?: string,
     ) {
-      const match = visibleFederated.find((t) => {
-        const raw = extractRawToolName(t.name);
-        return (
-          `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}` === capability ||
-          `${t.provider}__${raw}` === capability ||
-          raw === capability
-        );
-      });
-      if (!match) {
+      const lookup = findCapabilityTarget(capability, connectionId);
+      if (lookup.status === 'not_found') {
         return {
           isError: true,
           content: [{ type: 'text' as const, text: JSON.stringify({ error: 'CAPABILITY_NOT_FOUND', capability }) }],
         };
       }
-      return handleFederatedToolCall(match, args, reason, batchState);
+      if (lookup.status === 'ambiguous') {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                error: 'CAPABILITY_AMBIGUOUS',
+                capability,
+                message: 'Multiple connected accounts expose this tool. Specify the account-qualified capability name or pass connectionId.',
+                matches: lookup.matches.map((t) => {
+                  const raw = extractRawToolName(t.name);
+                  const accountLabel = extractAccountLabel(t.server_metadata);
+                  return {
+                    capability: `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}`,
+                    connectionId: t.connection_id,
+                    service: t.display_name,
+                    ...(accountLabel ? { account: accountLabel } : {}),
+                  };
+                }),
+              }),
+            },
+          ],
+        };
+      }
+      return handleFederatedToolCall(lookup.tool, args, reason, batchState);
     }
 
     server.tool(
@@ -4943,11 +5159,12 @@ export function registerMcpRoutes(
       `Execute one or a parallel batch (calls[], max 8) of tools on the user's connected Glassgate apps (${authorizedAppNames.length > 0 ? authorizedAppNames.join(', ') : 'e.g. gmail, calendar, github, linear, cloudflare'}). Discover exact capability names with search_capabilities first.`,
       {
         capability: z.string().min(1).optional(),
+        connectionId: z.string().uuid().optional(),
         args: z.record(z.string(), z.unknown()).default({}),
         reason: z.string().max(300).optional(),
         calls: z.array(BatchCallItemSchema).min(1).max(8).optional(),
       },
-      async ({ capability, args, reason, calls }) => {
+      async ({ capability, connectionId, args, reason, calls }) => {
         if (calls && calls.length > 0) {
           const batchState = {
             pendingReadApprovals: new Map<string, { requestId: string; approvalId: string; ttlSeconds: number }>(),
@@ -4960,14 +5177,8 @@ export function registerMcpRoutes(
 
           const results = await Promise.all(
             calls.map(async (c) => {
-              const matchedTool = visibleFederated.find((t) => {
-                const raw = extractRawToolName(t.name);
-                return (
-                  `${t.provider}_${t.connection_id.slice(0, 4)}__${raw}` === c.capability ||
-                  `${t.provider}__${raw}` === c.capability ||
-                  raw === c.capability
-                );
-              });
+              const targetLookup = findCapabilityTarget(c.capability, c.connectionId);
+              const matchedTool = targetLookup.status === 'found' ? targetLookup.tool : undefined;
               const isReadCall = matchedTool?.access_mode === 'read';
               const dedupKey = isReadCall
                 ? `${matchedTool.connection_id}:${extractRawToolName(matchedTool.name)}:${canonicalJson(c.args ?? {})}`
@@ -4979,11 +5190,11 @@ export function registerMcpRoutes(
                 if (existing) {
                   callPromise = existing;
                 } else {
-                  callPromise = resolveAndExecuteCapability(c.capability, c.args ?? {}, c.reason, batchState);
+                  callPromise = resolveAndExecuteCapability(c.capability, c.args ?? {}, c.reason, batchState, c.connectionId);
                   inflightReadDedup.set(dedupKey, callPromise);
                 }
               } else {
-                callPromise = resolveAndExecuteCapability(c.capability, c.args ?? {}, c.reason, batchState);
+                callPromise = resolveAndExecuteCapability(c.capability, c.args ?? {}, c.reason, batchState, c.connectionId);
               }
 
               const res = await callPromise;
@@ -5006,20 +5217,33 @@ export function registerMcpRoutes(
             content: [{ type: 'text', text: JSON.stringify({ error: 'INVALID_REQUEST', message: 'Provide capability or calls[]' }) }],
           };
         }
-        return resolveAndExecuteCapability(capability, args, reason);
+        return resolveAndExecuteCapability(capability, args, reason, undefined, connectionId);
       },
     );
 
     if (effectiveToolMode === 'direct') {
+      const directProviderCounts = new Map<string, number>();
+      for (const t of visibleFederated) {
+        const key = `${t.provider}:${extractRawToolName(t.name)}`;
+        directProviderCounts.set(key, (directProviderCounts.get(key) ?? 0) + 1);
+      }
       const registeredNames = new Set<string>();
       for (const t of visibleFederated) {
         const rawName = extractRawToolName(t.name);
-        let exposedName = `${t.provider}__${rawName}`.replace(/[^A-Za-z0-9_-]/g, '_');
+        const hasDup = (directProviderCounts.get(`${t.provider}:${rawName}`) ?? 0) > 1;
+        let exposedName = (
+          hasDup ? `${t.provider}_${t.connection_id.slice(0, 4)}__${rawName}` : `${t.provider}__${rawName}`
+        ).replace(/[^A-Za-z0-9_-]/g, '_');
         if (registeredNames.has(exposedName)) {
-          exposedName = `${t.provider}_${t.connection_id.slice(0, 4)}__${rawName}`.replace(/[^A-Za-z0-9_-]/g, '_');
+          exposedName = `${t.provider}_${t.connection_id.slice(0, 8)}__${rawName}`.replace(/[^A-Za-z0-9_-]/g, '_');
         }
         registeredNames.add(exposedName);
 
+        const accountLabel = extractAccountLabel(t.server_metadata);
+        const sourceLabel =
+          accountLabel && accountLabel !== t.display_name
+            ? `${t.display_name} — ${accountLabel}`
+            : t.display_name;
         const metaObj = t.metadata ?? {};
         const toolAnnotations =
           metaObj.annotations && typeof metaObj.annotations === 'object'
@@ -5030,7 +5254,7 @@ export function registerMcpRoutes(
           exposedName,
           {
             ...(typeof metaObj.title === 'string' ? { title: metaObj.title } : {}),
-            description: `[${t.display_name}] ${t.description ?? rawName} (${t.access_mode})`,
+            description: `[${sourceLabel}] ${t.description ?? rawName} (${t.access_mode})`,
             inputSchema: buildZodShapeFromSchema(t.schema_json),
             annotations: toolAnnotations,
             ...(metaObj._meta && typeof metaObj._meta === 'object' ? { _meta: metaObj._meta } : {}),

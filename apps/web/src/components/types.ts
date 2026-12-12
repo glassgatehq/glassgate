@@ -23,12 +23,18 @@ export interface FlaggedToolFinding {
 
 export interface FlaggedToolItem {
   id: string;
+  connection_id?: string | null;
   workspace_id?: string;
   workspace_name?: string;
   name: string;
   description?: string | null;
   provider: string;
   connection_name?: string | null;
+  base_url?: string | null;
+  server_metadata?: {
+    websiteUrl?: string;
+    iconUrl?: string;
+  } | null;
   firewall_status: string;
   firewall_findings?: FlaggedToolFinding[] | null;
 }
@@ -244,6 +250,9 @@ export interface HarnessItem {
 
 export interface ConnectionItem {
   id: string;
+  app_id?: string | null;
+  app_key?: string | null;
+  app_display_name?: string | null;
   provider: string;
   display_name: string;
   status: string;
@@ -256,6 +265,7 @@ export interface ConnectionItem {
   alias: string | null;
   allowed_hosts?: string[];
   tool_count?: number;
+  flagged_tool_count?: number;
   resource_count?: number;
   prompt_count?: number;
   server_metadata?: {
@@ -407,6 +417,7 @@ export interface PermissionProfileItem {
   description: string;
   base_preset: 'read-only' | 'balanced' | 'custom';
   allowed_scopes: string[];
+  account_grants?: Array<{ connectionId: string; accessMode: string }>;
   memory_routing?: MemoryRoutingRule | null;
   allow_access_requests?: boolean;
   created_at?: string;
