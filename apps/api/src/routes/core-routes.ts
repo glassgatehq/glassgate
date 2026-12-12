@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { fetchExecutor } from '../executor-client.js';
+import { readApiPushSettings } from './push-settings-routes.js';
 import {
   ApprovalChallengeRequestSchema,
   ApproveApprovalRequestSchema,
@@ -138,11 +139,6 @@ function buildPairingUri(
     params.set('pins', tlsSpkiPins.join(','));
   }
   return `glassgate://pair?${params.toString()}`;
-}
-
-// Only the worker signs APNs requests, so the API must not need the .p8 key to report push readiness.
-function isApnsConfigured(): boolean {
-  return Boolean(process.env.APNS_KEY_ID && process.env.APNS_TEAM_ID && process.env.APNS_BUNDLE_ID);
 }
 
 async function bindUserDeviceToWorkspace(
@@ -6315,9 +6311,10 @@ export function registerCoreRoutes(
     if (!human) return;
     const q = req.query as { workspaceId?: string };
 
-    const apnsConfigured = isApnsConfigured();
-    const apnsBundleId = process.env.APNS_BUNDLE_ID ?? 'com.glassgate.companion';
-    const apnsSandboxDefault = process.env.APNS_SANDBOX !== 'false';
+    const { resolved: pushCfg } = await readApiPushSettings(pool, config);
+    const apnsConfigured = pushCfg.pushConfigured;
+    const apnsBundleId = pushCfg.apnsBundleId;
+    const apnsSandboxDefault = pushCfg.apnsSandboxDefault;
 
     let thisDeviceHasPush = false;
     let thisDeviceEnvironment: string | null = null;
@@ -6389,7 +6386,8 @@ export function registerCoreRoutes(
     const exposeOperatorDetails = !config.hostedMode || human.role === 'owner';
     return {
       apnsConfigured,
-      ...(exposeOperatorDetails ? { apnsBundleId, apnsSandboxDefault } : {}),
+      pushMode: pushCfg.effectiveMode,
+      ...(exposeOperatorDetails ? { apnsBundleId, apnsSandboxDefault, relayHost: pushCfg.relayHost } : {}),
       thisDeviceHasPush,
       thisDeviceEnvironment,
       pushSubscriptionsCount,
@@ -6407,7 +6405,8 @@ export function registerCoreRoutes(
       .parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner', 'approver'], reply, req.id))) return;
 
-    const apnsConfigured = isApnsConfigured();
+    const { resolved: pushCfg } = await readApiPushSettings(pool, config);
+    const apnsConfigured = pushCfg.pushConfigured;
 
     // Ensure any active user_device bound to this Space with an APNs token has a push_subscriptions row
     await withWorkspaceTransaction(
@@ -6524,6 +6523,8 @@ export function registerCoreRoutes(
       ok: true,
       sseBroadcast: true,
       apnsConfigured,
+      pushMode: pushCfg.effectiveMode,
+      ...(exposeOperatorDetails ? { relayHost: pushCfg.relayHost } : {}),
       queuedApnsPush: summary.pushSubscriptionsCount > 0,
       ...summary,
       ...(exposeOperatorDetails ? {} : { lastApnsJob: null }),

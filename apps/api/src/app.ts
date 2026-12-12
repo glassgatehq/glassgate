@@ -14,6 +14,7 @@ import { registerGatewayRoutes } from './routes/gateway-routes.js';
 import { registerConnectionOAuthRoutes } from './routes/connection-oauth-routes.js';
 import { registerFirewallRoutes } from './routes/firewall-routes.js';
 import { registerBackupRoutes } from './routes/backup-routes.js';
+import { registerPushSettingsRoutes } from './routes/push-settings-routes.js';
 import { registerBrandAssetRoutes } from './brand-assets.js';
 import { FirewallService } from './firewall-service.js';
 import { buildOpenApiDocument, getGlassgateBuildInfo } from '@glassgate/contracts';
@@ -45,6 +46,10 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
         '*.secretValue',
         '*.clientSecret',
         '*.apnsToken',
+        '*.apnsPrivateKey',
+        '*.relayToken',
+        '*.relayBearerToken',
+        '*.relayPrivateKeyPem',
         '*.password',
       ],
     },
@@ -343,6 +348,7 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
   registerGatewayRoutes(app, pool, config, telemetry);
   registerFirewallRoutes(app, pool, firewallService, telemetry);
   registerBackupRoutes(app, pool, telemetry, config);
+  registerPushSettingsRoutes(app, pool, config, telemetry);
   registerBrandAssetRoutes(app);
 
   return { app, pool, config, firewallService, telemetry };

@@ -61,6 +61,7 @@ export const ALLOWED_TELEMETRY_KEYS = new Set<string>([
   'tls_pinned',
   'sidecar_enabled',
   'apns_configured',
+  'push_mode',
   'sandbox',
   'dev_auth',
   'locked_down',

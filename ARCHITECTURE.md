@@ -27,7 +27,8 @@ flowchart TB
 
   subgraph External["Upstream Services"]
     Upstream["SaaS APIs & Remote MCP Servers"]
-    APNs["Apple APNs\n(Opaque approvalId only)"]
+    PushRelay["Optional Push Relay\n(Stateless · Ed25519 PoP · Opaque Ping)"]
+    APNs["Apple APNs\n(Opaque wake-up only)"]
   end
 
   AI -->|"OAuth 2.1 + PKCE\nStreamable HTTP /mcp"| API
@@ -42,7 +43,9 @@ flowchart TB
   Worker -->|"glassgate_worker role"| DB
 
   Executor -->|"HTTPS + SSRF Guard +\nHost-Pinned SecretHandle"| Upstream
-  Worker -->|"Opaque Push"| APNs
+  Worker -->|"Optional Opaque Relay Push"| PushRelay
+  PushRelay -->|"Signed Opaque APNs"| APNs
+  Worker -->|"Direct APNs (Hosted / Self-Built)"| APNs
 ```
 
 ---

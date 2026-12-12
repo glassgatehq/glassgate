@@ -18,8 +18,10 @@ import {
   FileJson,
   Lock,
   Play,
+  RefreshCw,
   Scale,
   ShieldCheck,
+  Smartphone,
   Unlock,
   Upload,
 } from 'lucide-react';
@@ -32,7 +34,15 @@ import {
   type RuntimeVersionInfo,
 } from '../../lib/api';
 import { getBrowserTelemetryOptOut, setBrowserTelemetryOptOut } from '../../lib/telemetry';
-import type { AgentItem, PolicyRecord, SecurityState, Workspace } from '../types';
+import type {
+  AgentItem,
+  InstancePushSettings,
+  PolicyRecord,
+  PushDeliveryMode,
+  PushRelayCheckResult,
+  SecurityState,
+  Workspace,
+} from '../types';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card';
@@ -135,6 +145,8 @@ export interface NotificationTestResult {
   ok: boolean;
   sseBroadcast: boolean;
   apnsConfigured: boolean;
+  pushMode?: PushDeliveryMode;
+  relayHost?: string | null;
   queuedApnsPush: boolean;
   activeDevicesCount: number;
   pushSubscriptionsCount: number;
@@ -152,6 +164,30 @@ export interface NotificationTestResult {
   } | null;
 }
 
+const PUSH_MODE_OPTIONS: Array<{
+  value: PushDeliveryMode;
+  label: string;
+  badge?: string;
+  description: string;
+}> = [
+  {
+    value: 'off',
+    label: 'Off',
+    description: 'No push alerts. Approvals still appear live here, in the Mac menu bar, and when the iPhone app is open.',
+  },
+  {
+    value: 'relay',
+    label: 'Push Relay',
+    badge: 'Recommended',
+    description: 'Works with the App Store iPhone app. Sends only a generic alert so your data never leaves your server.',
+  },
+  {
+    value: 'direct_apns',
+    label: 'Direct APNs',
+    description: 'For your own custom-built iPhone app using Apple keys in your server environment.',
+  },
+];
+
 export function SettingsView({
   activeWorkspace,
   agents,
@@ -168,6 +204,10 @@ export function SettingsView({
   onToggleLockdown,
   instanceSettings,
   onUpdateInstanceSettings,
+  pushSettings,
+  onUpdatePushSettings,
+  onEnrollPushRelay,
+  onCheckPushRelay,
   onExportBackup,
   onImportBackup,
 }: {
@@ -188,6 +228,23 @@ export function SettingsView({
     allowPublicSignup?: boolean;
     allowedSignupEmails?: string[];
   }) => Promise<void>;
+  pushSettings?: InstancePushSettings | null;
+  onUpdatePushSettings?: (input: {
+    mode: PushDeliveryMode;
+    relayPreset?: 'official' | 'custom';
+    relayUrl?: string;
+    relayAuthMode?: 'ed25519_pop' | 'static_bearer';
+    relayBearerToken?: string;
+    clearRelayCredentials?: boolean;
+  }) => Promise<InstancePushSettings>;
+  onEnrollPushRelay?: (input?: {
+    preset?: 'official' | 'custom';
+    relayUrl?: string;
+  }) => Promise<InstancePushSettings>;
+  onCheckPushRelay?: (input?: {
+    preset?: 'official' | 'custom';
+    relayUrl?: string;
+  }) => Promise<PushRelayCheckResult>;
   onExportBackup?: (input: {
     scope: 'workspace' | 'instance';
     workspaceId?: string;
@@ -256,6 +313,40 @@ export function SettingsView({
   const [savingGuardrails, setSavingGuardrails] = useState(false);
   const [guardrailsError, setGuardrailsError] = useState<string | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
+
+  // Self-hosted iPhone Push Settings UI state
+  const [selectedPushMode, setSelectedPushMode] = useState<PushDeliveryMode>(pushSettings?.effectiveMode ?? 'off');
+  const [useCustomRelay, setUseCustomRelay] = useState(pushSettings?.relayPreset === 'custom');
+  const [customRelayUrl, setCustomRelayUrl] = useState(
+    pushSettings?.relayPreset === 'custom' && pushSettings.relayUrl ? pushSettings.relayUrl : '',
+  );
+  const [customRelayAuthMode, setCustomRelayAuthMode] = useState<'ed25519_pop' | 'static_bearer'>(
+    pushSettings?.relayAuthMode ?? 'ed25519_pop',
+  );
+  const [customRelayBearerToken, setCustomRelayBearerToken] = useState('');
+  const [savingPushSettings, setSavingPushSettings] = useState(false);
+  const [enrollingPushRelay, setEnrollingPushRelay] = useState(false);
+  const [checkingPushRelay, setCheckingPushRelay] = useState(false);
+  const [pushRelayCheck, setPushRelayCheck] = useState<PushRelayCheckResult | null>(null);
+  const [pushConfigMessage, setPushConfigMessage] = useState<string | null>(null);
+  const [pushConfigError, setPushConfigError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!pushSettings) return;
+    setSelectedPushMode(pushSettings.effectiveMode);
+    setUseCustomRelay(pushSettings.relayPreset === 'custom');
+    if (pushSettings.relayPreset === 'custom' && pushSettings.relayUrl) {
+      setCustomRelayUrl(pushSettings.relayUrl);
+    }
+    if (pushSettings.relayAuthMode) {
+      setCustomRelayAuthMode(pushSettings.relayAuthMode);
+    }
+  }, [
+    pushSettings?.effectiveMode,
+    pushSettings?.relayPreset,
+    pushSettings?.relayUrl,
+    pushSettings?.relayAuthMode,
+  ]);
 
   async function saveGuardrails(input: { safetyCeiling?: SafetyCeiling; policyProposalsEnabled?: boolean }) {
     if (!onUpdateGuardrails) return;
@@ -652,6 +743,483 @@ export function SettingsView({
                   </div>
                 </div>
               )}
+            </Card>
+          )}
+
+          {instanceSettings?.isInstanceOwner && !hostedMode && pushSettings && (
+            <Card className="overflow-hidden" data-testid="push-settings-card" id="iphone-push-settings">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Smartphone className="size-4 text-primary" />
+                    <h2 className="text-sm font-semibold">iPhone Push Notifications</h2>
+                    <Badge
+                      variant={pushSettings.pushConfigured ? 'secondary' : 'outline'}
+                      className="text-[10px]"
+                      data-testid="push-settings-status-badge"
+                    >
+                      {pushSettings.managedByEnv
+                        ? `Managed via env · ${pushSettings.effectiveMode === 'relay' ? 'Push Relay' : pushSettings.effectiveMode === 'direct_apns' ? 'Direct APNs' : 'Off'}`
+                        : pushSettings.effectiveMode === 'relay' && pushSettings.pushConfigured
+                          ? `Push Relay · Active`
+                          : pushSettings.effectiveMode === 'direct_apns' && pushSettings.pushConfigured
+                            ? 'Direct APNs · Active'
+                            : 'Off'}
+                    </Badge>
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Get notified on your iPhone when an AI asks for approval. Only a generic &ldquo;Open Glassgate&rdquo;
+                    alert is sent — your data stays on your server.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-4 px-5 py-4">
+                {pushSettings.managedByEnv && (
+                  <Alert className="py-2 text-xs">
+                    Push delivery is locked by server environment variables (<code className="font-mono">GLASSGATE_PUSH_MODE</code>).
+                    Update your deployment config to change it.
+                  </Alert>
+                )}
+
+                {/* 3-Mode Selector */}
+                <div role="radiogroup" aria-label="iPhone push notification mode" className="grid gap-2 sm:grid-cols-3">
+                  {PUSH_MODE_OPTIONS.map((opt) => {
+                    const selected = selectedPushMode === opt.value;
+                    const disabled = !pushSettings.canConfigure || savingPushSettings || enrollingPushRelay;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        data-testid={`push-mode-${opt.value}`}
+                        disabled={disabled}
+                        onClick={async () => {
+                          setSelectedPushMode(opt.value);
+                          setPushConfigError(null);
+                          setPushConfigMessage(null);
+                          setPushRelayCheck(null);
+                          if (opt.value === 'off' && pushSettings.effectiveMode !== 'off' && onUpdatePushSettings) {
+                            setSavingPushSettings(true);
+                            try {
+                              await onUpdatePushSettings({ mode: 'off' });
+                              setPushConfigMessage('iPhone push notifications turned off.');
+                            } catch (err) {
+                              setPushConfigError(err instanceof Error ? err.message : 'Could not update push mode.');
+                            } finally {
+                              setSavingPushSettings(false);
+                            }
+                          }
+                        }}
+                        className={`flex flex-col gap-1 rounded-lg border px-3.5 py-3 text-left transition-colors disabled:cursor-not-allowed ${
+                          selected
+                            ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                            : 'border-border hover:border-foreground/30 disabled:hover:border-border'
+                        } ${disabled && !selected ? 'opacity-60' : ''}`}
+                      >
+                        <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+                          {opt.label}
+                          {opt.badge && (
+                            <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                              {opt.badge}
+                            </Badge>
+                          )}
+                          {selected && <CheckCircle2 className="size-3.5 text-primary" />}
+                        </span>
+                        <span className="text-xs leading-relaxed text-muted-foreground">{opt.description}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Push Relay Panel */}
+                {selectedPushMode === 'relay' && (
+                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-4">
+                    <div className="flex items-start gap-2.5 text-xs text-muted-foreground">
+                      <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" />
+                      <div className="leading-relaxed">
+                        <span className="font-medium text-foreground">Privacy:</span> Only a generic &ldquo;Open
+                        Glassgate&rdquo; alert goes through the relay — never your prompts, emails, secrets, Space
+                        names, or server address.
+                      </div>
+                    </div>
+
+                    {!useCustomRelay ? (
+                      <div className="flex flex-col gap-3 border-t border-border/70 pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-col gap-0.5">
+                            <span className="font-medium text-foreground">
+                              Official Glassgate Push Relay
+                            </span>
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {pushSettings.defaultRelayUrl ?? 'https://push.glassgate.org'}
+                              {pushSettings.hasRelayCredentials && pushSettings.relayInstanceId
+                                ? ` · ${pushSettings.relayInstanceId.slice(0, 14)}…`
+                                : ''}
+                            </span>
+                          </div>
+                          {pushSettings.effectiveMode === 'relay' &&
+                          pushSettings.relayPreset === 'official' &&
+                          pushSettings.pushConfigured ? (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                              <CheckCircle2 className="size-3.5" />
+                              Connected
+                              {pushSettings.relayCertExpiresAt
+                                ? ` · cert renews before ${new Date(pushSettings.relayCertExpiresAt).toLocaleDateString()}`
+                                : ''}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {pushSettings.canConfigure && onEnrollPushRelay && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              data-testid="enroll-official-relay-btn"
+                              variant={
+                                pushSettings.effectiveMode === 'relay' &&
+                                pushSettings.relayPreset === 'official' &&
+                                pushSettings.pushConfigured
+                                  ? 'outline'
+                                  : 'default'
+                              }
+                              disabled={enrollingPushRelay || savingPushSettings}
+                              onClick={async () => {
+                                setEnrollingPushRelay(true);
+                                setPushConfigError(null);
+                                setPushConfigMessage(null);
+                                try {
+                                  await onEnrollPushRelay({ preset: 'official' });
+                                  setPushConfigMessage(
+                                    'Connected to Glassgate Push Relay! Paired iPhones will receive lock-screen alerts within seconds.',
+                                  );
+                                } catch (err) {
+                                  setPushConfigError(
+                                    err instanceof Error ? err.message : 'Could not connect to Glassgate Push Relay.',
+                                  );
+                                } finally {
+                                  setEnrollingPushRelay(false);
+                                }
+                              }}
+                            >
+                              {pushSettings.effectiveMode === 'relay' &&
+                              pushSettings.relayPreset === 'official' &&
+                              pushSettings.pushConfigured ? (
+                                <RefreshCw className="size-3.5" />
+                              ) : (
+                                <BellRing className="size-3.5" />
+                              )}
+                              {enrollingPushRelay
+                                ? 'Turning on…'
+                                : pushSettings.effectiveMode === 'relay' &&
+                                    pushSettings.relayPreset === 'official' &&
+                                    pushSettings.pushConfigured
+                                  ? 'Reconnect'
+                                  : 'Turn on Push Relay'}
+                            </Button>
+                          )}
+
+                          {onCheckPushRelay && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={checkingPushRelay}
+                              onClick={async () => {
+                                setCheckingPushRelay(true);
+                                setPushConfigError(null);
+                                try {
+                                  const res = await onCheckPushRelay({ preset: 'official' });
+                                  setPushRelayCheck(res);
+                                } catch (err) {
+                                  setPushConfigError(err instanceof Error ? err.message : 'Health check failed.');
+                                } finally {
+                                  setCheckingPushRelay(false);
+                                }
+                              }}
+                            >
+                              {checkingPushRelay ? 'Checking…' : 'Test Connection'}
+                            </Button>
+                          )}
+
+                          {pushSettings.effectiveMode === 'relay' &&
+                            pushSettings.pushConfigured &&
+                            onTestNotification && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={testingPush}
+                                onClick={async () => {
+                                  setTestingPush(true);
+                                  setPushConfigError(null);
+                                  try {
+                                    const res = await onTestNotification();
+                                    setPushResult(res);
+                                    setPushConfigMessage(
+                                      res.pushSubscriptionsCount > 0
+                                        ? 'Test push queued for your paired iPhone!'
+                                        : 'Live SSE ping sent (pair an iPhone in Devices to receive APNs push).',
+                                    );
+                                  } catch (err) {
+                                    setPushConfigError(err instanceof Error ? err.message : 'Test push failed.');
+                                  } finally {
+                                    setTestingPush(false);
+                                  }
+                                }}
+                              >
+                                <BellRing className="size-3.5" />
+                                {testingPush ? 'Sending…' : 'Send Test Push'}
+                              </Button>
+                            )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-3 border-t border-border/70 pt-3">
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="flex flex-col gap-1.5">
+                            <Label htmlFor="custom-push-relay-url" className="text-xs">
+                              Custom relay HTTPS URL
+                            </Label>
+                            <Input
+                              id="custom-push-relay-url"
+                              value={customRelayUrl}
+                              onChange={(e) => setCustomRelayUrl(e.target.value)}
+                              placeholder="https://push.example.com"
+                              disabled={!pushSettings.canConfigure}
+                              className="font-mono text-xs"
+                            />
+                          </div>
+                          <div className="flex flex-col gap-1.5">
+                            <Label htmlFor="custom-push-relay-auth" className="text-xs">
+                              Relay authentication
+                            </Label>
+                            <Select
+                              id="custom-push-relay-auth"
+                              value={customRelayAuthMode}
+                              disabled={!pushSettings.canConfigure}
+                              onChange={(e) =>
+                                setCustomRelayAuthMode(e.target.value as 'ed25519_pop' | 'static_bearer')
+                              }
+                              className="text-xs"
+                            >
+                              <option value="ed25519_pop">Automatic pairing (Recommended)</option>
+                              <option value="static_bearer">Bearer token (Private relay)</option>
+                            </Select>
+                          </div>
+                        </div>
+
+                        {customRelayAuthMode === 'static_bearer' && (
+                          <div className="flex flex-col gap-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <Label htmlFor="custom-push-relay-token" className="text-xs">
+                                Relay bearer token (write-only)
+                              </Label>
+                              {pushSettings.relayPreset === 'custom' && pushSettings.hasRelayCredentials && (
+                                <Badge variant="secondary" className="text-[10px]">
+                                  Token saved
+                                </Badge>
+                              )}
+                            </div>
+                            <Input
+                              id="custom-push-relay-token"
+                              type="password"
+                              value={customRelayBearerToken}
+                              onChange={(e) => setCustomRelayBearerToken(e.target.value)}
+                              placeholder="Paste 32+ character bearer token…"
+                              disabled={!pushSettings.canConfigure}
+                              className="font-mono text-xs"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {pushSettings.canConfigure && customRelayAuthMode === 'ed25519_pop' && onEnrollPushRelay && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={!customRelayUrl.trim() || enrollingPushRelay}
+                              onClick={async () => {
+                                setEnrollingPushRelay(true);
+                                setPushConfigError(null);
+                                setPushConfigMessage(null);
+                                try {
+                                  await onEnrollPushRelay({ preset: 'custom', relayUrl: customRelayUrl.trim() });
+                                  setPushConfigMessage('Enrolled with custom push relay.');
+                                } catch (err) {
+                                  setPushConfigError(err instanceof Error ? err.message : 'Custom relay enrollment failed.');
+                                } finally {
+                                  setEnrollingPushRelay(false);
+                                }
+                              }}
+                            >
+                              <BellRing className="size-3.5" />
+                              {enrollingPushRelay ? 'Enrolling…' : 'Enroll Custom Relay'}
+                            </Button>
+                          )}
+
+                          {pushSettings.canConfigure && customRelayAuthMode === 'static_bearer' && onUpdatePushSettings && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={!customRelayUrl.trim() || savingPushSettings}
+                              onClick={async () => {
+                                setSavingPushSettings(true);
+                                setPushConfigError(null);
+                                setPushConfigMessage(null);
+                                try {
+                                  await onUpdatePushSettings({
+                                    mode: 'relay',
+                                    relayPreset: 'custom',
+                                    relayUrl: customRelayUrl.trim(),
+                                    relayAuthMode: 'static_bearer',
+                                    ...(customRelayBearerToken.trim()
+                                      ? { relayBearerToken: customRelayBearerToken.trim() }
+                                      : {}),
+                                  });
+                                  setCustomRelayBearerToken('');
+                                  setPushConfigMessage('Saved custom push relay settings.');
+                                } catch (err) {
+                                  setPushConfigError(err instanceof Error ? err.message : 'Could not save custom relay.');
+                                } finally {
+                                  setSavingPushSettings(false);
+                                }
+                              }}
+                            >
+                              {savingPushSettings ? 'Saving…' : 'Save Custom Relay'}
+                            </Button>
+                          )}
+
+                          {onCheckPushRelay && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={!customRelayUrl.trim() || checkingPushRelay}
+                              onClick={async () => {
+                                setCheckingPushRelay(true);
+                                setPushConfigError(null);
+                                try {
+                                  const res = await onCheckPushRelay({
+                                    preset: 'custom',
+                                    relayUrl: customRelayUrl.trim(),
+                                  });
+                                  setPushRelayCheck(res);
+                                } catch (err) {
+                                  setPushConfigError(err instanceof Error ? err.message : 'Health check failed.');
+                                } finally {
+                                  setCheckingPushRelay(false);
+                                }
+                              }}
+                            >
+                              {checkingPushRelay ? 'Checking…' : 'Test Connection'}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {pushSettings.canConfigure && (
+                      <div className="border-t border-border/60 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUseCustomRelay((v) => !v);
+                            setPushRelayCheck(null);
+                            setPushConfigError(null);
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          {useCustomRelay ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                          {useCustomRelay
+                            ? 'Switch back to official Glassgate Push Relay'
+                            : 'Advanced: Use a custom self-hosted push relay URL'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Direct APNs Panel */}
+                {selectedPushMode === 'direct_apns' && (
+                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">Direct APNs Environment Status</span>
+                      <Badge variant={pushSettings.directApnsEnvReady ? 'secondary' : 'outline'} className="text-[10px]">
+                        {pushSettings.directApnsEnvReady ? 'Env IDs ready' : 'APNS_* env vars missing'}
+                      </Badge>
+                    </div>
+                    <p className="leading-relaxed text-muted-foreground">
+                      For self-built iPhone apps compiled under your own Apple Developer Team. Set{' '}
+                      <code className="font-mono">APNS_KEY_ID</code>, <code className="font-mono">APNS_TEAM_ID</code>,
+                      and <code className="font-mono">APNS_BUNDLE_ID</code> on <code className="font-mono">api</code>{' '}
+                      and <code className="font-mono">worker</code>, and pass <code className="font-mono">APNS_PRIVATE_KEY</code>{' '}
+                      to <code className="font-mono">worker</code> only (the <code className="font-mono">.p8</code> key
+                      is never stored in PostgreSQL or exposed to the Web Cockpit).
+                    </p>
+                    {pushSettings.canConfigure && onUpdatePushSettings && (
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={
+                            !pushSettings.directApnsEnvReady ||
+                            savingPushSettings ||
+                            pushSettings.effectiveMode === 'direct_apns'
+                          }
+                          onClick={async () => {
+                            setSavingPushSettings(true);
+                            setPushConfigError(null);
+                            setPushConfigMessage(null);
+                            try {
+                              await onUpdatePushSettings({ mode: 'direct_apns' });
+                              setPushConfigMessage('Switched iPhone push delivery to Direct APNs.');
+                            } catch (err) {
+                              setPushConfigError(err instanceof Error ? err.message : 'Could not enable Direct APNs.');
+                            } finally {
+                              setSavingPushSettings(false);
+                            }
+                          }}
+                        >
+                          {pushSettings.effectiveMode === 'direct_apns'
+                            ? 'Direct APNs Active'
+                            : savingPushSettings
+                              ? 'Saving…'
+                              : 'Use Direct APNs'}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {pushRelayCheck && (
+                  <div className="rounded-lg border border-border bg-background/70 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                    {pushRelayCheck.reachable ? (
+                      <span className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="size-3.5" />
+                        Relay reachable ({pushRelayCheck.latencyMs}ms · v{pushRelayCheck.version ?? '1'} ·{' '}
+                        {pushRelayCheck.bundleId ?? 'com.glassgate.companion'})
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-destructive">
+                        <AlertTriangle className="size-3.5" />
+                        {pushRelayCheck.error ?? 'Relay unreachable'}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {pushConfigMessage && (
+                  <p className="text-xs text-emerald-600 dark:text-emerald-400">{pushConfigMessage}</p>
+                )}
+                {pushConfigError && (
+                  <p className="text-xs text-destructive" role="alert">
+                    {pushConfigError}
+                  </p>
+                )}
+              </div>
             </Card>
           )}
 
@@ -1097,17 +1665,34 @@ export function SettingsView({
                     <div className="flex items-center justify-between">
                       <span className="text-muted-foreground">iPhone push (APNs)</span>
                       <Badge variant={pushResult.apnsConfigured ? 'secondary' : 'outline'}>
-                        {pushResult.apnsConfigured ? 'Configured' : 'Off on this server'}
+                        {pushResult.apnsConfigured
+                          ? pushResult.pushMode === 'relay'
+                            ? `Push Relay${pushResult.relayHost ? ` (${pushResult.relayHost})` : ''}`
+                            : 'Direct APNs'
+                          : 'Off on this server'}
                       </Badge>
                     </div>
                   )}
                   {!hostedMode && !pushResult.apnsConfigured && (
-                    <p className="text-[11px] leading-relaxed text-muted-foreground">
-                      Apple only delivers push to an app when the server signs with that app publisher&apos;s key, so the
-                      App Store iPhone app can&apos;t get push from a self-hosted server. Approvals still arrive live here,
-                      in the Mac menu bar app, and in the iPhone app while it&apos;s open. To get iPhone push, build the
-                      companion app under your own Apple team (see APNs in the environment variables docs).
-                    </p>
+                    <div className="flex flex-col gap-2 pt-1">
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        iPhone notifications are off on this server. Turn on Push Relay in General Settings to get
+                        lock-screen alerts with the App Store iPhone app.
+                      </p>
+                      {isInstanceOwner && (
+                        <div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setActiveTab('general')}
+                          >
+                            <BellRing className="size-3.5" />
+                            Turn on in General Settings
+                          </Button>
+                        </div>
+                      )}
+                    </div>
                   )}
                   <div className="flex items-center justify-between">
                     <span className="text-muted-foreground">Live SSE ping</span>

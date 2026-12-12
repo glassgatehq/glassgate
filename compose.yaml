@@ -174,7 +174,9 @@ services:
       MICROSOFT_OAUTH_CLIENT_ID: ${MICROSOFT_OAUTH_CLIENT_ID:-}
       DROPBOX_OAUTH_CLIENT_ID: ${DROPBOX_OAUTH_CLIENT_ID:-}
       SPOTIFY_OAUTH_CLIENT_ID: ${SPOTIFY_OAUTH_CLIENT_ID:-}
-      # APNs identifiers only (push diagnostics); the .p8 signing key goes to the worker alone
+      # APNs / Push Relay identifiers (push diagnostics); private keys & relay tokens stay on worker only
+      GLASSGATE_PUSH_MODE: ${GLASSGATE_PUSH_MODE:-}
+      GLASSGATE_PUSH_RELAY_URL: ${GLASSGATE_PUSH_RELAY_URL:-}
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-com.glassgate.companion}
@@ -214,6 +216,10 @@ services:
       NODE_ENV: production
       # Non-superuser DB login inheriting glassgate_worker (PostgreSQL blocks secret ciphertext tables at DB ACL layer)
       DATABASE_URL: postgresql://glassgate_worker_login:${GLASSGATE_DB_WORKER_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-glassgate}
+      GLASSGATE_HOSTED_MODE: ${GLASSGATE_HOSTED_MODE:-false}
+      GLASSGATE_PUSH_MODE: ${GLASSGATE_PUSH_MODE:-}
+      GLASSGATE_PUSH_RELAY_URL: ${GLASSGATE_PUSH_RELAY_URL:-}
+      GLASSGATE_PUSH_RELAY_TOKEN: ${GLASSGATE_PUSH_RELAY_TOKEN:-}
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-com.glassgate.companion}
