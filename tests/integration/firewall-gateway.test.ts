@@ -1345,4 +1345,260 @@ describe('Glassgate Semantic & Content Tool Firewall (MCP + Hosted API-Key Meter
       });
     }
   });
+
+  it('supports per-app bulk Safety Shield tool review (/v1/firewall/connections/:id/tools/review) isolated per custom app and blocks direct toggle bypass', async () => {
+    const cookie = await devSessionCookie();
+
+    // Create two distinct custom MCP connections on different URLs
+    const createA = await fetch(`${apiBaseUrl}/v1/connections`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        workspaceId: DEMO_IDS.workspaceId,
+        provider: 'remote_mcp',
+        displayName: 'Alpha Custom MCP',
+        credentialKind: 'oauth_token',
+        baseUrl: 'https://mcp.alpha.example/mcp',
+        allowedScopes: ['read'],
+        allowedResources: [],
+      }),
+    });
+    expect(createA.status).toBe(201);
+    const connA = ((await createA.json()) as { connectionId: string }).connectionId;
+
+    const createB = await fetch(`${apiBaseUrl}/v1/connections`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        workspaceId: DEMO_IDS.workspaceId,
+        provider: 'remote_mcp',
+        displayName: 'Beta Custom MCP',
+        credentialKind: 'oauth_token',
+        baseUrl: 'https://mcp.beta.example/mcp',
+        allowedScopes: ['read'],
+        allowedResources: [],
+      }),
+    });
+    expect(createB.status).toBe(201);
+    const connB = ((await createB.json()) as { connectionId: string }).connectionId;
+
+    let toolA1 = '';
+    let toolA2 = '';
+    let toolB1 = '';
+    let approvalA1 = '';
+    let approvalB1 = '';
+    try {
+      await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+        const t1 = await client.query<{ id: string }>(
+          `INSERT INTO tools (
+             workspace_id, connection_id, name, description, access_mode,
+             schema_hash, definition_digest, firewall_status, firewall_findings, schema_json, metadata, approved_by_owner
+           ) VALUES ($1,$2,$3,'Tool A1','read','h1','d1','poisoning_suspected',$4::jsonb,'{}'::jsonb,'{}'::jsonb,false)
+           RETURNING id`,
+          [
+            DEMO_IDS.workspaceId,
+            connA,
+            `${connA.slice(0, 8)}:alpha_read`,
+            JSON.stringify([{ severity: 'high', code: 'PROMPT_INJECTION', detail: 'Suspicious alpha_read instruction' }]),
+          ],
+        );
+        toolA1 = t1.rows[0]!.id;
+
+        const t2 = await client.query<{ id: string }>(
+          `INSERT INTO tools (
+             workspace_id, connection_id, name, description, access_mode,
+             schema_hash, definition_digest, firewall_status, firewall_findings, schema_json, metadata, approved_by_owner
+           ) VALUES ($1,$2,$3,'Tool A2','write','h2','d2','schema_mutated',$4::jsonb,'{}'::jsonb,'{}'::jsonb,false)
+           RETURNING id`,
+          [
+            DEMO_IDS.workspaceId,
+            connA,
+            `${connA.slice(0, 8)}:alpha_write`,
+            JSON.stringify([{ severity: 'high', code: 'MCP_RUG_PULL_DEFINITION_MUTATED', detail: 'Schema changed' }]),
+          ],
+        );
+        toolA2 = t2.rows[0]!.id;
+
+        const t3 = await client.query<{ id: string }>(
+          `INSERT INTO tools (
+             workspace_id, connection_id, name, description, access_mode,
+             schema_hash, definition_digest, firewall_status, firewall_findings, schema_json, metadata, approved_by_owner
+           ) VALUES ($1,$2,$3,'Tool B1','read','h3','d3','poisoning_suspected',$4::jsonb,'{}'::jsonb,'{}'::jsonb,false)
+           RETURNING id`,
+          [
+            DEMO_IDS.workspaceId,
+            connB,
+            `${connB.slice(0, 8)}:beta_search`,
+            JSON.stringify([{ severity: 'high', code: 'PROMPT_INJECTION', detail: 'Suspicious beta_search instruction' }]),
+          ],
+        );
+        toolB1 = t3.rows[0]!.id;
+
+        const invA = await client.query<{ id: string }>(
+          `INSERT INTO invocations (
+             workspace_id, action, resource_summary, destination, operation_digest, policy_revision, security_epoch, state, result_summary
+           ) VALUES ($1,'mcp.tool.trust','Alpha Custom MCP: alpha_read','remote_mcp','dig-a1',1,1,'pending',$2::jsonb)
+           RETURNING id`,
+          [DEMO_IDS.workspaceId, JSON.stringify({ kind: 'mcp_tool_trust', toolId: toolA1, connectionId: connA })],
+        );
+        const apA = await client.query<{ id: string }>(
+          `INSERT INTO approvals (
+             workspace_id, invocation_id, subject_id, action, resource_summary, destination,
+             operation_digest, policy_revision, security_epoch, nonce, status, trusted_facts, expires_at
+           ) VALUES ($1,$2,$3,'mcp.tool.trust','Alpha Custom MCP: alpha_read','remote_mcp','dig-a1',1,1,'nonce-a1','pending',$4::jsonb, now() + interval '1 day')
+           RETURNING id`,
+          [
+            DEMO_IDS.workspaceId,
+            invA.rows[0]!.id,
+            connA,
+            JSON.stringify({ kind: 'mcp_tool_trust', toolId: toolA1, connectionId: connA, provider: 'remote_mcp', service: 'Alpha Custom MCP', tool: 'alpha_read' }),
+          ],
+        );
+        approvalA1 = apA.rows[0]!.id;
+
+        const invB = await client.query<{ id: string }>(
+          `INSERT INTO invocations (
+             workspace_id, action, resource_summary, destination, operation_digest, policy_revision, security_epoch, state, result_summary
+           ) VALUES ($1,'mcp.tool.trust','Beta Custom MCP: beta_search','remote_mcp','dig-b1',1,1,'pending',$2::jsonb)
+           RETURNING id`,
+          [DEMO_IDS.workspaceId, JSON.stringify({ kind: 'mcp_tool_trust', toolId: toolB1, connectionId: connB })],
+        );
+        const apB = await client.query<{ id: string }>(
+          `INSERT INTO approvals (
+             workspace_id, invocation_id, subject_id, action, resource_summary, destination,
+             operation_digest, policy_revision, security_epoch, nonce, status, trusted_facts, expires_at
+           ) VALUES ($1,$2,$3,'mcp.tool.trust','Beta Custom MCP: beta_search','remote_mcp','dig-b1',1,1,'nonce-b1','pending',$4::jsonb, now() + interval '1 day')
+           RETURNING id`,
+          [
+            DEMO_IDS.workspaceId,
+            invB.rows[0]!.id,
+            connB,
+            JSON.stringify({ kind: 'mcp_tool_trust', toolId: toolB1, connectionId: connB, provider: 'remote_mcp', service: 'Beta Custom MCP', tool: 'beta_search' }),
+          ],
+        );
+        approvalB1 = apB.rows[0]!.id;
+      });
+
+      // 1. Verify firewall/config and connections/tools expose connection_id and firewall_status
+      const fwCfgRes = await fetch(`${apiBaseUrl}/v1/firewall/config?workspaceId=${DEMO_IDS.workspaceId}`, {
+        headers: { Cookie: cookie },
+      });
+      expect(fwCfgRes.status).toBe(200);
+      const fwCfg = (await fwCfgRes.json()) as {
+        coverage: { flaggedTools: Array<{ id: string; connection_id: string; base_url: string | null }> };
+      };
+      expect(fwCfg.coverage.flaggedTools.find((t) => t.id === toolA1)).toMatchObject({
+        connection_id: connA,
+        base_url: 'https://mcp.alpha.example/mcp',
+      });
+      expect(fwCfg.coverage.flaggedTools.find((t) => t.id === toolB1)).toMatchObject({
+        connection_id: connB,
+        base_url: 'https://mcp.beta.example/mcp',
+      });
+
+      const connToolsRes = await fetch(`${apiBaseUrl}/v1/connections/${connA}/tools?workspaceId=${DEMO_IDS.workspaceId}`, {
+        headers: { Cookie: cookie },
+      });
+      expect(connToolsRes.status).toBe(200);
+      const connTools = (await connToolsRes.json()) as {
+        tools: Array<{ id: string; firewall_status: string }>;
+      };
+      expect(connTools.tools.find((t) => t.id === toolA1)?.firewall_status).toBe('poisoning_suspected');
+      expect(connTools.tools.find((t) => t.id === toolA2)?.firewall_status).toBe('schema_mutated');
+
+      // 2. Deny path: direct toggle PATCH /v1/connections/:id/tools/:toolId MUST NOT bypass Safety Shield review
+      const bypassRes = await fetch(`${apiBaseUrl}/v1/connections/${connA}/tools/${toolA1}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ workspaceId: DEMO_IDS.workspaceId, enabled: true }),
+      });
+      expect(bypassRes.status).toBe(409);
+      const bypassJson = (await bypassRes.json()) as { code: string };
+      expect(bypassJson.code).toBe('TOOL_FIREWALL_REVIEW_REQUIRED');
+
+      // 3. Bulk Accept All for Alpha Custom MCP approves ALL its tools & approvals, leaving Beta untouched
+      const bulkApprove = await fetch(`${apiBaseUrl}/v1/firewall/connections/${connA}/tools/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ workspaceId: DEMO_IDS.workspaceId, decision: 'approve' }),
+      });
+      expect(bulkApprove.status).toBe(200);
+      const bulkApproveJson = (await bulkApprove.json()) as {
+        connectionId: string;
+        reviewedCount: number;
+        toolIds: string[];
+      };
+      expect(bulkApproveJson.connectionId).toBe(connA);
+      expect(bulkApproveJson.reviewedCount).toBe(2);
+      expect(new Set(bulkApproveJson.toolIds)).toEqual(new Set([toolA1, toolA2]));
+
+      const afterApprove = await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+        const tools = await client.query<{ id: string; firewall_status: string; approved_by_owner: boolean }>(
+          'SELECT id, firewall_status, approved_by_owner FROM tools WHERE workspace_id = $1 AND id = ANY($2::uuid[])',
+          [DEMO_IDS.workspaceId, [toolA1, toolA2, toolB1]],
+        );
+        const aps = await client.query<{ id: string; status: string }>(
+          'SELECT id, status FROM approvals WHERE workspace_id = $1 AND id = ANY($2::uuid[])',
+          [DEMO_IDS.workspaceId, [approvalA1, approvalB1]],
+        );
+        return { tools: tools.rows, aps: aps.rows };
+      }, { role: 'glassgate_app' });
+
+      expect(afterApprove.tools.find((t) => t.id === toolA1)).toMatchObject({
+        firewall_status: 'clean',
+        approved_by_owner: true,
+      });
+      expect(afterApprove.tools.find((t) => t.id === toolA2)).toMatchObject({
+        firewall_status: 'clean',
+        approved_by_owner: true,
+      });
+      expect(afterApprove.tools.find((t) => t.id === toolB1)).toMatchObject({
+        firewall_status: 'poisoning_suspected',
+        approved_by_owner: false,
+      });
+      expect(afterApprove.aps.find((a) => a.id === approvalA1)?.status).toBe('approved');
+      expect(afterApprove.aps.find((a) => a.id === approvalB1)?.status).toBe('pending');
+
+      // 4. Bulk Block All for Beta Custom MCP marks its tool blocked & denies its pending approval
+      const bulkBlock = await fetch(`${apiBaseUrl}/v1/firewall/connections/${connB}/tools/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ workspaceId: DEMO_IDS.workspaceId, decision: 'block' }),
+      });
+      expect(bulkBlock.status).toBe(200);
+      const bulkBlockJson = (await bulkBlock.json()) as { reviewedCount: number; decision: string };
+      expect(bulkBlockJson.reviewedCount).toBe(1);
+      expect(bulkBlockJson.decision).toBe('block');
+
+      const afterBlock = await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+        const t = await client.query<{ approved_by_owner: boolean; review: string | null }>(
+          "SELECT approved_by_owner, metadata->>'firewall_review' AS review FROM tools WHERE workspace_id = $1 AND id = $2",
+          [DEMO_IDS.workspaceId, toolB1],
+        );
+        const ap = await client.query<{ status: string }>(
+          'SELECT status FROM approvals WHERE workspace_id = $1 AND id = $2',
+          [DEMO_IDS.workspaceId, approvalB1],
+        );
+        return { tool: t.rows[0], ap: ap.rows[0] };
+      }, { role: 'glassgate_app' });
+
+      expect(afterBlock.tool).toEqual({ approved_by_owner: false, review: 'blocked' });
+      expect(afterBlock.ap?.status).toBe('denied');
+    } finally {
+      await withWorkspaceTransaction(pool, DEMO_IDS.workspaceId, async (client) => {
+        await client.query('DELETE FROM approvals WHERE workspace_id = $1 AND subject_id = ANY($2::uuid[])', [
+          DEMO_IDS.workspaceId,
+          [connA, connB],
+        ]);
+        await client.query(
+          "DELETE FROM invocations WHERE workspace_id = $1 AND action = 'mcp.tool.trust' AND result_summary->>'connectionId' = ANY($2::text[])",
+          [DEMO_IDS.workspaceId, [connA, connB]],
+        );
+        await client.query('DELETE FROM connections WHERE workspace_id = $1 AND id = ANY($2::uuid[])', [
+          DEMO_IDS.workspaceId,
+          [connA, connB],
+        ]);
+      });
+    }
+  });
 });

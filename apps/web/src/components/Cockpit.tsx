@@ -57,6 +57,7 @@ import {
 import { BrandLoadingScreen } from './BrandLoadingScreen';
 import { ClientSnippetModal, type ClientFormat } from './ClientSnippetModal';
 import { CommandPalette } from './CommandPalette';
+import { groupConnectionsByApp } from '../lib/connection-identity';
 import { DownloadAppsModal } from './DownloadAppsModal';
 import { LoginScreen, type PublicAuthConfig } from './LoginScreen';
 import { OnboardingDock, QuickStartProgressRing } from './OnboardingDock';
@@ -1182,6 +1183,54 @@ export function Cockpit({
   const activeHarnesses = harnesses.filter((h) => h.status === 'active');
   const isInstanceOwner = Boolean(instanceSettings?.isInstanceOwner);
   const isWorkspaceOwner = activeWorkspace?.role === 'owner' || activeWorkspace?.role === undefined;
+  const canReviewWorkspaceTools = isWorkspaceOwner || activeWorkspace?.role === 'approver';
+  const spaceFlaggedTools = globalFlaggedTools.filter((t) => t.workspace_id === workspaceId);
+
+  const handleReviewFlaggedTool = async (
+    toolId: string,
+    targetWsId: string,
+    decision: 'approve' | 'block',
+  ) => {
+    await apiFetch(`/v1/firewall/tools/${toolId}/review`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ workspaceId: targetWsId, decision }),
+    });
+    await refreshAll(token, workspaceId);
+    setBanner(decision === 'approve' ? 'Tool allowed.' : 'Tool kept blocked.');
+  };
+
+  const handleReviewConnectionTools = async (
+    connectionId: string,
+    targetWsId: string,
+    decision: 'approve' | 'block',
+    opts?: { includeBlocked?: boolean; appName?: string },
+  ) => {
+    const res = await apiFetch<{ reviewedCount: number; connectionName?: string }>(
+      `/v1/firewall/connections/${connectionId}/tools/review`,
+      {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          workspaceId: targetWsId,
+          decision,
+          ...(opts?.includeBlocked ? { includeBlocked: true } : {}),
+        }),
+      },
+    );
+    await refreshAll(token, workspaceId);
+    const label = opts?.appName ?? res.connectionName ?? 'app';
+    const count = res.reviewedCount ?? 0;
+    if (count > 0) {
+      setBanner(
+        decision === 'approve'
+          ? `Allowed ${count} ${count === 1 ? 'tool' : 'tools'} for ${label}.`
+          : `Kept ${count} ${count === 1 ? 'tool' : 'tools'} blocked for ${label}.`,
+      );
+    } else {
+      setBanner(decision === 'approve' ? `Allowed tools for ${label}.` : `Updated tool reviews for ${label}.`);
+    }
+  };
   const spaceLockedDown = Boolean(activeWorkspace?.suspended);
   const effectiveLockedDown = security.lockedDown || spaceLockedDown;
   const canControlPrimaryLockdown = security.lockedDown ? isInstanceOwner : isWorkspaceOwner;
@@ -1216,7 +1265,7 @@ export function Cockpit({
           id: 'connections',
           label: 'Connected Apps',
           icon: <Store className="size-4" />,
-          badge: connections.filter((c) => c.status === 'active').length || undefined,
+          badge: groupConnectionsByApp(connections.filter((c) => c.status === 'active')).length || undefined,
         },
         {
           id: 'memory',
@@ -1239,7 +1288,7 @@ export function Cockpit({
           id: 'firewall',
           label: 'Firewall',
           icon: <ShieldAlert className="size-4" />,
-          badge: spaceUnlinkedToolReviews.length || undefined,
+          badge: spaceFlaggedTools.filter((t) => t.firewall_status !== 'blocked').length || undefined,
         },
       ],
     },
@@ -1658,6 +1707,7 @@ export function Cockpit({
                 devices={devices}
                 members={members}
                 approvals={approvals}
+                flaggedTools={spaceFlaggedTools}
                 receipts={receipts}
                 security={security}
                 lockedDown={effectiveLockedDown}
@@ -1738,6 +1788,7 @@ export function Cockpit({
                   await refreshAll(token, workspaceId);
                   void trackWebEvent('cockpit_approval_action', { decision: 'denied' });
                 }}
+                onReviewConnectionTools={canReviewWorkspaceTools ? handleReviewConnectionTools : undefined}
               />
             )}
 
@@ -1745,20 +1796,13 @@ export function Cockpit({
               <ApprovalsView
                 currentUserRole={activeWorkspace?.role}
                 approvals={approvals}
-                flaggedTools={globalFlaggedTools.filter((t) => t.workspace_id === workspaceId)}
+                flaggedTools={spaceFlaggedTools}
                 harnesses={harnesses}
                 agents={agents}
                 standaloneAgents={globalStandaloneAgents}
                 connections={connections}
-                onReviewFlaggedTool={async (toolId, targetWsId, decision) => {
-                  await apiFetch(`/v1/firewall/tools/${toolId}/review`, {
-                    method: 'POST',
-                    token,
-                    body: JSON.stringify({ workspaceId: targetWsId, decision }),
-                  });
-                  await refreshAll(token, workspaceId);
-                  setBanner(decision === 'approve' ? 'Tool allowed.' : 'Tool kept blocked.');
-                }}
+                onReviewFlaggedTool={handleReviewFlaggedTool}
+                onReviewConnectionTools={handleReviewConnectionTools}
                 onTrustConnection={async (connectionId, targetWsId, appName) => {
                   await apiFetch(`/v1/firewall/connections/${connectionId}/trust`, {
                     method: 'POST',
@@ -2187,7 +2231,10 @@ export function Cockpit({
                     hostedMode={hostedMode}
                     isInstanceOwner={isInstanceOwner}
                     canEdit={isWorkspaceOwner}
-                    canReviewTools={isWorkspaceOwner || activeWorkspace?.role === 'approver'}
+                    canReviewTools={canReviewWorkspaceTools}
+                    onFlaggedToolsChanged={async () => {
+                      await refreshAll(token, workspaceId);
+                    }}
                   />
             )}
 
@@ -2198,8 +2245,12 @@ export function Cockpit({
                 connections={connections}
                 profiles={profiles}
                 firewallBoundaries={firewallBoundaries}
+                flaggedTools={spaceFlaggedTools}
+                canReviewTools={canReviewWorkspaceTools}
                 safetyCeiling={activeWorkspace?.safety_ceiling ?? 'none'}
                 onOpenProfiles={() => navigateTab('profiles')}
+                onReviewFlaggedTool={canReviewWorkspaceTools ? handleReviewFlaggedTool : undefined}
+                onReviewConnectionTools={canReviewWorkspaceTools ? handleReviewConnectionTools : undefined}
                 onSetConnectionBoundary={
                   isWorkspaceOwner
                     ? async (connectionId, boundary, name) => {
@@ -2310,13 +2361,32 @@ export function Cockpit({
                 }}
                 onListTools={async (connectionId) => {
                   const res = await apiFetch<{
-                    tools: Array<{ id: string; name: string; description: string | null; access_mode: string; access_mode_override?: string | null; approved_by_owner?: boolean }>;
+                    tools: Array<{
+                      id: string;
+                      name: string;
+                      description: string | null;
+                      access_mode: string;
+                      access_mode_override?: string | null;
+                      approved_by_owner?: boolean;
+                      firewall_status?: string;
+                      firewall_findings?: Array<{ severity?: string; code?: string; detail?: string }> | null;
+                    }>;
                   }>(`/v1/connections/${connectionId}/tools?workspaceId=${workspaceId}`, { token });
                   return res.tools;
                 }}
                 onListCatalog={async (connectionId) => {
                   return apiFetch<{
-                    tools: Array<{ id: string; name: string; description: string | null; access_mode: string; access_mode_override?: string | null; approved_by_owner?: boolean; metadata?: Record<string, unknown> }>;
+                    tools: Array<{
+                      id: string;
+                      name: string;
+                      description: string | null;
+                      access_mode: string;
+                      access_mode_override?: string | null;
+                      approved_by_owner?: boolean;
+                      firewall_status?: string;
+                      firewall_findings?: Array<{ severity?: string; code?: string; detail?: string }> | null;
+                      metadata?: Record<string, unknown>;
+                    }>;
                     resources: Array<{ id: string; uri: string; name: string; title: string | null; description: string | null; mime_type: string | null }>;
                     prompts: Array<{ id: string; name: string; title: string | null; description: string | null }>;
                   }>(`/v1/connections/${connectionId}/tools?workspaceId=${workspaceId}`, { token });

@@ -27,6 +27,14 @@ import type {
   NavTab,
   Workspace,
 } from '../types';
+import { isCustomAppProvider } from '../../lib/connection-identity';
+import {
+  groupFlaggedToolsByApp,
+  isToolTrustApproval,
+  type BundledFlaggedToolItem,
+  type FlaggedToolAppBundle,
+} from '../../lib/flagged-tools';
+import { FlaggedToolBundles } from '../FlaggedToolBundles';
 import { BrandIcon, BrandMark, getAgentBrand, getConnectorBrand, resolveConnectionBrand } from '../ui/BrandIcon';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -262,11 +270,12 @@ export function resolveToolInfo(a: ApprovalItem, connections: ConnectionItem[]):
 
   const matchedConn =
     (factConnectionId ? connections.find((c) => c.id === factConnectionId) : undefined) ??
-    connections.find(
-      (c) =>
-        c.provider.toLowerCase() === providerKey!.toLowerCase() ||
-        (factService && c.display_name.toLowerCase() === factService.toLowerCase()),
-    );
+    (factService
+      ? connections.find((c) => c.display_name.toLowerCase() === factService.toLowerCase())
+      : undefined) ??
+    (!isCustomAppProvider(providerKey)
+      ? connections.find((c) => c.provider.toLowerCase() === providerKey!.toLowerCase())
+      : undefined);
 
   const brand = matchedConn
     ? { ...getConnectorBrand(providerKey), ...resolveConnectionBrand(matchedConn) }
@@ -408,6 +417,7 @@ export function describeApproval(a: ApprovalItem, toolInfo: ResolvedToolInfo): F
 
   if (a.action === 'profile.access.request') {
     const service = str('service') ?? toolInfo.appName;
+    const accountLabel = str('accountLabel');
     const agentName = str('agentName') ?? 'AI agent';
     const accessLevel =
       str('accessLevel') === 'ask_writes'
@@ -416,13 +426,16 @@ export function describeApproval(a: ApprovalItem, toolInfo: ResolvedToolInfo): F
     const impacts = Array.isArray(facts.plainImpacts)
       ? facts.plainImpacts.filter((x): x is string => typeof x === 'string')
       : [];
+    const displayTarget =
+      accountLabel && accountLabel !== service ? `${service} (${accountLabel})` : service;
     return {
-      title: `Unlock ${service} for ${agentName}`,
-      summary: impacts[0] ?? `${agentName} is asking to unlock ${accessLevel.toLowerCase()} access to ${service}.`,
-      contextSnippet: accessLevel,
+      title: `Unlock ${displayTarget} for ${agentName}`,
+      summary: impacts[0] ?? `${agentName} is asking to unlock ${accessLevel.toLowerCase()} access to ${displayTarget}.`,
+      contextSnippet: accountLabel && accountLabel !== service ? `${accountLabel} · ${accessLevel}` : accessLevel,
       rows: [
         { label: 'AI agent', value: agentName },
         { label: 'Connected app', value: service },
+        ...(accountLabel && accountLabel !== service ? [{ label: 'Account', value: accountLabel }] : []),
         { label: 'Requested level', value: accessLevel },
         {
           label: 'Safety check',
@@ -437,11 +450,14 @@ export function describeApproval(a: ApprovalItem, toolInfo: ResolvedToolInfo): F
   }
 
   const rawTool = toolInfo.toolName;
+  const accountLabel = str('accountLabel');
   const humanTool = rawTool ? rawTool.replace(/[_-]+/g, ' ') : a.resource_summary;
   const formattedTool = humanTool.charAt(0).toUpperCase() + humanTool.slice(1);
   const title = toolInfo.appName && !formattedTool.toLowerCase().startsWith(toolInfo.appName.toLowerCase())
     ? `${formattedTool} in ${toolInfo.appName}`
     : formattedTool;
+  const appWithAccount =
+    accountLabel && accountLabel !== toolInfo.appName ? `${toolInfo.appName} (${accountLabel})` : toolInfo.appName;
 
   // Pick a concise snippet from argsPreview if available
   let contextSnippet: string | null = null;
@@ -466,10 +482,11 @@ export function describeApproval(a: ApprovalItem, toolInfo: ResolvedToolInfo): F
     title,
     summary: upstreamConfirmation
       ? upstreamConfirmation.questionTitle
-      : `Requests one-time permission to run ${rawTool ?? a.action} via ${toolInfo.appName}.`,
+      : `Requests one-time permission to run ${rawTool ?? a.action} via ${appWithAccount}.`,
     contextSnippet,
     rows: [
       { label: 'Connected app', value: toolInfo.appName },
+      ...(accountLabel && accountLabel !== toolInfo.appName ? [{ label: 'Account', value: accountLabel }] : []),
       ...(rawTool ? [{ label: 'Tool', value: rawTool }] : []),
       { label: 'Destination', value: a.destination },
       { label: 'Expiry', value: formatExpiry(a.expires_at, a.status) },
@@ -682,6 +699,7 @@ export function ApprovalsView({
   onRecoverLease,
   onDeny,
   onReviewFlaggedTool,
+  onReviewConnectionTools,
   onTrustConnection,
 }: {
   currentUserRole?: string;
@@ -705,6 +723,12 @@ export function ApprovalsView({
   ) => Promise<void>;
   onDeny: (id: string, targetWorkspaceId?: string) => Promise<void>;
   onReviewFlaggedTool?: (toolId: string, workspaceId: string, decision: 'approve' | 'block') => Promise<void>;
+  onReviewConnectionTools?: (
+    connectionId: string,
+    workspaceId: string,
+    decision: 'approve' | 'block',
+    opts?: { includeBlocked?: boolean; appName?: string },
+  ) => Promise<void>;
   onTrustConnection?: (connectionId: string, workspaceId: string | undefined, appName: string) => Promise<void>;
 }) {
   const [filter, setFilter] = useState<StatusFilter>('all');
@@ -714,27 +738,34 @@ export function ApprovalsView({
   const [selectedGrantModes, setSelectedGrantModes] = useState<Record<string, GrantMode>>({});
   const [profileConfirmIds, setProfileConfirmIds] = useState<Record<string, boolean>>({});
   const [busyIds, setBusyIds] = useState<Record<string, 'approve' | 'deny' | 'recover'>>({});
-  const [busyToolIds, setBusyToolIds] = useState<Record<string, 'approve' | 'block'>>({});
   const [rawSelected, setRawSelected] = useState<ApprovalItem | null>(null);
 
-  // Flagged tools needing review that aren't already represented by a pending mcp.tool.trust approval
-  const pendingApprovalToolIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const a of approvals) {
-      if (a.status !== 'pending' || a.action !== 'mcp.tool.trust') continue;
-      const tid = typeof a.trusted_facts?.toolId === 'string' ? a.trusted_facts.toolId : null;
-      if (tid) ids.add(tid);
-    }
-    return ids;
-  }, [approvals]);
+  // Bundle ALL pending mcp.tool.trust approvals + unlinked flagged tools per app so users can
+  // inspect or click "Accept all" per application instead of approving individual scanned tools.
+  const pendingToolTrustApprovals = useMemo(
+    () => approvals.filter((a) => isToolTrustApproval(a) && a.status === 'pending' && !isApprovalExpired(a)),
+    [approvals],
+  );
+  const pendingToolTrustApprovalIds = useMemo(
+    () => new Set(pendingToolTrustApprovals.map((a) => a.id)),
+    [pendingToolTrustApprovals],
+  );
 
-  const unlinkedFlaggedTools = useMemo(() => {
-    return flaggedTools.filter((t) => {
-      if (t.firewall_status === 'blocked') return false;
-      if (pendingApprovalToolIds.has(t.id)) return false;
-      return true;
-    });
-  }, [flaggedTools, pendingApprovalToolIds]);
+  const allToolReviewBundles = useMemo(
+    () =>
+      groupFlaggedToolsByApp({
+        flaggedTools,
+        pendingApprovals: pendingToolTrustApprovals,
+        connections,
+        includeBlocked: false,
+      }),
+    [flaggedTools, pendingToolTrustApprovals, connections],
+  );
+
+  const totalPendingBundledTools = useMemo(
+    () => allToolReviewBundles.reduce((sum, b) => sum + b.pendingCount, 0),
+    [allToolReviewBundles],
+  );
 
   const agentLookup = useMemo(
     () => buildAgentLookup(harnesses, agents, standaloneAgents),
@@ -743,8 +774,37 @@ export function ApprovalsView({
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
 
+  const visibleToolReviewBundles = useMemo(() => {
+    if (filter !== 'all' && filter !== 'pending') return [];
+    if (!normalizedSearch) return allToolReviewBundles;
+    return allToolReviewBundles
+      .map((bundle) => {
+        const appMatches = `${bundle.appName} ${bundle.provider}`.toLowerCase().includes(normalizedSearch);
+        if (appMatches) return bundle;
+        const matchingTools = bundle.tools.filter((t) =>
+          `${t.rawToolName} ${t.description ?? ''} ${t.findings.map((f) => f.detail ?? f.code ?? '').join(' ')}`
+            .toLowerCase()
+            .includes(normalizedSearch),
+        );
+        if (matchingTools.length === 0) return null;
+        return {
+          ...bundle,
+          tools: matchingTools,
+          pendingCount: matchingTools.filter((t) => t.firewallStatus !== 'blocked').length,
+          blockedCount: matchingTools.filter((t) => t.firewallStatus === 'blocked').length,
+          mutatedCount: matchingTools.filter((t) => t.firewallStatus === 'schema_mutated').length,
+        };
+      })
+      .filter((b): b is FlaggedToolAppBundle => b !== null);
+  }, [allToolReviewBundles, filter, normalizedSearch]);
+
+  const regularApprovals = useMemo(
+    () => approvals.filter((a) => !pendingToolTrustApprovalIds.has(a.id)),
+    [approvals, pendingToolTrustApprovalIds],
+  );
+
   const filtered = useMemo(() => {
-    return approvals.filter((a) => {
+    return regularApprovals.filter((a) => {
       if (filter !== 'all' && a.status !== filter) return false;
       if (normalizedSearch) {
         const agentInfo = resolveAgentInfo(a, agentLookup);
@@ -755,20 +815,48 @@ export function ApprovalsView({
       }
       return true;
     });
-  }, [approvals, filter, normalizedSearch, agentLookup, connections]);
+  }, [regularApprovals, filter, normalizedSearch, agentLookup, connections]);
 
   const activeFilterCount = filter !== 'all' ? 1 : 0;
   const hasAnyFilter = normalizedSearch.length > 0 || activeFilterCount > 0;
 
   const counts = useMemo(
     () => ({
-      all: approvals.length,
-      pending: approvals.filter((a) => a.status === 'pending' && !isApprovalExpired(a)).length,
-      approved: approvals.filter((a) => a.status === 'approved').length,
-      denied: approvals.filter((a) => a.status === 'denied').length,
+      all: regularApprovals.length + totalPendingBundledTools,
+      pending:
+        regularApprovals.filter((a) => a.status === 'pending' && !isApprovalExpired(a)).length +
+        totalPendingBundledTools,
+      approved: regularApprovals.filter((a) => a.status === 'approved').length,
+      denied: regularApprovals.filter((a) => a.status === 'denied').length,
     }),
-    [approvals],
+    [regularApprovals, totalPendingBundledTools],
   );
+
+  async function handleBundleDecision(bundle: FlaggedToolAppBundle, decision: 'approve' | 'block') {
+    if (bundle.connectionId && bundle.workspaceId && onReviewConnectionTools) {
+      await onReviewConnectionTools(bundle.connectionId, bundle.workspaceId, decision, {
+        appName: bundle.appName,
+      });
+      return;
+    }
+    for (const t of bundle.tools) {
+      await handleBundledToolDecision(t, decision);
+    }
+  }
+
+  async function handleBundledToolDecision(tool: BundledFlaggedToolItem, decision: 'approve' | 'block') {
+    if (tool.toolId && tool.workspaceId && onReviewFlaggedTool) {
+      await onReviewFlaggedTool(tool.toolId, tool.workspaceId, decision);
+      return;
+    }
+    if (tool.approvalId) {
+      if (decision === 'approve') {
+        await onApprove(tool.approvalId, tool.workspaceId ?? undefined);
+      } else {
+        await onDeny(tool.approvalId, tool.workspaceId ?? undefined);
+      }
+    }
+  }
 
   const sections = useMemo(() => {
     if (filter !== 'all') {
@@ -1265,104 +1353,33 @@ export function ApprovalsView({
         </p>
       </div>
 
-      {/* Flagged Tools waiting for owner review */}
-      {unlinkedFlaggedTools.length > 0 && onReviewFlaggedTool && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 px-4 py-3.5 space-y-3">
+      {/* Bundled Scanned Tools waiting for owner review, grouped per app */}
+      {visibleToolReviewBundles.length > 0 && (onReviewConnectionTools || onReviewFlaggedTool) && (
+        <div
+          className="rounded-xl border border-amber-500/40 bg-amber-500/5 px-4 py-3.5 space-y-3"
+          data-testid="approvals-tool-safety-review"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
               <AlertTriangle className="size-4 text-amber-500 shrink-0" />
               <span>
-                Tool safety review ({unlinkedFlaggedTools.length})
+                Tool safety review (
+                {visibleToolReviewBundles.reduce((sum, b) => sum + b.pendingCount, 0)} across{' '}
+                {visibleToolReviewBundles.length}{' '}
+                {visibleToolReviewBundles.length === 1 ? 'app' : 'apps'})
               </span>
             </div>
             <span className="text-[11px] text-muted-foreground">
-              Held by Safety Shield until you allow or block them
+              Grouped per app — inspect tools or accept all for each app
             </span>
           </div>
-          <div className="divide-y divide-border/70 border-t border-border/70">
-            {unlinkedFlaggedTools.map((t) => {
-              const displayTool = t.name.includes(':') ? t.name.split(':').slice(1).join(':') : t.name;
-              const findings = Array.isArray(t.firewall_findings) ? t.firewall_findings : [];
-              const brand = getConnectorBrand(t.provider);
-              const busy = busyToolIds[t.id];
-              return (
-                <div key={t.id} className="flex flex-col gap-2.5 py-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="flex items-start gap-3 min-w-0 flex-1">
-                    <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-background p-1.5">
-                      <BrandIcon
-                        name={t.connection_name ?? brand.name}
-                        domain={brand.domain}
-                        simpleIconSlug={brand.simpleIconSlug}
-                        className="size-4"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-semibold text-foreground">{t.connection_name ?? brand.name}</span>
-                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                          {displayTool}
-                        </code>
-                      </div>
-                      {findings.length > 0 ? (
-                        <ul className="space-y-0.5 text-[11px] text-muted-foreground">
-                          {findings.slice(0, 3).map((f, idx) => (
-                            <li key={idx}>• {f.detail ?? f.code ?? 'Flagged by Safety Shield'}</li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="text-[11px] text-muted-foreground">
-                          Safety Shield held this tool definition for review.
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <Button
-                      size="sm"
-                      disabled={Boolean(busy) || !t.workspace_id}
-                      onClick={async () => {
-                        if (!t.workspace_id) return;
-                        setBusyToolIds((prev) => ({ ...prev, [t.id]: 'approve' }));
-                        try {
-                          await onReviewFlaggedTool(t.id, t.workspace_id, 'approve');
-                        } finally {
-                          setBusyToolIds((prev) => {
-                            const next = { ...prev };
-                            delete next[t.id];
-                            return next;
-                          });
-                        }
-                      }}
-                    >
-                      <Check />
-                      {busy === 'approve' ? 'Allowing…' : 'Allow tool'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={Boolean(busy) || !t.workspace_id}
-                      onClick={async () => {
-                        if (!t.workspace_id) return;
-                        setBusyToolIds((prev) => ({ ...prev, [t.id]: 'block' }));
-                        try {
-                          await onReviewFlaggedTool(t.id, t.workspace_id, 'block');
-                        } finally {
-                          setBusyToolIds((prev) => {
-                            const next = { ...prev };
-                            delete next[t.id];
-                            return next;
-                          });
-                        }
-                      }}
-                    >
-                      <X />
-                      {busy === 'block' ? 'Blocking…' : 'Keep blocked'}
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <FlaggedToolBundles
+            bundles={visibleToolReviewBundles}
+            canReview={currentUserRole !== 'member'}
+            onAcceptAll={(bundle) => handleBundleDecision(bundle, 'approve')}
+            onBlockAll={(bundle) => handleBundleDecision(bundle, 'block')}
+            onReviewTool={(tool, decision) => handleBundledToolDecision(tool, decision)}
+          />
         </div>
       )}
 
@@ -1414,8 +1431,8 @@ export function ApprovalsView({
 
         <div className="flex flex-wrap items-center gap-2">
           <CountPill
-            filtered={filtered.length}
-            total={approvals.length}
+            filtered={filtered.length + visibleToolReviewBundles.reduce((sum, b) => sum + b.pendingCount, 0)}
+            total={counts.all}
             singular="request"
             plural="requests"
             isFiltered={hasAnyFilter}
@@ -1441,7 +1458,7 @@ export function ApprovalsView({
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {filtered.length === 0 && visibleToolReviewBundles.length === 0 ? (
         <Empty
           icon={<CheckCircle2 className="size-5 text-primary" />}
           title={hasAnyFilter ? 'No matching approvals' : 'No approval requests'}
@@ -1465,7 +1482,7 @@ export function ApprovalsView({
             ) : undefined
           }
         />
-      ) : (
+      ) : filtered.length > 0 ? (
         <div className="flex flex-col gap-5">
           {sections.map((section, idx) => (
             <div key={section.label ?? idx} className="flex flex-col gap-2">
@@ -1482,7 +1499,7 @@ export function ApprovalsView({
             </div>
           ))}
         </div>
-      )}
+      ) : null}
 
       <Sheet
         open={Boolean(rawSelected)}

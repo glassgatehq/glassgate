@@ -30,6 +30,7 @@ import { createNoopTelemetryClient, type TelemetryClient } from '@glassgate/tele
 import type { ApiConfig } from '../config.js';
 import { LOCAL_LOOPBACK_OAUTH_CALLBACK_URIS, resolveUpstreamClientMetadata } from '../config.js';
 import { requireHuman, requireWorkspaceAccess, requireWorkspaceRole } from '../auth-middleware.js';
+import { ensureConnectedAppForConnection } from '../connection-app-helpers.js';
 import { lockNewConnectionInWorkspace } from '../profile-helpers.js';
 
 function createPkcePair(): { verifier: string; challenge: string } {
@@ -113,7 +114,10 @@ async function persistDiscoveredSnapshot(
         `UPDATE connections
          SET server_metadata = COALESCE(server_metadata, '{}'::jsonb) || $3::jsonb,
              display_name = CASE
-               WHEN $4::text IS NOT NULL AND display_name IN ('Custom App', 'Custom App / Server', 'MCP Server')
+               WHEN $4::text IS NOT NULL AND (
+                 display_name IN ('Custom App', 'Custom App / Server', 'MCP Server')
+                 OR display_name ~ '^Custom App \\([0-9]+\\)$'
+               )
                THEN $4::text
                ELSE display_name
              END
@@ -122,13 +126,49 @@ async function persistDiscoveredSnapshot(
       );
     }
 
-    const connInfoRes = await client.query<{ provider: string; display_name: string }>(
-      'SELECT provider, display_name FROM connections WHERE id = $1 AND workspace_id = $2',
+    const connInfoRes = await client.query<{
+      provider: string;
+      display_name: string;
+      base_url: string | null;
+      app_id: string | null;
+      server_metadata: Record<string, unknown> | null;
+    }>(
+      'SELECT provider, display_name, base_url, app_id, server_metadata FROM connections WHERE id = $1 AND workspace_id = $2',
       [connectionId, workspaceId],
     );
     const connProvider = connInfoRes.rows[0]?.provider ?? 'remote_mcp';
     const connDisplayName = connInfoRes.rows[0]?.display_name ?? connProvider;
+    const ensuredApp = await ensureConnectedAppForConnection(client, workspaceId, {
+      connectionId,
+      provider: connProvider,
+      displayName: connDisplayName,
+      baseUrl: connInfoRes.rows[0]?.base_url ?? null,
+      serverMetadata: connInfoRes.rows[0]?.server_metadata ?? null,
+    });
     const sec = await getSecurityState(client);
+
+    // Load previously owner-approved tool digests across sibling accounts of the SAME logical app
+    // so adding a second account of an already-reviewed app does not force re-approving identical schemas.
+    const siblingApprovedRes = await client.query<{ name: string; definition_digest: string }>(
+      `SELECT t.name, t.definition_digest
+       FROM tools t
+       JOIN connections c ON c.id = t.connection_id AND c.workspace_id = t.workspace_id
+       WHERE t.workspace_id = $1
+         AND c.app_id = $2
+         AND c.status = 'active'
+         AND t.connection_id <> $3
+         AND t.approved_by_owner = true
+         AND t.firewall_status = 'clean'
+         AND t.metadata->>'firewall_review' = 'approved'
+         AND t.definition_digest IS NOT NULL`,
+      [workspaceId, ensuredApp.appId, connectionId],
+    );
+    const siblingApprovedDigests = new Set(
+      siblingApprovedRes.rows.map((r) => {
+        const raw = r.name.includes(':') ? r.name.slice(r.name.indexOf(':') + 1) : r.name;
+        return `${raw}::${r.definition_digest}`;
+      }),
+    );
 
     const existingRows = await client.query<{
       name: string;
@@ -186,8 +226,12 @@ async function persistDiscoveredSnapshot(
       }
 
       // Preserve prior owner approval if the tool definition digest has NOT changed
+      // (either on this connection or already approved for the exact same digest on a sibling account of the same app).
       const alreadyApprovedSameDigest =
-        Boolean(existing?.approved_by_owner) && !rugPullDetected && existingReview === 'approved';
+        !rugPullDetected &&
+        existingReview !== 'blocked' &&
+        ((Boolean(existing?.approved_by_owner) && existingReview === 'approved') ||
+          siblingApprovedDigests.has(`${tool.name}::${definitionDigest}`));
 
       const firewallStatus: 'clean' | 'poisoning_suspected' | 'schema_mutated' = alreadyApprovedSameDigest
         ? 'clean'
@@ -540,7 +584,12 @@ export function registerConnectionOAuthRoutes(
     const catalog = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
       const [toolsRes, resRes, promptsRes, connRes] = await Promise.all([
         client.query(
-          'SELECT id, name, description, access_mode, access_mode_override, schema_hash, metadata, approved_by_owner, created_at FROM tools WHERE workspace_id = $1 AND connection_id = $2 ORDER BY name ASC',
+          `SELECT id, name, description, access_mode, access_mode_override, schema_hash, metadata, approved_by_owner,
+                  CASE WHEN metadata->>'firewall_review' = 'blocked' AND firewall_status <> 'clean' THEN 'blocked' ELSE firewall_status END AS firewall_status,
+                  firewall_findings, created_at
+           FROM tools
+           WHERE workspace_id = $1 AND connection_id = $2
+           ORDER BY name ASC`,
           [workspaceId, connectionId],
         ),
         client.query(
@@ -590,13 +639,17 @@ export function registerConnectionOAuthRoutes(
           name: string;
           description: string | null;
           access_mode: 'read' | 'write';
+          firewall_status: string;
           metadata: { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } } | null;
         }>(
-          'SELECT id, name, description, access_mode, metadata FROM tools WHERE id = $1 AND connection_id = $2 AND workspace_id = $3',
+          'SELECT id, name, description, access_mode, firewall_status, metadata FROM tools WHERE id = $1 AND connection_id = $2 AND workspace_id = $3',
           [toolId, connectionId, body.workspaceId],
         );
         const existing = cur.rows[0];
         if (!existing) return null;
+        if (body.enabled === true && existing.firewall_status !== 'clean') {
+          return { firewallReviewRequired: true as const };
+        }
 
         let nextAccessMode = existing.access_mode;
         let nextOverride: string | null | undefined = undefined;
@@ -641,6 +694,13 @@ export function registerConnectionOAuthRoutes(
 
     if (!updated) {
       return reply.code(404).send({ code: 'NOT_FOUND', message: 'Tool not found', requestId: req.id });
+    }
+    if ('firewallReviewRequired' in updated && updated.firewallReviewRequired) {
+      return reply.code(409).send({
+        code: 'TOOL_FIREWALL_REVIEW_REQUIRED',
+        message: 'This tool is held by Safety Shield. Allow it through Safety Shield review first.',
+        requestId: req.id,
+      });
     }
     return { tool: updated };
   });
@@ -1078,6 +1138,12 @@ export function registerConnectionOAuthRoutes(
             [body.workspaceId, effectiveProvider, displayName, mcpUrl, JSON.stringify([mcpUrl])],
           );
           cid = cRes.rows[0]!.id;
+          await ensureConnectedAppForConnection(client, body.workspaceId, {
+            connectionId: cid,
+            provider: effectiveProvider,
+            displayName,
+            baseUrl: mcpUrl,
+          });
           await lockNewConnectionInWorkspace(client, body.workspaceId, cid);
         }
         await client.query(
@@ -1405,6 +1471,12 @@ export function registerConnectionOAuthRoutes(
         ],
       );
       const cid = cRes.rows[0]!.id;
+      await ensureConnectedAppForConnection(client, st.workspace_id, {
+        connectionId: cid,
+        provider: st.provider,
+        displayName: st.display_name,
+        baseUrl: st.mcp_url,
+      });
       const rRes = await client.query<{ id: string }>(
         `INSERT INTO credential_refs (workspace_id, connection_id, kind, alias, allowed_hosts)
          VALUES ($1,$2,'oauth_token',$3,$4::jsonb)

@@ -156,6 +156,12 @@ export async function lockNewConnectionInWorkspace(
          WHERE id = $1 AND workspace_id = $2`,
         [row.id, workspaceId, JSON.stringify(next)],
       );
+      await client.query(
+        `INSERT INTO profile_account_grants (workspace_id, profile_id, connection_id, access_mode, updated_at)
+         VALUES ($1, $2, $3, 'off', now())
+         ON CONFLICT (workspace_id, profile_id, connection_id) DO NOTHING`,
+        [workspaceId, row.id, connectionId],
+      );
     }
   }
 
