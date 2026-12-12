@@ -21,8 +21,8 @@ fi
 echo "==> Pulling latest images..."
 docker compose "${COMPOSE_FILES[@]}" pull
 
-echo "==> Ensuring stateful/edge services (postgres, firewall, traefik) are running..."
-docker compose "${COMPOSE_FILES[@]}" up -d --no-recreate postgres traefik
+echo "==> Ensuring stateful/edge services (postgres, firewall, docker-socket-proxy, traefik) are running..."
+docker compose "${COMPOSE_FILES[@]}" up -d --no-recreate postgres docker-socket-proxy traefik
 docker compose "${COMPOSE_FILES[@]}" up -d --no-deps firewall
 
 echo "==> Waiting for postgres health..."

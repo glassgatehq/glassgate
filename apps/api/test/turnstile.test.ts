@@ -51,12 +51,50 @@ describe('Cloudflare Turnstile verification & auth route enforcement', () => {
       token: 'tok_123',
       expectedAction: 'signup',
       fetchImpl: async () =>
-        new Response(JSON.stringify({ success: true, action: 'recovery' }), {
+        new Response(JSON.stringify({ success: true, action: 'recovery', hostname: 'app.example.com' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         }),
     });
     expect(wrongAction).toMatchObject({ ok: false, code: 'TURNSTILE_FAILED' });
+
+    const missingAction = await verifyTurnstileToken({
+      secretKey: 'sec_test',
+      token: 'tok_123',
+      expectedAction: 'signup',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ success: true, hostname: 'app.example.com' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    expect(missingAction).toMatchObject({ ok: false, code: 'TURNSTILE_FAILED' });
+
+    const wrongHostname = await verifyTurnstileToken({
+      secretKey: 'sec_test',
+      token: 'tok_123',
+      expectedAction: 'signup',
+      expectedHostnames: ['app.example.com'],
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ success: true, action: 'signup', hostname: 'localhost' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    expect(wrongHostname).toMatchObject({ ok: false, code: 'TURNSTILE_FAILED' });
+
+    const missingHostname = await verifyTurnstileToken({
+      secretKey: 'sec_test',
+      token: 'tok_123',
+      expectedAction: 'signup',
+      expectedHostnames: ['app.example.com'],
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ success: true, action: 'signup' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    expect(missingHostname).toMatchObject({ ok: false, code: 'TURNSTILE_FAILED' });
 
     let capturedBody: Record<string, unknown> | null = null;
     const verified = await verifyTurnstileToken({
@@ -64,9 +102,10 @@ describe('Cloudflare Turnstile verification & auth route enforcement', () => {
       token: 'tok_good',
       remoteIp: '198.51.100.10',
       expectedAction: 'signup',
+      expectedHostnames: ['app.example.com'],
       fetchImpl: async (_url, init) => {
         capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-        return new Response(JSON.stringify({ success: true, action: 'signup' }), {
+        return new Response(JSON.stringify({ success: true, action: 'signup', hostname: 'app.example.com' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -104,6 +143,8 @@ describe('Cloudflare Turnstile verification & auth route enforcement', () => {
 
     const { app } = await buildApp({
       pool: fakePool,
+      webOrigin: 'https://app.example.com',
+      publicUrl: 'https://api.example.com',
       telemetryDisabled: true,
       allowDevAuth: false,
       turnstileSiteKey: '0x4AAAAAAATestSiteKey',
@@ -111,16 +152,31 @@ describe('Cloudflare Turnstile verification & auth route enforcement', () => {
       turnstileFetchImpl: async (_url, init) => {
         const parsed = JSON.parse(String(init?.body ?? '{}')) as { response?: string };
         if (parsed.response === 'valid-signup-token') {
-          return new Response(JSON.stringify({ success: true, action: 'signup' }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
+          return new Response(
+            JSON.stringify({ success: true, action: 'signup', hostname: 'app.example.com' }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        if (parsed.response === 'wrong-host-signup-token') {
+          return new Response(
+            JSON.stringify({ success: true, action: 'signup', hostname: 'localhost' }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
         }
         if (parsed.response === 'valid-recovery-token') {
-          return new Response(JSON.stringify({ success: true, action: 'recovery' }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
+          return new Response(
+            JSON.stringify({ success: true, action: 'recovery', hostname: 'app.example.com' }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
         }
         return new Response(JSON.stringify({ success: false, 'error-codes': ['invalid-input-response'] }), {
           status: 200,
@@ -157,6 +213,19 @@ describe('Cloudflare Turnstile verification & auth route enforcement', () => {
       });
       expect(signupWrongAction.statusCode).toBe(403);
       expect(signupWrongAction.json()).toMatchObject({ code: 'TURNSTILE_FAILED' });
+
+      // Signup with token solved on localhost against production webOrigin -> 403 TURNSTILE_FAILED
+      const signupWrongHost = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/passkey/signup/options',
+        payload: {
+          email: 'alex@example.com',
+          displayName: 'Alex',
+          turnstileToken: 'wrong-host-signup-token',
+        },
+      });
+      expect(signupWrongHost.statusCode).toBe(403);
+      expect(signupWrongHost.json()).toMatchObject({ code: 'TURNSTILE_FAILED' });
 
       // Signup with valid token -> 200 WebAuthn options
       const signupValid = await app.inject({

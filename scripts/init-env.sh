@@ -79,6 +79,15 @@ set_env_var() {
       { print }
     ' "$ENV_FILE" > "$tmp"
     mv "$tmp" "$ENV_FILE"
+  elif grep -qE "^# *${key}=" "$ENV_FILE"; then
+    local tmp
+    tmp="$(mktemp)"
+    awk -v k="$key" -v v="$value" '
+      BEGIN { replaced = 0 }
+      $0 ~ ("^# *" k "=") && !replaced { print k "=" v; replaced = 1; next }
+      { print }
+    ' "$ENV_FILE" > "$tmp"
+    mv "$tmp" "$ENV_FILE"
   else
     printf "\n%s=%s\n" "$key" "$value" >> "$ENV_FILE"
   fi
@@ -98,6 +107,9 @@ replace_if_placeholder() {
 }
 
 replace_if_placeholder "POSTGRES_PASSWORD" "replace_with_strong_random_postgres_password" 24
+replace_if_placeholder "GLASSGATE_DB_APP_PASSWORD" "replace_with_strong_random_app_db_password" 24
+replace_if_placeholder "GLASSGATE_DB_EXECUTOR_PASSWORD" "replace_with_strong_random_executor_db_password" 24
+replace_if_placeholder "GLASSGATE_DB_WORKER_PASSWORD" "replace_with_strong_random_worker_db_password" 24
 replace_if_placeholder "GLASSGATE_ROOT_WRAPPING_KEY" "replace_with_output_of_openssl_rand_hex_32" 32
 replace_if_placeholder "GLASSGATE_EXECUTOR_AUTH_TOKEN" "replace_with_output_of_openssl_rand_hex_32" 32
 

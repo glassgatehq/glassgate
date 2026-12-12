@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Self-Hosted & Edge Hardening (`apps/api`, `apps/web`, `compose.yaml`, `compose.traefik.yaml`, `scripts/`):**
+  - Generated distinct per-role runtime PostgreSQL passwords (`GLASSGATE_DB_APP_PASSWORD`, `GLASSGATE_DB_EXECUTOR_PASSWORD`, `GLASSGATE_DB_WORKER_PASSWORD`) by default in `scripts/install.sh` and `scripts/init-env.sh` so runtime containers never share the `glassgate_owner` password.
+  - Replaced direct `/var/run/docker.sock` mounting on internet-facing Traefik in `compose.traefik.yaml` with an internal-only read-only `docker-socket-proxy` (`CONTAINERS=1`, `POST=0`, `EXEC=0`, `SECRETS=0`, `AUTH=0`) and added `read_only: true` + `cap_drop: [ALL]` (`NET_BIND_SERVICE` only on Traefik).
+  - Hardened Cloudflare Turnstile verification (`apps/api/src/turnstile.ts`, `auth-routes.ts`) to fail closed on missing/mismatched `action` and verify `data.hostname` against `GLASSGATE_WEB_ORIGIN`.
+  - Added opt-in `GLASSGATE_TRUST_CF_CONNECTING_IP` support (`apps/api/src/config.ts`, `app.ts`) for per-client rate limiting and Turnstile `remoteip` behind origin-locked Cloudflare proxies (default `false` to prevent spoofing).
+  - Filtered build-time loopback URLs (such as `http://localhost:4000`) out of production `Content-Security-Policy` `connect-src` directives in `apps/web/src/proxy.ts`.
+
 ### Changed
 - **Independent Monorepo Release Tracks & Cloud iOS Pipeline (`.github/workflows/`, `scripts/bump-version.mjs`, `apps/macos`, `apps/ios`, `apps/web`):** Decoupled releases into three independent tag tracks inside the single monorepo—Server & Web (`v*`, GHCR + GitHub Latest Release), macOS Companion (`macos-v*`, signed & notarized Universal `.dmg`/`.zip` with `make_latest: false`), and iOS Companion (`ios-v*` / manual dispatch → automated cloud `xcodegen` + simulator tests + signed archive → App Store Connect / TestFlight)—added subsystem path filtering to `ci.yml`, `build-images.yml`, and `nightly.yml`, switched iOS and macOS telemetry/version lookups to read bundle metadata dynamically, and updated `MacAppUpdater` and `/api/downloads` to resolve `macos-v*` releases cleanly across server-only `v*` updates.
 

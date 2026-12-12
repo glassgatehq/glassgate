@@ -6,7 +6,7 @@ import websocket from '@fastify/websocket';
 import type { Pool } from 'pg';
 import { createPgPool } from '@glassgate/database';
 import { TelemetryClient, createNoopTelemetryClient, resolveTelemetryConfig } from '@glassgate/telemetry';
-import { loadConfig, type ApiConfig } from './config.js';
+import { loadConfig, resolveClientIp, type ApiConfig } from './config.js';
 import { registerAuthRoutes } from './routes/auth-routes.js';
 import { registerCoreRoutes } from './routes/core-routes.js';
 import { registerMcpRoutes } from './routes/mcp-route.js';
@@ -161,6 +161,7 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
     max: config.allowDevAuth ? 2000 : 600,
     timeWindow: '1 minute',
     allowList: (req) => req.method === 'OPTIONS',
+    keyGenerator: (req) => resolveClientIp(req, config),
   });
   await app.register(websocket);
 
