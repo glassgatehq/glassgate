@@ -179,7 +179,10 @@ jobs:
             exit 1
           fi
 
-          ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          ASC_KEY_DIR="$RUNNER_TEMP/asc_keys"
+          mkdir -p "$ASC_KEY_DIR"
+          chmod 700 "$ASC_KEY_DIR"
+          ASC_KEY_PATH="$ASC_KEY_DIR/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
           echo "$APP_STORE_CONNECT_KEY_BASE64" | base64 --decode > "$ASC_KEY_PATH"
           chmod 600 "$ASC_KEY_PATH"
 
@@ -195,6 +198,7 @@ jobs:
             security import "$CERT_P12" -P "${APPLE_IOS_DIST_CERT_PASSWORD:-}" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security default-keychain -d user -s "$KEYCHAIN_PATH"
             rm -f "$CERT_P12"
           fi
 
@@ -204,9 +208,10 @@ jobs:
           mkdir -p "$EXPORT_DIR"
 
           if [[ -n "${APPLE_IOS_PROVISIONING_PROFILE_BASE64:-}" ]]; then
-            # Manual App Store Distribution profile signing mode
+            # Manual App Store Distribution profile signing mode (works with least-privilege Developer API keys)
             PROFILES_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-            mkdir -p "$PROFILES_DIR"
+            LEGACY_PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+            mkdir -p "$PROFILES_DIR" "$LEGACY_PROFILES_DIR"
             PROFILE_TMP="$RUNNER_TEMP/ios-appstore.mobileprovision"
             echo "$APPLE_IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_TMP"
             PROFILE_PLIST="$RUNNER_TEMP/profile.plist"
@@ -214,6 +219,7 @@ jobs:
             PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")"
             PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")"
             cp "$PROFILE_TMP" "$PROFILES_DIR/${PROFILE_UUID}.mobileprovision"
+            cp "$PROFILE_TMP" "$LEGACY_PROFILES_DIR/${PROFILE_UUID}.mobileprovision"
             rm -f "$PROFILE_TMP" "$PROFILE_PLIST"
 
             xcodebuild archive \
@@ -229,11 +235,17 @@ jobs:
               CODE_SIGN_IDENTITY="Apple Distribution" \
               PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}"
 
+            # Fail closed if APNs push entitlement was dropped during archiving
+            if ! codesign -d --entitlements :- "$ARCHIVE_PATH/Products/Applications/Glassgate.app" 2>/dev/null | grep -q "aps-environment"; then
+              echo "Error: Archived Glassgate.app is missing the aps-environment entitlement; aborting upload." >&2
+              exit 1
+            fi
+
             python3 - "$EXPORT_PLIST" "$PROFILE_NAME" "$APPLE_TEAM_ID" <<'PY'
           import plistlib, sys
           plist_path, profile_name, team_id = sys.argv[1], sys.argv[2], sys.argv[3]
           data = {
-              "destination": "upload",
+              "destination": "export",
               "method": "app-store-connect",
               "signingStyle": "manual",
               "signingCertificate": "Apple Distribution",
@@ -244,6 +256,20 @@ jobs:
           with open(plist_path, "wb") as f:
               plistlib.dump(data, f)
           PY
+
+            xcodebuild -exportArchive \
+              -archivePath "$ARCHIVE_PATH" \
+              -exportOptionsPlist "$EXPORT_PLIST" \
+              -exportPath "$EXPORT_DIR"
+
+            IPA_PATH="$EXPORT_DIR/Glassgate.ipa"
+            test -f "$IPA_PATH"
+
+            API_PRIVATE_KEYS_DIR="$ASC_KEY_DIR" xcrun altool --upload-app \
+              -f "$IPA_PATH" \
+              -t ios \
+              --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+              --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
           else
             # Automatic App Store Connect API cloud signing mode
             xcodebuild archive \
@@ -260,6 +286,12 @@ jobs:
               -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
               -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
 
+            # Fail closed if APNs push entitlement was dropped during archiving
+            if ! codesign -d --entitlements :- "$ARCHIVE_PATH/Products/Applications/Glassgate.app" 2>/dev/null | grep -q "aps-environment"; then
+              echo "Error: Archived Glassgate.app is missing the aps-environment entitlement; aborting upload." >&2
+              exit 1
+            fi
+
             python3 - "$EXPORT_PLIST" "$APPLE_TEAM_ID" <<'PY'
           import plistlib, sys
           plist_path, team_id = sys.argv[1], sys.argv[2]
@@ -274,29 +306,23 @@ jobs:
           with open(plist_path, "wb") as f:
               plistlib.dump(data, f)
           PY
-          fi
 
-          # Fail closed if APNs push entitlement was dropped during archiving
-          if ! codesign -d --entitlements :- "$ARCHIVE_PATH/Products/Applications/Glassgate.app" 2>/dev/null | grep -q "aps-environment"; then
-            echo "Error: Archived Glassgate.app is missing the aps-environment entitlement; aborting upload." >&2
-            exit 1
+            xcodebuild -exportArchive \
+              -archivePath "$ARCHIVE_PATH" \
+              -exportOptionsPlist "$EXPORT_PLIST" \
+              -exportPath "$EXPORT_DIR" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" \
+              -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+              -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
           fi
-
-          xcodebuild -exportArchive \
-            -archivePath "$ARCHIVE_PATH" \
-            -exportOptionsPlist "$EXPORT_PLIST" \
-            -exportPath "$EXPORT_DIR" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" \
-            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
-            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
 
       - name: Clean up temporary signing material
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/glassgate-ios-release.keychain-db" 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/Glassgate.xcarchive" "$RUNNER_TEMP/export"
-          rm -f "$RUNNER_TEMP"/ios-dist.p12 "$RUNNER_TEMP"/ios-appstore.mobileprovision "$RUNNER_TEMP"/profile.plist "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/ExportOptions.plist"
+          rm -rf "$RUNNER_TEMP/Glassgate.xcarchive" "$RUNNER_TEMP/export" "$RUNNER_TEMP/asc_keys"
+          rm -f "$RUNNER_TEMP"/ios-dist.p12 "$RUNNER_TEMP"/ios-appstore.mobileprovision "$RUNNER_TEMP"/profile.plist "$RUNNER_TEMP/ExportOptions.plist"
 
       - name: Write release summary
         env:
