@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CryptoKit
+import Darwin
 
 // MARK: - SemVer 2.0.0 Parser & Comparator
 
@@ -500,6 +501,85 @@ public enum MacUpdateVerification {
         }
         return (true, nil)
     }
+
+    /// Builds `/bin/sh` arguments that wait for the old app PID to exit cleanly before launching the updated bundle.
+    public static func makeRelaunchArguments(bundlePath: String, parentPID: Int32) -> [String] {
+        makeRelaunchArguments(
+            bundlePath: bundlePath,
+            parentPID: parentPID,
+            launchCommand: "/usr/bin/open -n \"$app_path\""
+        )
+    }
+
+    internal static func makeRelaunchArguments(
+        bundlePath: String,
+        parentPID: Int32,
+        launchCommand: String
+    ) -> [String] {
+        let script = """
+        old_pid="$1"
+        app_path="$2"
+        i=0
+        while [ "$i" -lt 100 ] && kill -0 "$old_pid" 2>/dev/null; do
+          /bin/sleep 0.05
+          i=$((i + 1))
+        done
+        \(launchCommand)
+        """
+        return ["-c", script, "_", "\(parentPID)", bundlePath]
+    }
+
+    /// Spawns a child process in a detached session (`POSIX_SPAWN_SETSID`) with stdio redirected to `/dev/null`,
+    /// so it reliably survives the parent app's termination.
+    @discardableResult
+    public static func spawnDetachedProcess(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> pid_t {
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw POSIXError(.ENOMEM)
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+
+        var fileActions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&fileActions) == 0 else {
+            throw POSIXError(.ENOMEM)
+        }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = ([executablePath] + arguments).map { strdup($0) }
+        cArgs.append(nil)
+        defer {
+            for ptr in cArgs where ptr != nil {
+                free(ptr)
+            }
+        }
+
+        var cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        cEnv.append(nil)
+        defer {
+            for ptr in cEnv where ptr != nil {
+                free(ptr)
+            }
+        }
+
+        var childPID: pid_t = 0
+        let rc = posix_spawn(&childPID, executablePath, &fileActions, &attr, &cArgs, &cEnv)
+        guard rc == 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(rc))]
+            )
+        }
+        return childPID
+    }
 }
 
 // MARK: - Download Delegate with Progress & Redirect Allowlist
@@ -619,6 +699,7 @@ public final class MacAppUpdater: ObservableObject {
 
     public let currentVersionString: String
     public let currentVersion: GlassgateSemVer
+    public var onBeforeTerminateForUpdate: (@MainActor () -> Void)?
     private let feedURL: URL
     private let extraAllowedHosts: Set<String>
     private var periodicTask: Task<Void, Never>?
@@ -941,22 +1022,71 @@ public final class MacAppUpdater: ObservableObject {
 
             try? FileManager.default.trashItem(at: backupURL, resultingItemURL: nil)
 
+            // Clean temporary files explicitly before terminating (exit(0) skips Swift defer blocks).
+            if let zip = downloadedZipURL {
+                try? FileManager.default.removeItem(at: zip)
+                downloadedZipURL = nil
+            }
+            try? FileManager.default.removeItem(at: tempStage)
+
             MacGlassgateTelemetry.shared.capture("macos_update_installed", properties: [
                 "outcome": "installed"
             ])
 
-            let relaunch = Process()
-            relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-            relaunch.arguments = ["-c", "sleep 0.4; /usr/bin/open -n \"$1\"", "_", bundleURL.path]
-            try relaunch.run()
+            // Spawn a detached relaunch helper that waits for this PID to fully exit before opening the new bundle.
+            _ = try MacUpdateVerification.spawnDetachedProcess(
+                executablePath: "/bin/sh",
+                arguments: MacUpdateVerification.makeRelaunchArguments(
+                    bundlePath: bundleURL.path,
+                    parentPID: ProcessInfo.processInfo.processIdentifier
+                )
+            )
 
-            NSApplication.shared.terminate(nil)
+            await terminateForRelaunch()
         } catch {
             MacGlassgateTelemetry.shared.capture("macos_update_installed", properties: [
                 "outcome": "failed"
             ])
             state = .error(error.localizedDescription)
         }
+    }
+
+    /// Ends any open SwiftUI/AppKit modal sheets (which otherwise cause `NSApplication.terminate` to abort)
+    /// and guarantees the old app process exits so the relaunch helper can open the newly installed version cleanly.
+    public static func dismissAllSheetsAndWindows() {
+        if NSApplication.shared.modalWindow != nil {
+            NSApplication.shared.abortModal()
+        }
+        for window in NSApplication.shared.windows {
+            for sheet in window.sheets {
+                window.endSheet(sheet)
+                sheet.orderOut(nil)
+            }
+            if let attached = window.attachedSheet {
+                window.endSheet(attached)
+                attached.orderOut(nil)
+            }
+        }
+        for window in NSApplication.shared.windows {
+            window.orderOut(nil)
+        }
+    }
+
+    private func terminateForRelaunch() async {
+        stopAutomaticSchedule()
+        onBeforeTerminateForUpdate?()
+        showUpdateSheet = false
+        Self.dismissAllSheetsAndWindows()
+
+        // Backstop scheduled before any suspension point: guarantees exit even if the task is
+        // cancelled during sheet dismissal or if AppKit declines `terminate(_:)`.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.6) {
+            Darwin.exit(0)
+        }
+
+        // Allow AppKit one brief cycle to finish detaching sheets so `terminate` exits cleanly without beeping.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        NSApplication.shared.terminate(nil)
     }
 
     public func openReleaseOrDownload(_ url: URL) {

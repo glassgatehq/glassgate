@@ -2519,6 +2519,7 @@ export function registerAuthRoutes(
       allowPublicSignup: policy.allowPublicSignup,
       requiresAllowlist: policy.requiresAllowlist,
       signupOpen: policy.signupOpen,
+      webOrigin: config.webOrigin,
       turnstileSiteKey:
         config.turnstileSecretKey && config.turnstileSiteKey ? config.turnstileSiteKey : null,
       features: {

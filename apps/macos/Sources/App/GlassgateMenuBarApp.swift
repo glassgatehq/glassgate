@@ -11,6 +11,7 @@ final class GlassgateMacAppDelegate: NSObject, NSApplicationDelegate, UNUserNoti
     private var windowCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        terminateDuplicateInstancesIfBundled()
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
         }
@@ -31,6 +32,40 @@ final class GlassgateMacAppDelegate: NSObject, NSApplicationDelegate, UNUserNoti
                 }
             }
         }
+    }
+
+    /// Closes any older running Glassgate menu bar instance (including earlier versions whose updater sheet
+    /// prevented `NSApplication.terminate` during Install & Relaunch).
+    private func terminateDuplicateInstancesIfBundled() {
+        guard let bundleID = Bundle.main.bundleIdentifier, bundleID == "com.glassgate.menubar" else {
+            return
+        }
+        let currentApp = NSRunningApplication.current
+        let currentPID = currentApp.processIdentifier
+        let currentLaunch = currentApp.launchDate
+        let duplicates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { other in
+            guard other.processIdentifier != currentPID, !other.isTerminated else { return false }
+            if let myDate = currentLaunch, let otherDate = other.launchDate {
+                if otherDate > myDate { return false }
+                if otherDate == myDate && other.processIdentifier > currentPID { return false }
+            }
+            return true
+        }
+        guard !duplicates.isEmpty else { return }
+
+        for app in duplicates {
+            _ = app.terminate()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            for app in duplicates where !app.isTerminated {
+                _ = app.forceTerminate()
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        .terminateNow
     }
 
     nonisolated func userNotificationCenter(
@@ -57,7 +92,7 @@ final class GlassgateMacAppDelegate: NSObject, NSApplicationDelegate, UNUserNoti
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        popupController.hide()
+        popupController.hideImmediately()
         store?.stopLiveStream()
         store?.updater.stopAutomaticSchedule()
     }
@@ -85,6 +120,10 @@ struct GlassgateMenuBarApp: App {
         }
         appDelegate.popupController.attach(store: store) {
             presentMainWindow(section: .approvals)
+        }
+        store.updater.onBeforeTerminateForUpdate = { [weak appDelegate, weak store] in
+            appDelegate?.popupController.hideImmediately()
+            store?.stopLiveStream()
         }
     }
 
@@ -240,8 +279,10 @@ struct GlassgateMenuBarApp: App {
 
             Text("Version \(MacAppVersion.current)")
             Button("Quit glassgate") {
+                appDelegate.popupController.hideImmediately()
                 store.stopLiveStream()
                 store.updater.stopAutomaticSchedule()
+                MacAppUpdater.dismissAllSheetsAndWindows()
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q", modifiers: .command)

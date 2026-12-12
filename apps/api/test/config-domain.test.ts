@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import type { Pool } from 'pg';
+import { buildApp } from '../src/app.js';
 import {
   DEFAULT_LOCAL_CIMD_URL,
   loadConfig,
@@ -140,5 +142,35 @@ describe('GLASSGATE_DOMAIN single-variable configuration', () => {
         'http://127.0.0.1:4123/v1/connections/oauth/callback',
       ).mode,
     ).toBe('unavailable');
+  });
+
+  it('exposes the authoritative webOrigin in public-config and CIMD metadata for split-subdomain deployments', async () => {
+    const fakePool = {
+      query: async () => ({ rows: [], rowCount: 0 }),
+      end: async () => undefined,
+    } as unknown as Pool;
+
+    const { app } = await buildApp({
+      pool: fakePool,
+      publicUrl: 'https://api.example.com',
+      webOrigin: 'https://app.example.com',
+      telemetryDisabled: true,
+    });
+
+    try {
+      const pubRes = await app.inject({ method: 'GET', url: '/v1/auth/public-config' });
+      expect(pubRes.statusCode).toBe(200);
+      expect(pubRes.json()).toMatchObject({
+        webOrigin: 'https://app.example.com',
+      });
+
+      const cimdRes = await app.inject({ method: 'GET', url: '/.well-known/oauth-client.json' });
+      expect(cimdRes.statusCode).toBe(200);
+      expect(cimdRes.json()).toMatchObject({
+        client_uri: 'https://app.example.com',
+      });
+    } finally {
+      await app.close();
+    }
   });
 });

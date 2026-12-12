@@ -18,7 +18,7 @@ describe('First-Class Account-Level Devices & Space Assignments', () => {
     pool = createPgPool(TEST_DB_URL);
     await runMigrations(pool);
     await seedSyntheticDemo(pool);
-    const { app } = await buildApp({ pool, allowDevAuth: true });
+    const { app } = await buildApp({ pool, allowDevAuth: true, webOrigin: 'https://app.example.com' });
     baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
     closeApp = async () => {
       await app.close();
@@ -121,7 +121,11 @@ describe('First-Class Account-Level Devices & Space Assignments', () => {
       }),
     });
     expect(pairResp.status).toBe(201);
-    const { pairingToken } = (await pairResp.json()) as { pairingToken: string };
+    const { pairingToken, webOrigin: pairWebOrigin } = (await pairResp.json()) as {
+      pairingToken: string;
+      webOrigin: string;
+    };
+    expect(pairWebOrigin).toBe('https://app.example.com');
 
     const kp = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
     const pubPem = kp.publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -143,8 +147,10 @@ describe('First-Class Account-Level Devices & Space Assignments', () => {
     const enrolled = (await enrollResp.json()) as {
       userDeviceId: string;
       sessionToken: string;
+      webOrigin: string;
       assignedWorkspaces: Array<{ workspaceId: string }>;
     };
+    expect(enrolled.webOrigin).toBe('https://app.example.com');
     expect(enrolled.assignedWorkspaces.map((w) => w.workspaceId)).toEqual(expect.arrayContaining([ws1.id, ws2.id]));
     expect(enrolled.assignedWorkspaces.map((w) => w.workspaceId)).not.toContain(otherWs.id);
 
