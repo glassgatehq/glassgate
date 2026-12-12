@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Security
-- **Self-Hosted & Edge Hardening (`apps/api`, `apps/web`, `compose.yaml`, `compose.traefik.yaml`, `scripts/`):**
+- **Self-Hosted & Edge Hardening (`apps/api`, `apps/web`, `compose.yaml`, `compose.traefik.yaml`, `compose.tunnel.yaml`, `infra/deploy/`, `scripts/`):**
+  - Added [`compose.tunnel.yaml`](./compose.tunnel.yaml) for zero-open-port Cloudflare Tunnel ingress (no `/var/run/docker.sock` and `ports: !reset []` for zero-downtime `docker rollout`) and updated `infra/deploy/deploy-zero-downtime.sh` and `infra/deploy/auto-update.sh` to auto-select `tunnel` mode when `CLOUDFLARE_TUNNEL_TOKEN` is configured (`GLASSGATE_EDGE_MODE=tunnel|traefik`).
   - Generated distinct per-role runtime PostgreSQL passwords (`GLASSGATE_DB_APP_PASSWORD`, `GLASSGATE_DB_EXECUTOR_PASSWORD`, `GLASSGATE_DB_WORKER_PASSWORD`) by default in `scripts/install.sh` and `scripts/init-env.sh` so runtime containers never share the `glassgate_owner` password.
   - Replaced direct `/var/run/docker.sock` mounting on internet-facing Traefik in `compose.traefik.yaml` with an internal-only read-only `docker-socket-proxy` (`CONTAINERS=1`, `POST=0`, `EXEC=0`, `SECRETS=0`, `AUTH=0`) and added `read_only: true` + `cap_drop: [ALL]` (`NET_BIND_SERVICE` only on Traefik).
   - Hardened Cloudflare Turnstile verification (`apps/api/src/turnstile.ts`, `auth-routes.ts`) to fail closed on missing/mismatched `action` and verify `data.hostname` against `GLASSGATE_WEB_ORIGIN`.
