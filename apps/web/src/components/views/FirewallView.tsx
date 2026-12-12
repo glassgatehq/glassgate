@@ -20,6 +20,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { groupFlaggedToolsByApp, type FlaggedToolAppBundle } from '../../lib/flagged-tools';
+import { FlaggedToolBundles } from '../FlaggedToolBundles';
 import { Button } from '../ui/button';
 import { ConfirmDialog } from '../ui/confirm-dialog';
 import { Dialog, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -186,10 +188,13 @@ interface FirewallCoverage {
   flaggedToolsCount: number;
   flaggedTools: Array<{
     id: string;
+    connection_id?: string | null;
     name: string;
     description?: string | null;
     provider: string;
     connection_name?: string | null;
+    base_url?: string | null;
+    server_metadata?: { websiteUrl?: string; iconUrl?: string } | null;
     firewall_status: string;
     firewall_findings?: Array<{ severity?: string; code?: string; detail?: string }> | null;
   }>;
@@ -664,6 +669,7 @@ export function FirewallView({
   isInstanceOwner = false,
   canEdit = true,
   canReviewTools = canEdit,
+  onFlaggedToolsChanged,
 }: {
   workspaceId: string;
   token: string | null;
@@ -674,6 +680,7 @@ export function FirewallView({
   canEdit?: boolean;
   /** Space owners and approvers may allow or keep blocking flagged tools. */
   canReviewTools?: boolean;
+  onFlaggedToolsChanged?: () => Promise<void>;
 }) {
   const canConfigureSidecar = canEdit && !hostedMode && isInstanceOwner;
   const [loading, setLoading] = useState(true);
@@ -723,7 +730,6 @@ export function FirewallView({
   const [testDirection, setTestDirection] = useState<'after_execute' | 'before_execute'>('after_execute');
   const [customText, setCustomText] = useState('');
   const [simRunning, setSimRunning] = useState(false);
-  const [reviewingToolId, setReviewingToolId] = useState<string | null>(null);
   const [expandedEventIds, setExpandedEventIds] = useState<Record<string, boolean>>({});
   const [showAllChecks, setShowAllChecks] = useState(false);
   const [simResult, setSimResult] = useState<{ label: string; res: TestEvalResponse; inputText: string } | null>(null);
@@ -1147,7 +1153,6 @@ export function FirewallView({
   };
 
   const reviewFlaggedTool = async (toolId: string, toolName: string, decision: 'approve' | 'block') => {
-    setReviewingToolId(toolId);
     try {
       await apiFetch(`/v1/firewall/tools/${toolId}/review`, {
         method: 'POST',
@@ -1156,10 +1161,62 @@ export function FirewallView({
       });
       onBanner(decision === 'approve' ? `Allowed tool "${toolName}".` : `Kept tool "${toolName}" blocked.`);
       await loadAll();
+      await onFlaggedToolsChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : decision === 'approve' ? 'Unable to allow tool.' : 'Unable to block tool.');
-    } finally {
-      setReviewingToolId(null);
+    }
+  };
+
+  const reviewConnectionFlaggedTools = async (
+    bundle: FlaggedToolAppBundle,
+    decision: 'approve' | 'block',
+  ) => {
+    try {
+      if (bundle.connectionId) {
+        const res = await apiFetch<{ reviewedCount: number }>(
+          `/v1/firewall/connections/${bundle.connectionId}/tools/review`,
+          {
+            method: 'POST',
+            token,
+            body: JSON.stringify({
+              workspaceId,
+              decision,
+              includeBlocked: decision === 'approve' && bundle.pendingCount === 0,
+            }),
+          },
+        );
+        const count = res.reviewedCount || bundle.tools.length;
+        onBanner(
+          decision === 'approve'
+            ? `Allowed ${count} ${count === 1 ? 'tool' : 'tools'} for ${bundle.appName}.`
+            : `Kept ${count} ${count === 1 ? 'tool' : 'tools'} blocked for ${bundle.appName}.`,
+        );
+      } else {
+        for (const t of bundle.tools) {
+          if (!t.toolId) continue;
+          if (decision === 'block' && t.firewallStatus === 'blocked') continue;
+          await apiFetch(`/v1/firewall/tools/${t.toolId}/review`, {
+            method: 'POST',
+            token,
+            body: JSON.stringify({ workspaceId, decision }),
+          });
+        }
+        onBanner(
+          decision === 'approve'
+            ? `Allowed all tools for ${bundle.appName}.`
+            : `Kept all tools blocked for ${bundle.appName}.`,
+        );
+      }
+      await loadAll();
+      await onFlaggedToolsChanged?.();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : decision === 'approve'
+            ? 'Unable to allow tools for this app.'
+            : 'Unable to block tools for this app.',
+      );
     }
   };
 
@@ -1707,78 +1764,37 @@ export function FirewallView({
                 </div>
               )}
 
-              {flaggedTools.length > 0 && (
-                <div className="border-t border-border/70 pt-3 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-foreground">
-                      {flaggedTools.length} flagged {flaggedTools.length === 1 ? 'tool is' : 'tools are'} held for review
-                    </span>
-                    <span className="text-[11px] text-muted-foreground">
-                      {canReviewTools
-                        ? 'AI apps cannot call these until you allow them.'
-                        : 'An owner or approver needs to review these.'}
-                    </span>
+              {flaggedTools.length > 0 && (() => {
+                const flaggedBundles = groupFlaggedToolsByApp({
+                  flaggedTools: flaggedTools.map((t) => ({ ...t, workspace_id: workspaceId })),
+                  includeBlocked: true,
+                });
+                return (
+                  <div className="border-t border-border/70 pt-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        {flaggedTools.length} flagged {flaggedTools.length === 1 ? 'tool' : 'tools'} across{' '}
+                        {flaggedBundles.length} {flaggedBundles.length === 1 ? 'app' : 'apps'} held for review
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {canReviewTools
+                          ? 'Grouped per app — inspect or accept all for each app.'
+                          : 'An owner or approver needs to review these.'}
+                      </span>
+                    </div>
+                    <FlaggedToolBundles
+                      bundles={flaggedBundles}
+                      canReview={canReviewTools}
+                      onAcceptAll={(bundle) => reviewConnectionFlaggedTools(bundle, 'approve')}
+                      onBlockAll={(bundle) => reviewConnectionFlaggedTools(bundle, 'block')}
+                      onReviewTool={async (t, decision) => {
+                        if (!t.toolId) return;
+                        await reviewFlaggedTool(t.toolId, t.rawToolName, decision);
+                      }}
+                    />
                   </div>
-                  <div className="divide-y divide-border/70">
-                    {flaggedTools.map((t) => {
-                      const displayToolName = t.name.includes(':') ? t.name.split(':').slice(1).join(':') : t.name;
-                      const findings = Array.isArray(t.firewall_findings) ? t.firewall_findings : [];
-                      const isBlocked = t.firewall_status === 'blocked';
-                      const busy = reviewingToolId === t.id;
-                      return (
-                        <div key={t.id} className="flex flex-col gap-2 py-2.5 sm:flex-row sm:items-start sm:justify-between">
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <span className="font-semibold text-foreground">{t.connection_name ?? t.provider}</span>
-                              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                                {displayToolName}
-                              </code>
-                              <RowTag tone={isBlocked ? 'danger' : 'warning'}>
-                                {isBlocked
-                                  ? 'Blocked'
-                                  : t.firewall_status === 'schema_mutated'
-                                    ? 'Description changed'
-                                    : 'Looks poisoned'}
-                              </RowTag>
-                            </div>
-                            {findings.length > 0 ? (
-                              <ul className="space-y-0.5 text-[11px] text-muted-foreground">
-                                {findings.slice(0, 3).map((f, idx) => (
-                                  <li key={idx}>• {f.detail ?? f.code ?? 'Flagged by the firewall'}</li>
-                                ))}
-                              </ul>
-                            ) : t.description ? (
-                              <p className="text-[11px] text-muted-foreground line-clamp-2">{t.description}</p>
-                            ) : null}
-                          </div>
-                          {canReviewTools && (
-                            <div className="flex items-center gap-2 shrink-0">
-                              <Button
-                                size="sm"
-                                variant="default"
-                                disabled={busy}
-                                onClick={() => void reviewFlaggedTool(t.id, displayToolName, 'approve')}
-                              >
-                                Allow tool
-                              </Button>
-                              {!isBlocked && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={busy}
-                                  onClick={() => void reviewFlaggedTool(t.id, displayToolName, 'block')}
-                                >
-                                  Keep blocked
-                                </Button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
           )}
 

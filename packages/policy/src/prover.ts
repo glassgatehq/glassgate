@@ -644,34 +644,45 @@ export function profileToPolicyRules(params: {
     }
   }
 
+  const providerByConnId = new Map<string, string>();
+  for (const item of params.providers) {
+    if (typeof item !== 'string' && item.id) {
+      providerByConnId.set(item.id, item.provider);
+    }
+  }
+
   for (const s of scopes) {
     const m = /^tool:([^:]+):(.+):(read|write|ask|allow)$/.exec(s);
     if (!m) continue;
-    const [, provider, toolName, mode] = m as unknown as [string, string, string, 'read' | 'write' | 'ask' | 'allow'];
+    const [, rawScopeTarget, toolName, mode] = m as unknown as [string, string, string, 'read' | 'write' | 'ask' | 'allow'];
+    const resolvedProvider = providerByConnId.get(rawScopeTarget) ?? rawScopeTarget;
+    const idPrefix = providerByConnId.has(rawScopeTarget)
+      ? `${resolvedProvider}-${rawScopeTarget.slice(0, 8)}`
+      : resolvedProvider;
     if (mode === 'read') {
       rules.push({
-        id: `prof-tool-${provider}-${toolName}-read`,
+        id: `prof-tool-${idPrefix}-${toolName}-read`,
         subject,
-        action: `mcp.${provider}.read`,
+        action: `mcp.${resolvedProvider}.read`,
         effect: 'allow',
-        destination: provider,
+        destination: resolvedProvider,
       });
     } else if ((mode === 'write' || mode === 'ask') && params.basePreset !== 'read-only') {
       rules.push({
-        id: `prof-tool-${provider}-${toolName}-write`,
+        id: `prof-tool-${idPrefix}-${toolName}-write`,
         subject,
-        action: `mcp.${provider}.${toolName}.invoke`,
+        action: `mcp.${resolvedProvider}.${toolName}.invoke`,
         effect: 'require_approval',
-        destination: provider,
+        destination: resolvedProvider,
         constraints: { userVerification: true },
       });
     } else if (mode === 'allow' && params.basePreset !== 'read-only') {
       rules.push({
-        id: `prof-tool-${provider}-${toolName}-allow`,
+        id: `prof-tool-${idPrefix}-${toolName}-allow`,
         subject,
-        action: `mcp.${provider}.${toolName}.invoke`,
+        action: `mcp.${resolvedProvider}.${toolName}.invoke`,
         effect: 'allow',
-        destination: provider,
+        destination: resolvedProvider,
       });
     }
   }

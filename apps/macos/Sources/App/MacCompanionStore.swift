@@ -42,6 +42,30 @@ private final class MacDeviceIDBox: @unchecked Sendable {
     }
 }
 
+private final class MacDiscoveryRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let origURL = task.originalRequest?.url, let nextURL = request.url else {
+            completionHandler(nil)
+            return
+        }
+        if origURL.host?.lowercased() != nextURL.host?.lowercased() {
+            completionHandler(nil)
+            return
+        }
+        if origURL.scheme?.lowercased() == "https" && nextURL.scheme?.lowercased() != "https" {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 @MainActor
 final class MacCompanionStore: ObservableObject {
     @Published var selectedSection: MacCompanionSection = .approvals
@@ -49,6 +73,7 @@ final class MacCompanionStore: ObservableObject {
     // Local Pairing State
     @Published var isLinked = false
     @Published var pairedApiURL: String?
+    @Published var pairedWebOrigin: String?
     @Published var storedConfig: StoredMacConfig?
     @Published var sseConnected = false
     @Published var hasApiSession = false
@@ -102,6 +127,8 @@ final class MacCompanionStore: ObservableObject {
     private var updaterCancellable: AnyCancellable?
     private let deviceIDBox = MacDeviceIDBox("mac-default")
     private var notificationsRequested = false
+    private var didDiscoverWebOriginForAPI: String?
+    private let discoveryRedirectDelegate = MacDiscoveryRedirectDelegate()
 
     private nonisolated static func makePinnedDelegate(
         pinStore: MacGlassgatePinStore,
@@ -133,6 +160,18 @@ final class MacCompanionStore: ObservableObject {
         MacGlassgateSessionFactory.makeHardenedSession(delegate: pinnedDelegate, requestTimeout: 120, resourceTimeout: 60 * 60 * 24)
     }()
 
+    private lazy var discoverySession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.tlsMinimumSupportedProtocolVersion = .TLSv12
+        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForResource = 6
+        return URLSession(configuration: cfg, delegate: discoveryRedirectDelegate, delegateQueue: nil)
+    }()
+
     init() {
         loadLocalConfig()
         requestNotificationAuthorizationIfBundled()
@@ -157,6 +196,11 @@ final class MacCompanionStore: ObservableObject {
 
     var friendlyServerHost: String {
         GlassgateURLs.friendlyHost(from: pairedApiURL)
+    }
+
+    var friendlyWebCockpitHost: String? {
+        guard let origin = pairedWebOrigin, !origin.isEmpty else { return nil }
+        return GlassgateURLs.friendlyHost(from: origin)
     }
 
     var isLoopbackServer: Bool {
@@ -220,6 +264,7 @@ final class MacCompanionStore: ObservableObject {
             storedConfig = cfg
             isLinked = true
             pairedApiURL = cfg.apiUrl
+            pairedWebOrigin = GlassgateURLs.normalizeWebOrigin(cfg.webOrigin, forApiURL: cfg.apiUrl)
             deviceIDBox.set(cfg.deviceId)
             if activeWorkspaceID.isEmpty {
                 activeWorkspaceID = cfg.workspaceId
@@ -243,6 +288,8 @@ final class MacCompanionStore: ObservableObject {
             storedConfig = nil
             isLinked = false
             pairedApiURL = nil
+            pairedWebOrigin = nil
+            didDiscoverWebOriginForAPI = nil
             sessionToken = nil
             hasApiSession = false
             currentPinnedTLS = nil
@@ -572,6 +619,15 @@ final class MacCompanionStore: ObservableObject {
                 method: "GET",
                 token: token
             )
+            if let serverWebOrigin = GlassgateURLs.normalizeWebOrigin(overview.webOrigin, forApiURL: apiURL) {
+                updatePairedWebOrigin(serverWebOrigin)
+                didDiscoverWebOriginForAPI = apiURL
+            } else if didDiscoverWebOriginForAPI != apiURL {
+                didDiscoverWebOriginForAPI = apiURL
+                if let discovered = await discoverWebOrigin(for: apiURL, usePinnedSession: true) {
+                    updatePairedWebOrigin(discovered)
+                }
+            }
             self.securityEpoch = overview.security.securityEpoch
             self.workspaces = overview.workspaces
             applySecurityState(overview.security)
@@ -675,6 +731,12 @@ final class MacCompanionStore: ObservableObject {
                 self.syncPopupWithApprovals(self.approvals)
                 self.lastError = nil
                 self.isSessionExpired = false
+                if didDiscoverWebOriginForAPI != apiURL {
+                    didDiscoverWebOriginForAPI = apiURL
+                    if let discovered = await discoverWebOrigin(for: apiURL, usePinnedSession: true) {
+                        updatePairedWebOrigin(discovered)
+                    }
+                }
             } catch {
                 self.isSessionExpired = (error as NSError).code == 401
                 self.lastError = describeError(error)
@@ -1258,6 +1320,7 @@ final class MacCompanionStore: ObservableObject {
                 let userDeviceId: String?
                 let workspaceId: String?
                 let workspaceName: String?
+                let webOrigin: String?
                 let fingerprint: String?
                 let sessionToken: String
             }
@@ -1282,8 +1345,13 @@ final class MacCompanionStore: ObservableObject {
             try cryptoStore.saveSessionToken(resp.sessionToken, deviceId: effectiveDeviceID)
             cryptoStore.markApprovalKeyEnrolled(deviceId: effectiveDeviceID, fingerprint: fp)
 
+            let resolvedWebOrigin = GlassgateURLs.normalizeWebOrigin(
+                resp.webOrigin ?? resolved.webOrigin,
+                forApiURL: resolved.apiURL
+            )
             let cfg = StoredMacConfig(
                 apiUrl: resolved.apiURL,
+                webOrigin: resolvedWebOrigin,
                 workspaceId: resp.workspaceId ?? "",
                 workspaceName: resp.workspaceName,
                 deviceId: effectiveDeviceID,
@@ -1304,6 +1372,7 @@ final class MacCompanionStore: ObservableObject {
             pairingInput = ""
             pairingError = nil
             showRelinkSheet = false
+            didDiscoverWebOriginForAPI = nil
             statusNotice = "Linked to \(GlassgateURLs.friendlyHost(from: resolved.apiURL))"
             stopLiveStream()
             loadLocalConfig()
@@ -1355,6 +1424,8 @@ final class MacCompanionStore: ObservableObject {
         storedConfig = nil
         isLinked = false
         pairedApiURL = nil
+        pairedWebOrigin = nil
+        didDiscoverWebOriginForAPI = nil
         sessionToken = nil
         hasApiSession = false
         hasApprovalKeyEnrolled = false
@@ -1378,13 +1449,89 @@ final class MacCompanionStore: ObservableObject {
         isSessionExpired = false
     }
 
+    private func updatePairedWebOrigin(_ raw: String?) {
+        guard let normalized = GlassgateURLs.normalizeWebOrigin(raw, forApiURL: pairedApiURL) else { return }
+        if pairedWebOrigin != normalized {
+            pairedWebOrigin = normalized
+        }
+        if var cfg = storedConfig, cfg.webOrigin != normalized {
+            cfg.webOrigin = normalized
+            storedConfig = cfg
+            try? cryptoStore.saveMacConfig(cfg, to: glassgateDir)
+        }
+    }
+
+    /// Queries the API server for its canonical Web Cockpit origin (`GLASSGATE_WEB_ORIGIN`):
+    /// 1) `GET /v1/auth/public-config` (`webOrigin`, supported on all updated servers including local dev)
+    /// 2) `GET /.well-known/oauth-client.json` (`client_uri`, already supported on deployed HTTPS servers)
+    private func discoverWebOrigin(for rawApiURL: String, usePinnedSession: Bool) async -> String? {
+        let base = GlassgateURLs.normalizeServerURL(rawApiURL)
+        guard !base.isEmpty, let parsed = URL(string: base) else { return nil }
+        if parsed.scheme?.lowercased() == "http", !MacGlassgateSPKI.isLoopbackHost(parsed.host) {
+            return nil
+        }
+        let session = usePinnedSession ? apiSession : discoverySession
+
+        if let pubURL = URL(string: base + "/v1/auth/public-config") {
+            var req = URLRequest(url: pubURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+            req.httpMethod = "GET"
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(MacPublicServerConfigResp.self, from: data),
+               let origin = GlassgateURLs.normalizeWebOrigin(decoded.webOrigin, forApiURL: base) {
+                return origin
+            }
+        }
+
+        if let cimdURL = URL(string: base + "/.well-known/oauth-client.json") {
+            var req = URLRequest(url: cimdURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+            req.httpMethod = "GET"
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(MacOAuthClientMetadataResp.self, from: data),
+               let origin = GlassgateURLs.normalizeWebOrigin(decoded.client_uri, forApiURL: base) {
+                return origin
+            }
+        }
+
+        return nil
+    }
+
     func openWebCockpit(path: String = "", customApiURL: String? = nil) {
         let candidate = customApiURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetAPI = (candidate?.isEmpty == false ? candidate : nil)
             ?? pairedApiURL
             ?? (serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : serverURLInput)
-        if let url = GlassgateURLs.webCockpitURL(from: targetAPI, path: path) {
+
+        guard let targetAPI, !targetAPI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if let url = GlassgateURLs.webCockpitURL(from: nil, webOrigin: nil, path: path) {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+
+        let normalizedTarget = GlassgateURLs.normalizeServerURL(targetAPI)
+        let normalizedPaired = pairedApiURL.map(GlassgateURLs.normalizeServerURL)
+        let isPairedTarget = (normalizedPaired != nil && normalizedTarget.lowercased() == normalizedPaired?.lowercased())
+
+        if isPairedTarget, let knownOrigin = pairedWebOrigin,
+           let url = GlassgateURLs.webCockpitURL(from: normalizedTarget, webOrigin: knownOrigin, path: path) {
             NSWorkspace.shared.open(url)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            let discovered = await self.discoverWebOrigin(for: normalizedTarget, usePinnedSession: isPairedTarget)
+            if isPairedTarget, let discovered {
+                self.updatePairedWebOrigin(discovered)
+                self.didDiscoverWebOriginForAPI = self.pairedApiURL
+            }
+            if let url = GlassgateURLs.webCockpitURL(from: normalizedTarget, webOrigin: discovered, path: path) {
+                NSWorkspace.shared.open(url)
+            }
         }
     }
 

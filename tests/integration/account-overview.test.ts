@@ -16,7 +16,7 @@ describe('Global Account Overview, Cross-Space Activity & Approvals (RLS Isolate
     pool = createPgPool(TEST_DB_URL);
     await runMigrations(pool);
     await seedSyntheticDemo(pool);
-    const { app } = await buildApp({ pool, allowDevAuth: true });
+    const { app } = await buildApp({ pool, allowDevAuth: true, webOrigin: 'https://app.example.com' });
     baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
     closeApp = async () => {
       await app.close();
@@ -136,12 +136,14 @@ describe('Global Account Overview, Cross-Space Activity & Approvals (RLS Isolate
     expect(ovRes.status).toBe(200);
     const ov = (await ovRes.json()) as {
       activeWorkspaceId: string | null;
+      webOrigin: string;
       workspaces: Array<{ id: string; name: string; pendingApprovalsCount: number; profilesCount: number }>;
       harnesses: Array<{ name: string; bindings: Array<{ workspace_id: string }> }>;
       approvals: Array<{ workspace_id: string; workspace_name: string }>;
       receipts: Array<{ workspace_id: string; workspace_name: string; plain_summary: string }>;
     };
 
+    expect(ov.webOrigin).toBe('https://app.example.com');
     expect(ov.workspaces.map((w) => w.id)).toEqual([wsWork.id, wsPersonal.id]);
     expect(ov.workspaces.find((w) => w.id === wsWork.id)?.pendingApprovalsCount).toBe(1);
     expect(ov.workspaces.find((w) => w.id === wsWork.id)?.profilesCount).toBeGreaterThanOrEqual(2);

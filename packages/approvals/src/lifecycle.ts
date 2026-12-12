@@ -1020,15 +1020,21 @@ export async function applyApprovalGrantRule(
 
     if (params.grantPolicy.targetKind === 'memory_vault') {
       nextSet.add('memory:read');
-    } else if (params.grantPolicy.category === 'access_request_write' && provider) {
+    } else if (params.grantPolicy.category === 'access_request_write' && (provider || connectionId)) {
       if (!nextSet.has('mcp:tools')) nextSet.add('mcp:tools');
-      for (const c of connRes.rows.filter((x) => x.provider === provider)) {
+      const matchingConns = connectionId
+        ? connRes.rows.filter((x) => x.id === connectionId)
+        : connRes.rows.filter((x) => x.provider === provider);
+      for (const c of matchingConns) {
         nextSet.delete(`conn:${c.id}:off`);
         nextSet.delete(`conn:${c.id}:read`);
+        nextSet.delete(`conn:${c.id}:ask`);
         nextSet.add(`conn:${c.id}:write`);
       }
-      nextSet.delete(`app:${provider}:off`);
-      nextSet.delete(`app:${provider}:read`);
+      if (provider && !connectionId) {
+        nextSet.delete(`app:${provider}:off`);
+        nextSet.delete(`app:${provider}:read`);
+      }
     } else if (params.grantPolicy.category === 'write_mutation' && (provider || connectionId)) {
       if (!nextSet.has('mcp:tools')) nextSet.add('mcp:tools');
       const matchingConns = connectionId
@@ -1054,13 +1060,20 @@ export async function applyApprovalGrantRule(
         ? connRes.rows.filter((c) => c.id === connectionId)
         : connRes.rows.filter((c) => c.provider === provider);
       for (const c of matchingConns) {
-        if (nextSet.has(`conn:${c.id}:off`) || nextSet.has(`conn:${c.id}:ask`)) {
+        const hasConnDisableOrAsk = nextSet.has(`conn:${c.id}:off`) || nextSet.has(`conn:${c.id}:ask`);
+        const hasLegacyProviderRestrict =
+          Boolean(connectionId) &&
+          (nextSet.has(`app:${c.provider}:off`) || nextSet.has(`app:${c.provider}:ask`)) &&
+          !nextSet.has(`conn:${c.id}:read`) &&
+          !nextSet.has(`conn:${c.id}:write`) &&
+          !nextSet.has(`conn:${c.id}:allow`);
+        if (hasConnDisableOrAsk || hasLegacyProviderRestrict) {
           nextSet.delete(`conn:${c.id}:off`);
           nextSet.delete(`conn:${c.id}:ask`);
           nextSet.add(`conn:${c.id}:read`);
         }
       }
-      if (provider) {
+      if (provider && !connectionId) {
         if (nextSet.has(`app:${provider}:off`) || nextSet.has(`app:${provider}:ask`)) {
           nextSet.delete(`app:${provider}:off`);
           nextSet.delete(`app:${provider}:ask`);
@@ -1097,6 +1110,18 @@ export async function applyApprovalGrantRule(
        WHERE id = $1 AND workspace_id = $2`,
       [profileId, params.workspaceId, nextPreset, JSON.stringify(nextScopes)],
     );
+    const validConnIds = new Set(connRes.rows.map((c) => c.id));
+    for (const s of nextScopes) {
+      const m = /^conn:([0-9a-fA-F-]{36}):(off|read|write|ask|allow)$/.exec(s);
+      if (!m || !validConnIds.has(m[1]!)) continue;
+      await client.query(
+        `INSERT INTO profile_account_grants (workspace_id, profile_id, connection_id, access_mode, updated_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (workspace_id, profile_id, connection_id)
+         DO UPDATE SET access_mode = EXCLUDED.access_mode, updated_at = now()`,
+        [params.workspaceId, profileId, m[1]!, m[2]!],
+      );
+    }
     await client.query(
       `UPDATE agents
        SET preset = $3, allowed_scopes = $4::jsonb
