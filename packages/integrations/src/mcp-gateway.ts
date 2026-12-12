@@ -53,6 +53,20 @@ export interface FederatedMcpPrompt {
 export const MCP_PROTOCOL_2025_11 = '2025-11-25';
 export const MCP_PROTOCOL_2026 = '2026-07-28';
 
+/** Default upstream timeout for federated MCP tool invocations (3 min — supports long-running tools like deep research). */
+export const DEFAULT_MCP_TOOL_TIMEOUT_MS = 180_000;
+export const MIN_MCP_TOOL_TIMEOUT_MS = 5_000;
+export const MAX_MCP_TOOL_TIMEOUT_MS = 600_000;
+/** Cap initialize/discovery handshakes so unreachable upstream MCP servers fail fast. */
+export const DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+export function parseMcpToolTimeoutMs(raw?: string | number | null): number {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_MCP_TOOL_TIMEOUT_MS;
+  const parsed = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MCP_TOOL_TIMEOUT_MS;
+  return Math.min(MAX_MCP_TOOL_TIMEOUT_MS, Math.max(MIN_MCP_TOOL_TIMEOUT_MS, Math.floor(parsed)));
+}
+
 export function isGoogleWorkspaceMcpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -224,13 +238,14 @@ export function httpRequest(
       headers['Content-Length'] = String(Buffer.byteLength(options.body));
     }
 
+    const timeoutMs = options.timeoutMs ?? 12_000;
     const req = lib.request(
       u,
       {
         method: options.method ?? 'GET',
         headers,
         family: 4,
-        timeout: options.timeoutMs ?? 12_000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -259,7 +274,7 @@ export function httpRequest(
     );
 
     req.on('timeout', () => {
-      req.destroy(new Error(`Upstream request timed out (${u.host})`));
+      req.destroy(new Error(`Upstream request timed out after ${timeoutMs}ms (${u.host})`));
     });
     req.on('error', reject);
     if (options.body !== undefined) {
@@ -1626,13 +1641,22 @@ export async function invokeFederatedMcpTool(
   elicitationContinuation?: McpElicitationContinuation,
 ): Promise<McpToolCallResult> {
   const startedAt = Date.now();
+  const toolTimeoutMs = gateway.timeoutMs ?? DEFAULT_MCP_TOOL_TIMEOUT_MS;
+  const handshakeGateway: McpGatewayConfig = {
+    ...gateway,
+    timeoutMs: Math.min(toolTimeoutMs, DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS),
+  };
+  const callGateway: McpGatewayConfig = {
+    ...gateway,
+    timeoutMs: toolTimeoutMs,
+  };
   try {
     let use2026 = shouldUseStateless2026(gateway);
     let sessionId: string | undefined;
     let negotiatedProtocolVersion: string | undefined = use2026 ? MCP_PROTOCOL_2026 : gateway.protocolVersion;
     if (!use2026) {
       try {
-        const initSession = await initializeMcpSession(gateway, traceId);
+        const initSession = await initializeMcpSession(handshakeGateway, traceId);
         use2026 = initSession.use2026;
         sessionId = initSession.sessionId;
         negotiatedProtocolVersion = initSession.protocolVersion ?? negotiatedProtocolVersion;
@@ -1656,7 +1680,7 @@ export async function invokeFederatedMcpTool(
     }
 
     const callRes = await postJsonRpc(
-      gateway,
+      callGateway,
       'tools/call',
       callParams,
       traceId,

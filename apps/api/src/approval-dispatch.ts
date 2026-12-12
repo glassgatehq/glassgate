@@ -401,10 +401,11 @@ export async function dispatchApprovedInvocation(params: {
           operationDigest: row.operation_digest,
           traceId,
           allowInsecureLocal: config.allowLocalMcp,
+          timeoutMs: config.mcpToolTimeoutMs,
           ...(protocolVersion ? { protocolVersion } : {}),
           ...(elicitationContinuation ? { elicitationContinuation } : {}),
         },
-        signal: AbortSignal.timeout(25_000),
+        timeoutMs: config.mcpToolTimeoutMs + 10_000,
       });
 
       if (!execRes.ok) {

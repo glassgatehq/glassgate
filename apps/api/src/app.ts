@@ -36,6 +36,7 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
 
   const app = Fastify({
     trustProxy: config.trustProxy,
+    requestTimeout: Math.max(300_000, config.mcpToolTimeoutMs + 30_000),
     logger: {
       level: process.env.LOG_LEVEL ?? 'info',
       redact: [
