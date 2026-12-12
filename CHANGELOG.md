@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-12
+
 ### Security
 - **Self-Hosted & Edge Hardening (`apps/api`, `apps/web`, `compose.yaml`, `compose.traefik.yaml`, `compose.tunnel.yaml`, `infra/deploy/`, `scripts/`):**
   - Added [`compose.tunnel.yaml`](./compose.tunnel.yaml) for zero-open-port Cloudflare Tunnel ingress (no `/var/run/docker.sock` and `ports: !reset []` for zero-downtime `docker rollout`) and updated `infra/deploy/deploy-zero-downtime.sh` and `infra/deploy/auto-update.sh` to auto-select `tunnel` mode when `CLOUDFLARE_TUNNEL_TOKEN` is configured (`GLASSGATE_EDGE_MODE=tunnel|traefik`).
@@ -14,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Hardened Cloudflare Turnstile verification (`apps/api/src/turnstile.ts`, `auth-routes.ts`) to fail closed on missing/mismatched `action` and verify `data.hostname` against `GLASSGATE_WEB_ORIGIN`.
   - Added opt-in `GLASSGATE_TRUST_CF_CONNECTING_IP` support (`apps/api/src/config.ts`, `app.ts`) for per-client rate limiting and Turnstile `remoteip` behind origin-locked Cloudflare proxies (default `false` to prevent spoofing).
   - Filtered build-time loopback URLs (such as `http://localhost:4000`) out of production `Content-Security-Policy` `connect-src` directives in `apps/web/src/proxy.ts`.
+
 ### Added
 - **Multi-Account Connected Apps & Per-Account Profile Access (`@glassgate/database`, `apps/api`, `@glassgate/approvals`, `@glassgate/policy`, `apps/web`):**
   - Added additive migration `0031_connected_apps_and_account_grants.sql` introducing `connected_apps` (`UNIQUE (workspace_id, app_key)`), `connections.app_id`, and `profile_account_grants` with `FORCE ROW LEVEL SECURITY` and least-privilege role grants, keeping `permission_profiles.allowed_scopes` synchronized for full backward compatibility.
@@ -30,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade Notes
 - **Forward-only database migration (`0031_connected_apps_and_account_grants.sql`):** Adds `connected_apps`, nullable `connections.app_id`, and `profile_account_grants`, and backfills existing connections and profile scopes cleanly. Docker Compose runs `migrate` automatically on startup; take an encrypted backup (`scripts/backup-restore.sh`) before upgrading.
+- **Backward compatible:** Existing `.env` files, macOS, iOS, Web, and MCP clients continue working without modification. Existing self-hosted deployments can optionally add dedicated `GLASSGATE_DB_{APP,EXECUTOR,WORKER}_PASSWORD` values (keeping `POSTGRES_PASSWORD` unchanged) and, when origin ingress is locked to Cloudflare (`compose.tunnel.yaml` or Cloudflare IP allowlist), set `GLASSGATE_TRUST_CF_CONNECTING_IP=true`.
 
 ## [0.3.0] - 2026-12-12
 
