@@ -6,6 +6,7 @@ struct ApprovalsInboxView: View {
     @State private var boxFilter: InboxFilter = .pending
     @State private var selectedDetailItem: ApprovalItem?
     @State private var selectedFlaggedTool: FirewallFlaggedTool?
+    @State private var selectedMemorySuggestion: MemorySuggestionItem?
 
     enum InboxFilter: String, CaseIterable, Identifiable {
         case pending = "Waiting"
@@ -20,6 +21,21 @@ struct ApprovalsInboxView: View {
 
     private var filteredFlaggedTools: [FirewallFlaggedTool] {
         client.unlinkedFlaggedToolsForReview
+    }
+
+    private var filteredMemorySuggestions: [MemorySuggestionItem] {
+        client.pendingMemorySuggestions
+    }
+
+    private var bulkConfirmableMemoryWorkspaceID: String? {
+        let items = filteredMemorySuggestions
+        guard items.count > 1, !items.contains(where: \.contains_secret_warning) else { return nil }
+        let wsIDs = Set(items.compactMap { $0.workspace_id ?? (client.activeProfile.workspaceID.isEmpty ? nil : client.activeProfile.workspaceID) })
+        guard wsIDs.count == 1, let onlyWS = wsIDs.first else { return nil }
+        if let ws = client.workspaces.first(where: { $0.id == onlyWS }), !ws.isOwner {
+            return nil
+        }
+        return onlyWS
     }
 
     private var filteredHistory: [ApprovalItem] {
@@ -171,13 +187,52 @@ struct ApprovalsInboxView: View {
                         }
                     }
 
-                    if filteredPending.isEmpty && filteredFlaggedTools.isEmpty {
+                    if !filteredMemorySuggestions.isEmpty {
+                        Section {
+                            ForEach(filteredMemorySuggestions) { suggestion in
+                                MemorySuggestionRow(
+                                    item: suggestion,
+                                    client: client,
+                                    onInspect: { selectedMemorySuggestion = suggestion }
+                                )
+                            }
+                        } header: {
+                            HStack {
+                                Text("Memory Suggestions (\(filteredMemorySuggestions.count))")
+                                Spacer()
+                                if let wsID = bulkConfirmableMemoryWorkspaceID {
+                                    Button("Save All") {
+                                        Task { await client.confirmAllMemorySuggestions(workspaceID: wsID, decision: "confirmed") }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .textCase(nil)
+                                }
+                            }
+                        } footer: {
+                            Text("Review suggested notes before saving them to your Memory Vault. Tap a suggestion to inspect the full text.")
+                        }
+                    }
+
+                    if filteredPending.isEmpty && filteredFlaggedTools.isEmpty && filteredMemorySuggestions.isEmpty {
                         Section {
                             ContentUnavailableView {
                                 Label("All Clear", systemImage: "checkmark.shield.fill")
                                     .foregroundStyle(.green)
                             } description: {
-                                Text("When an AI asks to make a change, it appears here.")
+                                Text(
+                                    client.isDemoMode
+                                        ? "You reviewed all sample requests. Add another sample request or reset Demo Mode to keep exploring."
+                                        : "When an AI asks to make a change, it appears here."
+                                )
+                            } actions: {
+                                if client.isDemoMode {
+                                    Button {
+                                        client.addDemoSampleApproval()
+                                    } label: {
+                                        Label("Add Sample Request", systemImage: "plus.circle.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 20)
@@ -254,8 +309,43 @@ struct ApprovalsInboxView: View {
                     LiveStatusIndicator(
                         isLockedDown: client.security.lockedDown,
                         isConnected: client.sseConnected,
-                        isConnecting: client.sseConnecting
+                        isConnecting: client.sseConnecting,
+                        isDemoMode: client.isDemoMode
                     )
+                }
+
+                if client.isDemoMode {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button {
+                                client.addDemoSampleApproval()
+                            } label: {
+                                Label("Add Sample Request", systemImage: "plus.circle")
+                            }
+
+                            Button {
+                                client.resetDemoMode()
+                            } label: {
+                                Label("Reset Demo Data", systemImage: "arrow.counterclockwise")
+                            }
+
+                            Button {
+                                onRequestRepair()
+                            } label: {
+                                Label("Pair Real Server", systemImage: "qrcode.viewfinder")
+                            }
+
+                            Divider()
+
+                            Button(role: .destructive) {
+                                client.exitDemoMode()
+                            } label: {
+                                Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                        } label: {
+                            Label("Demo Options", systemImage: "ellipsis.circle")
+                        }
+                    }
                 }
             }
             .refreshable {
@@ -270,6 +360,245 @@ struct ApprovalsInboxView: View {
                 FlaggedToolReviewSheet(client: client, tool: tool)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $selectedMemorySuggestion) { suggestion in
+                MemorySuggestionDetailSheet(client: client, item: suggestion)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+        }
+    }
+}
+
+private struct MemorySuggestionRow: View {
+    let item: MemorySuggestionItem
+    @ObservedObject var client: GlassgateClient
+    let onInspect: () -> Void
+
+    private var isSpaceOwner: Bool {
+        guard let wsId = item.workspace_id,
+              let ws = client.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
+    private var isBusy: Bool {
+        client.busyMemoryIDs.contains(item.id)
+    }
+
+    private var contextLine: String {
+        var parts = [item.sourceAgentName, item.displayVaultName]
+        if client.workspaces.count > 1, let ws = item.workspace_name, !ws.isEmpty {
+            parts.append(ws)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onInspect) {
+                HStack(alignment: .top, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.12))
+                        Image(systemName: item.isMemoryBankDoc ? "doc.text.fill" : "brain.head.profile")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.tint)
+                    }
+                    .frame(width: 36, height: 36)
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if item.contains_secret_warning {
+                                StatusTag(text: "Secret?", color: .orange, systemImage: "exclamationmark.triangle.fill")
+                            } else {
+                                StatusTag(text: item.isMemoryBankDoc ? "Doc" : "Memory", color: .accentColor)
+                            }
+                        }
+
+                        Text(item.content)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+
+                        HStack(spacing: 4) {
+                            Text(contextLine)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Shows full memory suggestion details")
+
+            if isSpaceOwner {
+                HStack(spacing: 10) {
+                    Button(role: .destructive) {
+                        Task { await client.confirmMemorySuggestion(item, decision: "rejected") }
+                    } label: {
+                        Text("Decline")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .secondaryActionButtonStyle()
+                    .disabled(isBusy)
+
+                    Button {
+                        Task { await client.confirmMemorySuggestion(item, decision: "confirmed") }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBusy {
+                                ProgressView().controlSize(.small)
+                                Text("Saving…")
+                            } else {
+                                Image(systemName: "checkmark")
+                                Text("Save")
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .primaryActionButtonStyle()
+                    .disabled(isBusy)
+                }
+            } else {
+                Text("Only a Space owner can approve or decline memory suggestions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if isSpaceOwner {
+                Button(role: .destructive) {
+                    Task { await client.confirmMemorySuggestion(item, decision: "rejected") }
+                } label: {
+                    Label("Decline", systemImage: "xmark")
+                }
+                .disabled(isBusy)
+            }
+        }
+    }
+}
+
+private struct MemorySuggestionDetailSheet: View {
+    @ObservedObject var client: GlassgateClient
+    let item: MemorySuggestionItem
+    @Environment(\.dismiss) private var dismiss
+
+    private var isSpaceOwner: Bool {
+        guard let wsId = item.workspace_id,
+              let ws = client.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
+    private var isBusy: Bool {
+        client.busyMemoryIDs.contains(item.id)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if item.contains_secret_warning {
+                    Section {
+                        Label {
+                            Text("This suggestion looks like it may contain a password, API key, or private key. Decline it instead of storing secrets in Memory.")
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section("Suggested Memory") {
+                    Text(item.title)
+                        .font(.headline)
+                    Text(item.content)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if isSpaceOwner {
+                    Section {
+                        HStack(spacing: 12) {
+                            Button(role: .destructive) {
+                                Task {
+                                    await client.confirmMemorySuggestion(item, decision: "rejected")
+                                    dismiss()
+                                }
+                            } label: {
+                                Text("Decline")
+                                    .font(.body.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .secondaryActionButtonStyle()
+                            .disabled(isBusy)
+
+                            Button {
+                                Task {
+                                    await client.confirmMemorySuggestion(item, decision: "confirmed")
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if isBusy {
+                                        ProgressView().controlSize(.small)
+                                        Text("Saving…")
+                                    } else {
+                                        Image(systemName: "checkmark")
+                                        Text("Save to Memory")
+                                    }
+                                }
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .primaryActionButtonStyle()
+                            .disabled(isBusy)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Details") {
+                    AdaptiveFactRow(label: "Suggested by", value: item.sourceAgentName)
+                    AdaptiveFactRow(label: "Memory Vault", value: item.displayVaultName)
+                    if let wsName = item.workspace_name, !wsName.isEmpty {
+                        AdaptiveFactRow(label: "Space", value: wsName)
+                    }
+                    AdaptiveFactRow(label: "Scope", value: item.scope)
+                    AdaptiveFactRow(label: "Category", value: item.category)
+                    if !item.created_at.isEmpty {
+                        AdaptiveFactRow(label: "Suggested", value: GlassDateFormatter.relative(item.created_at))
+                    }
+                }
+            }
+            .navigationTitle("Memory Suggestion")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
     }

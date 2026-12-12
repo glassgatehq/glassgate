@@ -2,7 +2,7 @@
 
 This document defines Glassgate's trust boundaries, threat actors, concrete technical controls, and residual risks across the control plane, isolated executor, semantic tool firewall, database, and companion apps.
 
-> **Audit status:** Glassgate `v0.1.x` is an open-source alpha. Controls listed here reflect actual implemented behavior verified by automated tests (`tests/security/`, `tests/integration/`, `packages/*/test/`). Glassgate has not yet undergone an independent third-party penetration test or compliance certification.
+> **Audit status:** Glassgate is currently an open-source alpha. Controls listed here reflect actual implemented behavior verified by automated tests (`tests/security/`, `tests/integration/`, `packages/*/test/`). Glassgate has not yet undergone an independent third-party penetration test or compliance certification.
 
 ---
 

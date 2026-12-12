@@ -2,7 +2,7 @@
 
 This roadmap separates what is shipped today from what is planned next and what remains exploratory. Items under **Next** and **Exploratory** are directional priorities, not delivery-date commitments.
 
-## Shipped (`v0.1` Open-Source Alpha)
+## Shipped (Open-Source Alpha)
 
 - **Control Plane & MCP Gateway (`apps/api`, `apps/executor`, `apps/worker`):**
   - Streamable HTTP `/mcp` gateway (router mode & direct mode) with OAuth 2.1 + PKCE and Dynamic Client Registration

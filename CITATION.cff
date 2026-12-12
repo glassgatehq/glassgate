@@ -7,8 +7,8 @@ authors:
     given-names: Markus
 repository-code: "https://github.com/glassgatehq/glassgate"
 license: AGPL-3.0-only
-version: "0.2.0"
-date-released: "2026-12-11"
+version: "0.3.0"
+date-released: "2026-12-12"
 abstract: >-
   Independent open-source control plane for AI clients and agents providing
   shared MCP application connectivity, portable scoped memory, deterministic

@@ -13,52 +13,122 @@ function ipv4ToInt(ip: string): number {
   return (((parts[0]! << 24) >>> 0) + ((parts[1]! << 16) >>> 0) + ((parts[2]! << 8) >>> 0) + parts[3]!) >>> 0;
 }
 
-export function isBlockedIp(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase();
-  if (net.isIPv4(ip)) {
-    const n = ipv4ToInt(ip);
-    const inRange = (cidrBase: string, bits: number) => {
-      const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-      return (n & mask) === (ipv4ToInt(cidrBase) & mask);
-    };
-    return (
-      inRange('0.0.0.0', 8) ||
-      inRange('10.0.0.0', 8) ||
-      inRange('100.64.0.0', 10) ||
-      inRange('127.0.0.0', 8) ||
-      inRange('169.254.0.0', 16) ||
-      inRange('172.16.0.0', 12) ||
-      inRange('192.0.0.0', 24) ||
-      inRange('192.168.0.0', 16) ||
-      inRange('198.18.0.0', 15) ||
-      inRange('224.0.0.0', 4) ||
-      inRange('240.0.0.0', 4)
-    );
+function isBlockedIpv4(ip: string): boolean {
+  if (!net.isIPv4(ip)) return true;
+  const n = ipv4ToInt(ip);
+  const inRange = (cidrBase: string, bits: number) => {
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return (n & mask) === (ipv4ToInt(cidrBase) & mask);
+  };
+  return (
+    inRange('0.0.0.0', 8) ||
+    inRange('10.0.0.0', 8) ||
+    inRange('100.64.0.0', 10) ||
+    inRange('127.0.0.0', 8) ||
+    inRange('169.254.0.0', 16) ||
+    inRange('172.16.0.0', 12) ||
+    inRange('192.0.0.0', 24) ||
+    inRange('192.0.2.0', 24) ||
+    inRange('192.168.0.0', 16) ||
+    inRange('198.18.0.0', 15) ||
+    inRange('198.51.100.0', 24) ||
+    inRange('203.0.113.0', 24) ||
+    inRange('224.0.0.0', 4) ||
+    inRange('240.0.0.0', 4)
+  );
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  let addr = raw;
+  // Convert embedded trailing IPv4 (e.g. ::ffff:127.0.0.1 or 64:ff9b::169.254.169.254)
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4Part = addr.slice(lastColon + 1);
+    if (!net.isIPv4(v4Part)) return null;
+    const octets = v4Part.split('.').map(Number);
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
-  if (net.isIPv6(ip)) {
-    if (ip === '::' || ip === '::1') return true;
-    // IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-    if (ip.startsWith('::ffff:')) {
-      const rest = ip.slice(7);
-      if (net.isIPv4(rest)) return isBlockedIp(rest);
-      // Hex form e.g. 7f00:1 or a9fe:a9fe
-      const hexParts = rest.split(':');
-      if (hexParts.length === 2) {
-        const hi = parseInt(hexParts[0]!, 16);
-        const lo = parseInt(hexParts[1]!, 16);
-        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-          const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-          return isBlockedIp(v4);
-        }
-      }
-      return true;
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(parseInt(tok, 16));
     }
-    // Unique local fc00::/7 (fc.. or fd..) and link-local fe80::/10
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
-    if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-      return true;
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const groups = parsePart(halves[0]!);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parsePart(halves[0]!);
+  const right = parsePart(halves[1]!);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const missing = 8 - left.length - right.length;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function twoGroupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+export function isBlockedIp(rawIp: string): boolean {
+  const trimmed = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!trimmed) return true;
+  // Any scoped IPv6 address carrying an interface zone identifier (%eth0, %lo0) is local/non-public
+  if (trimmed.includes('%')) return true;
+
+  if (net.isIPv4(trimmed)) {
+    return isBlockedIpv4(trimmed);
+  }
+  if (net.isIPv6(trimmed)) {
+    const g = parseIpv6Groups(trimmed);
+    if (!g) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number];
+
+    // ::/96 (includes :: unspecified, ::1 loopback, and deprecated IPv4-compatible ::a.b.c.d)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+    // ::ffff:0:0/96 (IPv4-mapped IPv6, both compressed and uncompressed forms)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+      return isBlockedIpv4(twoGroupsToIpv4(g6, g7));
     }
-    if (ip.startsWith('ff')) return true; // multicast
+    // ::ffff:0:0:0/96 (RFC 2765 IPv4-translated)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
+    // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix -> check embedded IPv4)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isBlockedIpv4(twoGroupsToIpv4(g6, g7));
+    }
+    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
+    // 100::/64 (RFC 6666 discard-only)
+    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+    // 2001::/32 (Teredo tunneling)
+    if (g0 === 0x2001 && g1 === 0x0000) return true;
+    // 2001:2::/48 (RFC 5180 benchmarking)
+    if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return true;
+    // 2001:db8::/32 (RFC 3849 documentation)
+    if (g0 === 0x2001 && g1 === 0x0db8) return true;
+    // 2002::/16 (RFC 3056 / RFC 7526 deprecated 6to4 IPv4-embedding)
+    if (g0 === 0x2002) return true;
+    // fc00::/7 (Unique Local Address)
+    if ((g0 & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (Link-Local)
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // fec0::/10 (Deprecated Site-Local)
+    if ((g0 & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (Multicast)
+    if ((g0 & 0xff00) === 0xff00) return true;
+
     return false;
   }
   return true;
@@ -82,7 +152,7 @@ export async function validateOutboundUrl(
     throw new SsrfBlockedError('URL credentials are not allowed');
   }
 
-  const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
     throw new SsrfBlockedError(`Blocked internal hostname: ${hostname}`);
   }

@@ -83,11 +83,13 @@ export function registerFirewallRoutes(
       });
     }
 
-    // Probe local ONNX sidecar once
+    // Probe local ONNX sidecar once (in hosted mode, never probe tenant-stored sidecar URLs)
     const firstCfg = targetWorkspaces[0]
       ? await firewallService.loadWorkspaceConfig(pool, targetWorkspaces[0].id)
       : null;
-    const probeSidecarUrl = firstCfg?.sidecarUrl ?? firewallService.baseConfig.firewallSidecarUrl ?? null;
+    const probeSidecarUrl = firewallService.baseConfig.hostedMode
+      ? (firewallService.baseConfig.firewallSidecarUrl ?? null)
+      : (firstCfg?.sidecarUrl ?? firewallService.baseConfig.firewallSidecarUrl ?? null);
     let sidecarReachable = false;
     let sidecarModel: string | null = null;
     if (probeSidecarUrl) {
@@ -349,21 +351,24 @@ export function registerFirewallRoutes(
 
     const cfg = await firewallService.loadWorkspaceConfig(pool, workspaceId);
 
-    // Probe local ONNX sidecar health honestly (500ms timeout)
+    // Probe local ONNX sidecar health honestly (500ms timeout; never probe tenant-stored URL in hostedMode)
+    const effectiveProbeSidecarUrl = firewallService.baseConfig.hostedMode
+      ? (firewallService.baseConfig.firewallSidecarUrl ?? null)
+      : cfg.sidecarUrl;
     let sidecarStatus: {
       configured: boolean;
       reachable: boolean;
       injectionModel: string | null;
       deciderLoaded: boolean;
     } = {
-      configured: Boolean(cfg.sidecarUrl),
+      configured: Boolean(effectiveProbeSidecarUrl),
       reachable: false,
       injectionModel: null,
       deciderLoaded: false,
     };
-    if (cfg.sidecarUrl) {
+    if (effectiveProbeSidecarUrl) {
       try {
-        const healthUrl = `${cfg.sidecarUrl.replace(/\/+$/, '')}/healthz`;
+        const healthUrl = `${effectiveProbeSidecarUrl.replace(/\/+$/, '')}/healthz`;
         const hRes = await fetch(healthUrl, { signal: AbortSignal.timeout(500) });
         if (hRes.ok) {
           const hJson = (await hRes.json()) as {

@@ -1,14 +1,19 @@
 import SwiftUI
 import AppKit
+import UserNotifications
 import GlassgateCore
 
 @MainActor
-final class GlassgateMacAppDelegate: NSObject, NSApplicationDelegate {
+final class GlassgateMacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     weak var store: MacCompanionStore?
     let popupController = MacApprovalPopupController()
+    var onOpenApprovals: (() -> Void)?
     private var windowCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Bundle.main.bundleIdentifier != nil {
+            UNUserNotificationCenter.current().delegate = self
+        }
         NSApplication.shared.applicationIconImage = makeAppDockIcon()
         windowCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
@@ -26,6 +31,29 @@ final class GlassgateMacAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        Task { @MainActor [weak self] in
+            await self?.store?.refreshAll()
+        }
+        completionHandler([.banner, .sound, .list])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor [weak self] in
+            self?.onOpenApprovals?()
+            await self?.store?.refreshAll()
+        }
+        completionHandler()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -52,6 +80,9 @@ struct GlassgateMenuBarApp: App {
 
     private func attachPopupIfNeeded() {
         appDelegate.store = store
+        appDelegate.onOpenApprovals = {
+            presentMainWindow(section: .approvals)
+        }
         appDelegate.popupController.attach(store: store) {
             presentMainWindow(section: .approvals)
         }
@@ -146,13 +177,21 @@ struct GlassgateMenuBarApp: App {
                 Text(store.friendlyServerHost)
             }
 
-            if !store.pendingApprovals.isEmpty {
+            if !store.pendingApprovals.isEmpty || !store.pendingMemorySuggestions.isEmpty {
                 Divider()
-                Button("Show Approval Popup") {
-                    store.showPopupForPending()
+                if !store.pendingApprovals.isEmpty {
+                    Button("Show Approval Popup") {
+                        store.showPopupForPending()
+                    }
+                    Button("Review \(store.pendingApprovalsCount) Pending Approval\(store.pendingApprovalsCount == 1 ? "" : "s")…") {
+                        presentMainWindow(section: .approvals)
+                    }
                 }
-                Button("Review \(store.pendingApprovalsCount) Pending Approval\(store.pendingApprovalsCount == 1 ? "" : "s")…") {
-                    presentMainWindow(section: .approvals)
+                if !store.pendingMemorySuggestions.isEmpty {
+                    let count = store.pendingMemorySuggestions.count
+                    Button("Review \(count) Memory Suggestion\(count == 1 ? "" : "s")…") {
+                        presentMainWindow(section: .approvals)
+                    }
                 }
             }
 
@@ -212,8 +251,8 @@ struct GlassgateMenuBarApp: App {
                 if store.isPaused {
                     Text("Paused")
                         .font(.caption2.weight(.semibold))
-                } else if store.pendingApprovalsCount > 0 {
-                    Text("\(store.pendingApprovalsCount)")
+                } else if store.totalPendingInboxCount > 0 {
+                    Text("\(store.totalPendingInboxCount)")
                         .font(.caption2.weight(.bold))
                 }
             }

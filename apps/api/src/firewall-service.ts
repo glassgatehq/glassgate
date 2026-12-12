@@ -5,6 +5,7 @@ import { hashToken } from '@glassgate/auth';
 import { withTransaction, withWorkspaceTransaction } from '@glassgate/database';
 import { getCatalogVerifiedHostsByProvider, isBlockedIp, validateOutboundUrl } from '@glassgate/integrations';
 import {
+  CLOUDFLARE_CLEF_MODELS,
   type FirewallHook,
   type FirewallOutcome,
   type FirewallProviderKind,
@@ -144,7 +145,11 @@ export class FirewallService {
 
     const hasWorkspaceByokClef = Boolean(cfg?.hasCloudflareToken && cfg?.cloudflareAccountId);
     const hasWorkspaceByokJev = Boolean(cfg?.hasTypesafeKey);
-    const effectiveCfModel = cfg?.cloudflareModel ?? this.baseConfig.cloudflareClefModel;
+    const rawCfModel = cfg?.cloudflareModel ?? this.baseConfig.cloudflareClefModel;
+    const effectiveCfModel =
+      rawCfModel && (CLOUDFLARE_CLEF_MODELS as readonly string[]).includes(rawCfModel)
+        ? rawCfModel
+        : this.baseConfig.cloudflareClefModel;
 
     const baseEngine = options?.sandboxSessions ? this.sandboxDefaultEngine : this.defaultEngine;
     if (

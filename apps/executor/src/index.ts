@@ -33,7 +33,7 @@ import {
   validateOutboundUrl,
 } from '@glassgate/integrations';
 import { TelemetryClient, resolveTelemetryConfig } from '@glassgate/telemetry';
-import { UuidSchema, getGlassgateBuildInfo } from '@glassgate/contracts';
+import { CloudflareClefModelSchema, UuidSchema, getGlassgateBuildInfo } from '@glassgate/contracts';
 
 /**
  * Hardcoded allowlist of upstream OAuth client-secret env vars mapped to their
@@ -95,8 +95,12 @@ export function buildExecutorApp(options?: {
   databaseUrl?: string;
   firewallFetchImpl?: typeof fetch;
   telemetry?: TelemetryClient;
+  allowLocalMcp?: boolean;
 }) {
   const isProduction = process.env.NODE_ENV === 'production';
+  const allowLocalMcp =
+    options?.allowLocalMcp ?? (process.env.GLASSGATE_ALLOW_LOCAL_MCP === 'true' || !isProduction);
+  const canUseInsecureLocal = (requested?: boolean) => allowLocalMcp && Boolean(requested);
   const pool = createPgPool(options?.databaseUrl);
 
   let keyring: RootKeyring | undefined;
@@ -290,9 +294,17 @@ export function buildExecutorApp(options?: {
         auth_tag: Buffer;
         allowed_hosts: string[] | null;
       }>(
-        `SELECT key_version, wrapped_dek, dek_nonce, ciphertext, data_nonce, auth_tag, allowed_hosts
-         FROM encrypted_credentials
-         WHERE credential_ref_id = $1 AND workspace_id = $2`,
+        `SELECT ec.key_version, ec.wrapped_dek, ec.dek_nonce, ec.ciphertext, ec.data_nonce, ec.auth_tag, ec.allowed_hosts
+         FROM encrypted_credentials ec
+         JOIN credential_refs cr
+           ON cr.id = ec.credential_ref_id AND cr.workspace_id = ec.workspace_id
+         JOIN connections c
+           ON c.id = cr.connection_id AND c.workspace_id = cr.workspace_id
+         WHERE ec.credential_ref_id = $1
+           AND ec.workspace_id = $2
+           AND cr.revoked_at IS NULL
+           AND c.revoked_at IS NULL
+           AND c.status <> 'revoked'`,
         [params.credentialRefId, params.workspaceId],
       );
       return res.rows[0];
@@ -357,7 +369,7 @@ export function buildExecutorApp(options?: {
               refreshPromise = (async () => {
                 const parsedUrl = new URL(p.token_endpoint!);
                 const isLocal =
-                  params.allowInsecureLocal &&
+                  canUseInsecureLocal(params.allowInsecureLocal) &&
                   parsedUrl.protocol === 'http:' &&
                   (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
                 if (!isLocal) {
@@ -868,7 +880,7 @@ export function buildExecutorApp(options?: {
       workspaceId: UuidSchema,
       provider: z.enum(['cloudflare_clef', 'typesafe_jev']),
       cloudflareAccountId: z.string().min(4).max(128).optional(),
-      cloudflareModel: z.string().min(3).max(120).optional(),
+      cloudflareModel: CloudflareClefModelSchema.optional(),
       typesafeBaseUrl: z.string().url().optional(),
       state: z.string().max(100_000),
       questions: z.array(z.object({
@@ -1063,9 +1075,10 @@ export function buildExecutorApp(options?: {
       allowInsecureLocal: z.boolean().optional(),
     }).parse(req.body);
 
+    const allowLocal = canUseInsecureLocal(body.allowInsecureLocal);
     const parsedTokenUrl = new URL(body.tokenEndpoint);
     const isLocalLoopback =
-      Boolean(body.allowInsecureLocal) &&
+      allowLocal &&
       parsedTokenUrl.protocol === 'http:' &&
       (parsedTokenUrl.hostname === '127.0.0.1' || parsedTokenUrl.hostname === 'localhost');
     if (!isLocalLoopback) {
@@ -1126,7 +1139,7 @@ export function buildExecutorApp(options?: {
           resolvedClientSecret = oauthSecretHandle.exposeForRequest({
             url: body.tokenEndpoint,
             headerName: 'authorization',
-            allowInsecureLocal: body.allowInsecureLocal,
+            allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
           });
         } catch (err) {
           if (err instanceof CredentialEndpointMismatchError) {
@@ -1156,7 +1169,7 @@ export function buildExecutorApp(options?: {
           resolvedClientSecret = envSecretHandle.exposeForRequest({
             url: body.tokenEndpoint,
             headerName: 'authorization',
-            allowInsecureLocal: body.allowInsecureLocal,
+            allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
           });
         } catch (err) {
           if (err instanceof CredentialEndpointMismatchError) {
@@ -1251,7 +1264,7 @@ export function buildExecutorApp(options?: {
           const bearer = identityHandle.exposeForRequest({
             url,
             headerName: 'authorization',
-            allowInsecureLocal: body.allowInsecureLocal,
+            allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
           });
           const res = await httpRequest(url, {
             method: 'GET',
@@ -1463,7 +1476,7 @@ export function buildExecutorApp(options?: {
         providerLabel: 'oauth_token',
         parseAccessTokenJson: true,
         forceRefresh,
-        allowInsecureLocal: body.allowInsecureLocal,
+        allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
       });
 
       if (handle) {
@@ -1490,7 +1503,7 @@ export function buildExecutorApp(options?: {
               name: body.connectionId,
               url: body.mcpUrl,
               bearerToken: handle,
-              allowInsecureLocal: body.allowInsecureLocal,
+              allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
               protocolVersion: body.protocolVersion,
             },
             body.toolName,
@@ -1640,7 +1653,7 @@ export function buildExecutorApp(options?: {
         providerLabel: 'oauth_token',
         parseAccessTokenJson: true,
         forceRefresh,
-        allowInsecureLocal: body.allowInsecureLocal,
+        allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
       });
       return discoverMcpGatewaySnapshot(
         {
@@ -1648,7 +1661,7 @@ export function buildExecutorApp(options?: {
           name: body.connectionId,
           url: body.mcpUrl,
           bearerToken: handle,
-          allowInsecureLocal: body.allowInsecureLocal,
+          allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
         },
         body.traceId,
       );
@@ -1722,7 +1735,7 @@ export function buildExecutorApp(options?: {
         providerLabel: 'oauth_token',
         parseAccessTokenJson: true,
         forceRefresh,
-        allowInsecureLocal: body.allowInsecureLocal,
+        allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
       });
       return readFederatedMcpResource(
         {
@@ -1730,7 +1743,7 @@ export function buildExecutorApp(options?: {
           name: body.connectionId,
           url: body.mcpUrl,
           bearerToken: handle,
-          allowInsecureLocal: body.allowInsecureLocal,
+          allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
           protocolVersion: body.protocolVersion,
         },
         body.uri,
@@ -1805,7 +1818,7 @@ export function buildExecutorApp(options?: {
         providerLabel: 'oauth_token',
         parseAccessTokenJson: true,
         forceRefresh,
-        allowInsecureLocal: body.allowInsecureLocal,
+        allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
       });
       return getFederatedMcpPrompt(
         {
@@ -1813,7 +1826,7 @@ export function buildExecutorApp(options?: {
           name: body.connectionId,
           url: body.mcpUrl,
           bearerToken: handle,
-          allowInsecureLocal: body.allowInsecureLocal,
+          allowInsecureLocal: canUseInsecureLocal(body.allowInsecureLocal),
           protocolVersion: body.protocolVersion,
         },
         body.promptName,

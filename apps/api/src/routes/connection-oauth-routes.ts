@@ -10,6 +10,8 @@ import { fetchExecutor, markConnectionReauthRequired } from '../executor-client.
 import {
   CONNECTOR_CATALOG,
   UpstreamUnauthorizedError,
+  assertAllowedMcpUrl,
+  assertSafeBrowserAuthorizeUrl,
   discoverMcpGatewaySnapshot,
   discoverUpstreamMcpOAuth,
   getBuiltInRestToolsForProvider,
@@ -34,6 +36,15 @@ function createPkcePair(): { verifier: string; challenge: string } {
   const verifier = crypto.randomBytes(32).toString('base64url');
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
   return { verifier, challenge };
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
 }
 
 function classifyAccessMode(tool: FederatedMcpTool): 'read' | 'write' {
@@ -389,6 +400,8 @@ export function registerConnectionOAuthRoutes(
   config: ApiConfig,
   telemetry: TelemetryClient = createNoopTelemetryClient('glassgate-api'),
 ) {
+  const isSecureCookie = config.publicUrl.startsWith('https://');
+  const CONN_OAUTH_TX_COOKIE = 'glassgate_conn_oauth_tx';
   function resolveOAuthCallbackUrl(): string {
     const pub = new URL(config.publicUrl);
     const isPrivateLan = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(pub.hostname);
@@ -924,7 +937,9 @@ export function registerConnectionOAuthRoutes(
         });
       }
 
+      const safeAuthUrl = assertSafeBrowserAuthorizeUrl(template.oauthAuthorizeUrl, allowLocal);
       const state = generateOpaqueToken('gg_upst', 24);
+      const txToken = generateOpaqueToken('gg_ctx', 24);
       const { verifier, challenge } = createPkcePair();
       const expiresAt = new Date(Date.now() + 600_000).toISOString();
       const scopes = template.oauthScopes ?? [];
@@ -932,18 +947,19 @@ export function registerConnectionOAuthRoutes(
       await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
         await client.query(
           `INSERT INTO upstream_oauth_states (
-             state_hash, workspace_id, user_id, provider, display_name, mcp_url,
+             state_hash, tx_hash, workspace_id, user_id, provider, display_name, mcp_url,
              authorization_endpoint, token_endpoint, client_id, oauth_app_id,
              target_connection_id, code_verifier, redirect_uri, scopes, expires_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15)`,
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16)`,
           [
             hashToken(state),
+            hashToken(txToken),
             body.workspaceId,
             human.userId,
             effectiveProvider,
             displayName,
             mcpUrl ?? template.oauthAuthorizeUrl,
-            template.oauthAuthorizeUrl,
+            safeAuthUrl.toString(),
             template.oauthTokenUrl,
             clientId,
             oauthAppIdForState,
@@ -956,7 +972,15 @@ export function registerConnectionOAuthRoutes(
         );
       }, { role: 'glassgate_app' });
 
-      const authUrl = new URL(template.oauthAuthorizeUrl);
+      reply.setCookie(CONN_OAUTH_TX_COOKIE, txToken, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: isSecureCookie,
+        path: '/v1/connections/oauth',
+        maxAge: 600,
+      });
+
+      const authUrl = new URL(safeAuthUrl.toString());
       authUrl.searchParams.set('response_type', 'code');
       authUrl.searchParams.set('client_id', clientId);
       authUrl.searchParams.set('redirect_uri', callbackUrl);
@@ -1184,27 +1208,45 @@ export function registerConnectionOAuthRoutes(
       }
     }
 
+    let safeAuthorizationUrl: URL;
+    let safeTokenUrl: URL;
+    try {
+      safeAuthorizationUrl = assertSafeBrowserAuthorizeUrl(discovery.authorizationEndpoint, allowLocal);
+      safeTokenUrl = await assertAllowedMcpUrl(discovery.tokenEndpoint, allowLocal);
+    } catch (err) {
+      return reply.code(400).send({
+        code: 'INVALID_OAUTH_ENDPOINT',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Upstream MCP server advertised an invalid or unsafe OAuth endpoint.',
+        requestId: req.id,
+      });
+    }
+
     const state = generateOpaqueToken('gg_upst', 24);
+    const txToken = generateOpaqueToken('gg_ctx', 24);
     const { verifier, challenge } = createPkcePair();
     const expiresAt = new Date(Date.now() + 600_000).toISOString();
 
     await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
       await client.query(
         `INSERT INTO upstream_oauth_states (
-           state_hash, workspace_id, user_id, provider, display_name, mcp_url,
+           state_hash, tx_hash, workspace_id, user_id, provider, display_name, mcp_url,
            authorization_endpoint, token_endpoint, client_id, oauth_app_id,
            target_connection_id, code_verifier, redirect_uri, scopes,
            resource, token_endpoint_auth_method, expires_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17)`,
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18)`,
         [
           hashToken(state),
+          hashToken(txToken),
           body.workspaceId,
           human.userId,
           effectiveProvider,
           displayName,
           mcpUrl,
-          discovery.authorizationEndpoint!,
-          discovery.tokenEndpoint!,
+          safeAuthorizationUrl.toString(),
+          safeTokenUrl.toString(),
           effectiveClientId,
           oauthAppIdForState,
           existingConn?.id ?? null,
@@ -1218,7 +1260,15 @@ export function registerConnectionOAuthRoutes(
       );
     }, { role: 'glassgate_app' });
 
-    const authUrl = new URL(discovery.authorizationEndpoint);
+    reply.setCookie(CONN_OAUTH_TX_COOKIE, txToken, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isSecureCookie,
+      path: '/v1/connections/oauth',
+      maxAge: 600,
+    });
+
+    const authUrl = new URL(safeAuthorizationUrl.toString());
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('client_id', effectiveClientId);
     authUrl.searchParams.set('redirect_uri', callbackUrl);
@@ -1244,6 +1294,14 @@ export function registerConnectionOAuthRoutes(
 
   app.get('/v1/connections/oauth/callback', async (req, reply) => {
     const webTargetOrigin = resolveWebTargetOrigin();
+    const txCookie = req.cookies?.[CONN_OAUTH_TX_COOKIE];
+    reply.clearCookie(CONN_OAUTH_TX_COOKIE, {
+      path: '/v1/connections/oauth',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isSecureCookie,
+    });
+
     const q = req.query as { code?: string; state?: string; error?: string; error_description?: string };
     if (q.error) {
       return reply.type('text/html').send(renderCallbackHtml(false, q.error_description ?? q.error, webTargetOrigin));
@@ -1253,6 +1311,7 @@ export function registerConnectionOAuthRoutes(
     }
 
     const stateRes = await pool.query<{
+      tx_hash: string | null;
       workspace_id: string;
       provider: string;
       display_name: string;
@@ -1271,7 +1330,7 @@ export function registerConnectionOAuthRoutes(
       `UPDATE upstream_oauth_states
        SET consumed_at = now()
        WHERE state_hash = $1 AND consumed_at IS NULL
-       RETURNING workspace_id, provider, display_name, mcp_url, token_endpoint,
+       RETURNING tx_hash, workspace_id, provider, display_name, mcp_url, token_endpoint,
                  client_id, oauth_app_id, target_connection_id, code_verifier, redirect_uri, scopes,
                  resource, token_endpoint_auth_method, expires_at`,
       [hashToken(q.state)],
@@ -1279,6 +1338,12 @@ export function registerConnectionOAuthRoutes(
     const st = stateRes.rows[0];
     if (!st || st.expires_at.getTime() < Date.now()) {
       return reply.code(400).type('text/html').send(renderCallbackHtml(false, 'OAuth session expired or invalid.', webTargetOrigin));
+    }
+    if (!txCookie || !st.tx_hash || !timingSafeEqualHex(hashToken(txCookie), st.tx_hash)) {
+      return reply
+        .code(400)
+        .type('text/html')
+        .send(renderCallbackHtml(false, 'OAuth session expired or did not match this browser.', webTargetOrigin));
     }
 
     const template = CONNECTOR_CATALOG.find((c) => c.provider === st.provider);

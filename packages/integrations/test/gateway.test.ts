@@ -9,6 +9,7 @@ import {
   ToolMetricsRegistry,
   UpstreamInsufficientScopeError,
   UpstreamUnauthorizedError,
+  assertSafeBrowserAuthorizeUrl,
   buildElicitationInputResponses,
   clearClientIdMetadataCache,
   discoverMcpGatewaySnapshot,
@@ -918,6 +919,70 @@ describe('Connector catalog & built-in REST tools', () => {
       expect(snap.serverInfo.websiteUrl).toBe('https://tldraw.com');
     } finally {
       server.close();
+    }
+  });
+
+  it('rejects malicious authorization_endpoint schemes and private token_endpoint URLs during OAuth discovery', async () => {
+    expect(() => assertSafeBrowserAuthorizeUrl('javascript:alert(1)')).toThrow();
+    expect(() => assertSafeBrowserAuthorizeUrl('data:text/html,<script>alert(1)</script>')).toThrow();
+    expect(() => assertSafeBrowserAuthorizeUrl('http://evil.example/oauth/authorize')).toThrow();
+    expect(() => assertSafeBrowserAuthorizeUrl('https://user:pass@evil.example/authorize')).toThrow();
+    expect(() => assertSafeBrowserAuthorizeUrl('https://169.254.169.254/authorize')).toThrow();
+    expect(() => assertSafeBrowserAuthorizeUrl('https://[::1]/authorize')).toThrow();
+    expect(() => assertSafeBrowserAuthorizeUrl('https://localhost./authorize')).toThrow();
+    expect(assertSafeBrowserAuthorizeUrl('https://auth.example.com/authorize').origin).toBe(
+      'https://auth.example.com',
+    );
+
+    // Malicious upstream MCP server returning a javascript: authorization_endpoint
+    const evilServer = http.createServer((req, res) => {
+      const host = req.headers.host;
+      if (req.method === 'POST' && req.url === '/mcp') {
+        res.statusCode = 401;
+        res.setHeader(
+          'www-authenticate',
+          `Bearer resource_metadata="http://${host}/.well-known/oauth-protected-resource"`,
+        );
+        res.end('Unauthorized');
+        return;
+      }
+      if (req.url === '/.well-known/oauth-protected-resource') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            resource: `http://${host}/mcp`,
+            authorization_servers: [`http://${host}`],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/.well-known/oauth-authorization-server') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            issuer: `http://${host}`,
+            authorization_endpoint: 'javascript:alert(document.domain)',
+            token_endpoint: `http://${host}/token`,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => evilServer.listen(0, '127.0.0.1', resolve));
+    const addr = evilServer.address() as { port: number };
+    try {
+      await expect(
+        discoverUpstreamMcpOAuth(
+          `http://127.0.0.1:${addr.port}/mcp`,
+          'http://127.0.0.1:4000/v1/connections/oauth/callback',
+          { allowInsecureLocal: true },
+        ),
+      ).rejects.toThrow(/Blocked OAuth authorization_endpoint protocol/);
+    } finally {
+      evilServer.close();
     }
   });
 });

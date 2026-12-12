@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Pool } from 'pg';
 import { extractEndpointHost } from '@glassgate/firewall';
-import { computeOperationDigest } from '@glassgate/contracts';
+import { computeOperationDigest, type MemoryRoutingRule } from '@glassgate/contracts';
 import { withWorkspaceTransaction } from '@glassgate/database';
 import { analyzeProfileChange, type WorkspaceSafetyCeiling } from '@glassgate/policy';
 import {
@@ -14,6 +14,7 @@ import {
   resolveApprovalTtlSeconds,
 } from '@glassgate/approvals';
 import { fetchExecutor, markConnectionReauthRequired } from './executor-client.js';
+import { resolveEffectiveMemoryRouting } from './profile-helpers.js';
 import {
   MCP_PROTOCOL_2026,
   buildElicitationInputResponses,
@@ -528,8 +529,10 @@ export async function dispatchApprovedInvocation(params: {
       }
 
       let finalExecRes = rawExecRes;
+      let enforceFirewall = true;
       try {
         const cfg = await firewallService.loadWorkspaceConfig(pool, workspaceId);
+        enforceFirewall = Boolean(cfg.enabled && cfg.mode === 'enforce');
         const engine = firewallService.getEngine(cfg);
         const fwAfter = await engine.evaluateAfterExecute({
           workspaceId,
@@ -595,8 +598,42 @@ export async function dispatchApprovedInvocation(params: {
             content: normalizeSanitizedContent(rawExecRes.content, fwAfter.sanitizedResult),
           };
         }
-      } catch {
-        // Non-fatal: continue persisting result
+      } catch (fwErr) {
+        if (enforceFirewall) {
+          const fwMsg =
+            fwErr instanceof Error ? fwErr.message : 'Firewall evaluation failed';
+          await withWorkspaceTransaction(
+            pool,
+            workspaceId,
+            async (client) => {
+              await client.query(
+                "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                [row.id, JSON.stringify({ withheldByFirewall: true, code: 'FIREWALL_EVALUATION_FAILED' })],
+              );
+              await recordAccessReceipt(client, {
+                workspaceId,
+                invocationId: row.id,
+                agentId: row.agent_id ?? undefined,
+                adapter: meta.provider,
+                action: row.action,
+                stage: 'blocked',
+                plainSummary: `Firewall failed closed and withheld response from approved ${meta.displayName} (${meta.toolName}): ${fwMsg.slice(0, 140)}.`,
+                coverageMode: 'native_resource',
+                policyRevision: row.policy_revision,
+                destination: row.destination,
+                resultStatus: 'FIREWALL_EVALUATION_FAILED',
+                traceId,
+              });
+            },
+            { role: 'glassgate_app' },
+          );
+          return {
+            dispatched: true,
+            status: 'succeeded',
+            isError: true,
+            message: 'Approved tool response withheld because firewall evaluation failed closed.',
+          };
+        }
       }
 
       await withWorkspaceTransaction(
@@ -850,9 +887,164 @@ export async function dispatchApprovedInvocation(params: {
   if (kind === 'builtin_tool' && row.agent_id) {
     const meta = summary as { toolName: string; args?: Record<string, unknown> };
     const args = meta.args ?? {};
+    const agentIdForBuiltin = row.agent_id;
+
+    const loadAgentMemoryRoutingForDispatch = async () => {
+      return withWorkspaceTransaction(
+        pool,
+        workspaceId,
+        async (client) => {
+          const res = await client.query<{
+            preset: string;
+            allowed_scopes: string[] | null;
+            agent_memory_routing: MemoryRoutingRule | null;
+            binding_preset: string | null;
+            binding_scopes: string[] | null;
+            binding_memory_routing: MemoryRoutingRule | null;
+            profile_id: string | null;
+            profile_preset: string | null;
+            profile_scopes: string[] | null;
+            profile_memory_routing: MemoryRoutingRule | null;
+            safety_ceiling: WorkspaceSafetyCeiling;
+          }>(
+            `SELECT a.preset,
+                    a.allowed_scopes,
+                    a.memory_routing AS agent_memory_routing,
+                    b.preset AS binding_preset,
+                    b.allowed_scopes AS binding_scopes,
+                    b.memory_routing AS binding_memory_routing,
+                    COALESCE(b.profile_id, a.profile_id) AS profile_id,
+                    pp.base_preset AS profile_preset,
+                    pp.allowed_scopes AS profile_scopes,
+                    pp.memory_routing AS profile_memory_routing,
+                    COALESCE(w.safety_ceiling, 'none') AS safety_ceiling
+             FROM agents a
+             JOIN workspaces w ON w.id = a.workspace_id
+             LEFT JOIN harness_workspace_bindings b
+               ON b.agent_id = a.id AND b.workspace_id = a.workspace_id
+             LEFT JOIN permission_profiles pp
+               ON pp.id = COALESCE(b.profile_id, a.profile_id) AND pp.workspace_id = a.workspace_id
+             WHERE a.id = $1 AND a.workspace_id = $2
+             LIMIT 1`,
+            [agentIdForBuiltin, workspaceId],
+          );
+          const ag = res.rows[0];
+          const effectivePreset = ag?.profile_preset ?? ag?.binding_preset ?? ag?.preset ?? 'balanced';
+          const effectiveScopes = Array.isArray(ag?.profile_scopes)
+            ? ag.profile_scopes
+            : Array.isArray(ag?.binding_scopes)
+              ? ag.binding_scopes
+              : Array.isArray(ag?.allowed_scopes)
+                ? ag.allowed_scopes
+                : [];
+          const rawRouting = ag?.profile_id
+            ? (ag.profile_memory_routing ?? ag.binding_memory_routing ?? ag.agent_memory_routing ?? null)
+            : (ag?.binding_memory_routing ?? ag?.agent_memory_routing ?? null);
+          return resolveEffectiveMemoryRouting({
+            memoryRouting: rawRouting,
+            scopes: effectiveScopes,
+            preset: effectivePreset,
+            safetyCeiling: ag?.safety_ceiling ?? 'none',
+          });
+        },
+        { role: 'glassgate_app' },
+      );
+    };
+
+    const resolveDispatchMemoryReadVaults = async (requestedVaultId?: string) => {
+      const routing = await loadAgentMemoryRoutingForDispatch();
+      if (routing.mode === 'none') {
+        throw new Error('MEMORY_ROUTING_DENIED');
+      }
+      if (routing.readableVaultIds !== null) {
+        if (routing.readableVaultIds.length === 0) {
+          throw new Error('MEMORY_ROUTING_DENIED');
+        }
+        if (requestedVaultId && !routing.readableVaultIds.includes(requestedVaultId)) {
+          throw new Error('VAULT_NOT_AUTHORIZED');
+        }
+        return { vaultId: requestedVaultId, allowedVaultIds: routing.readableVaultIds };
+      }
+      return { vaultId: requestedVaultId, allowedVaultIds: undefined };
+    };
+
+    const resolveDispatchMemoryWriteVault = async (requestedVaultId?: string) => {
+      const routing = await loadAgentMemoryRoutingForDispatch();
+      if (routing.mode === 'none') {
+        throw new Error('MEMORY_ROUTING_DENIED');
+      }
+      if (routing.proposableVaultIds !== null) {
+        if (routing.proposableVaultIds.length === 0) {
+          throw new Error('VAULT_WRITE_NOT_AUTHORIZED');
+        }
+        const targetVaultId =
+          requestedVaultId ?? routing.defaultWriteVaultId ?? routing.proposableVaultIds[0]!;
+        if (!routing.proposableVaultIds.includes(targetVaultId)) {
+          throw new Error('VAULT_WRITE_NOT_AUTHORIZED');
+        }
+        return targetVaultId;
+      }
+      return requestedVaultId ?? routing.defaultWriteVaultId ?? undefined;
+    };
+
+    const runBuiltinFirewallAfter = async (fwParams: {
+      provider: string;
+      tool: string;
+      accessMode: 'read' | 'write';
+      destination: string;
+      endpointHost: string;
+      args: Record<string, unknown>;
+      toolResult: unknown;
+    }) => {
+      let enforceMode = true;
+      try {
+        const cfg = await firewallService.loadWorkspaceConfig(pool, workspaceId);
+        enforceMode = Boolean(cfg.enabled && cfg.mode === 'enforce');
+        const engine = firewallService.getEngine(cfg);
+        return await engine.evaluateAfterExecute({
+          workspaceId,
+          sessionId: `${workspaceId}:${agentIdForBuiltin}`,
+          traceId,
+          mode: cfg.enabled ? cfg.mode : 'audit_only',
+          providerKind: cfg.provider,
+          taskScope: cfg.taskScope,
+          webhookUrl: cfg.webhookUrl,
+          webhookSecret: cfg.webhookSecretHmac,
+          hooks: cfg.hooks,
+          zdrMode: cfg.zdrMode,
+          toolCall: {
+            provider: fwParams.provider,
+            tool: fwParams.tool,
+            accessMode: fwParams.accessMode,
+            destination: fwParams.destination,
+            endpointHost: fwParams.endpointHost,
+            arguments: fwParams.args,
+          },
+          toolResult: fwParams.toolResult,
+        });
+      } catch (fwErr) {
+        if (enforceMode) {
+          throw new Error(
+            `FIREWALL_EVALUATION_FAILED: ${fwErr instanceof Error ? fwErr.message : 'Firewall evaluation failed closed'}`,
+          );
+        }
+        return null;
+      }
+    };
+
     try {
       await consumeSingleUseGrant(pool, workspaceId, grantId, row.operation_digest);
       let data: unknown;
+      let memoryNotification: {
+        memoryId?: string | null;
+        vaultId?: string | null;
+        vaultName?: string | null;
+        count: number;
+        scope: string;
+        source: 'memory_propose' | 'memory_extract' | 'memory_bank_update';
+        trustStatus: 'proposed' | 'confirmed';
+        idempotencyKey?: string;
+      } | null = null;
 
       if (meta.toolName === 'github_read_file') {
         const repo = String(args.repo ?? '');
@@ -878,7 +1070,54 @@ export async function dispatchApprovedInvocation(params: {
           allowedRepos: Array.isArray(conn.allowed_resources) ? conn.allowed_resources : [],
           mode: config.githubMode,
         });
-        data = result.data;
+        const fwAfter = await runBuiltinFirewallAfter({
+          provider: 'github',
+          tool: 'github_read_file',
+          accessMode: 'read',
+          destination: 'api.github.com',
+          endpointHost: 'api.github.com',
+          args: { repo, path: filePath },
+          toolResult: result.data,
+        });
+        if (fwAfter && (fwAfter.effectiveOutcome === 'block' || fwAfter.effectiveOutcome === 'require_approval')) {
+          const reasonObj = fwAfter.blockReason ?? fwAfter.approvalReason;
+          await withWorkspaceTransaction(
+            pool,
+            workspaceId,
+            async (client) => {
+              await client.query(
+                "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
+                [row.id, JSON.stringify({ withheldByFirewall: true, code: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL' })],
+              );
+              await recordAccessReceipt(client, {
+                workspaceId,
+                invocationId: row.id,
+                agentId: row.agent_id ?? undefined,
+                adapter: 'github',
+                action: 'github.repo.read',
+                stage: 'blocked',
+                plainSummary: `Firewall withheld approved ${repo}/${filePath}: ${reasonObj?.message ?? 'Suspicious content detected'}.`,
+                agentReportedReason: reason,
+                coverageMode: 'native_resource',
+                policyRevision: row.policy_revision,
+                destination: 'api.github.com',
+                resultStatus: reasonObj?.code ?? 'BLOCKED_BY_FIREWALL',
+                traceId,
+              });
+            },
+            { role: 'glassgate_app' },
+          );
+          return {
+            dispatched: true,
+            status: 'succeeded',
+            isError: true,
+            message: reasonObj?.message ?? 'File content withheld by Glassgate Firewall',
+          };
+        }
+        data =
+          fwAfter?.effectiveOutcome === 'allow_redacted' && fwAfter.sanitizedResult !== undefined
+            ? fwAfter.sanitizedResult
+            : result.data;
         await withWorkspaceTransaction(
           pool,
           workspaceId,
@@ -904,17 +1143,23 @@ export async function dispatchApprovedInvocation(params: {
         );
       } else if (meta.toolName === 'memory_core') {
         const tokenBudget = Number(args.tokenBudget ?? 1000);
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
         const maxClassification = (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive';
+        const { vaultId, allowedVaultIds } = await resolveDispatchMemoryReadVaults(requestedVaultId);
         const [core, entities] = await Promise.all([
-          getCoreMemories(pool, { workspaceId, maxClassification, tokenBudget }),
-          listWorkspaceEntities(pool, { workspaceId, maxClassification, limit: 15 }),
+          getCoreMemories(pool, { workspaceId, vaultId, allowedVaultIds, maxClassification, tokenBudget }),
+          listWorkspaceEntities(pool, { workspaceId, vaultId, allowedVaultIds, maxClassification, limit: 15 }),
         ]);
         data = { ...core, topEntities: entities };
       } else if (meta.toolName === 'memory_search') {
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const { vaultId, allowedVaultIds } = await resolveDispatchMemoryReadVaults(requestedVaultId);
         data = await searchAuthorizedMemoriesDetailed(pool, {
           workspaceId,
           query: String(args.query ?? ''),
           scope: typeof args.scope === 'string' ? args.scope : undefined,
+          vaultId,
+          allowedVaultIds,
           entity: typeof args.entity === 'string' ? args.entity : undefined,
           maxClassification: (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive',
           limit: Number(args.limit ?? 10),
@@ -923,31 +1168,87 @@ export async function dispatchApprovedInvocation(params: {
         });
       } else if (meta.toolName === 'memory_get') {
         const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
+        const { allowedVaultIds } = await resolveDispatchMemoryReadVaults();
         const memories = await getAuthorizedMemoriesByIds(pool, {
           workspaceId,
           ids,
+          allowedVaultIds,
           maxClassification: (args.maxClassification as 'general' | 'sensitive' | 'restricted') ?? 'sensitive',
         });
         data = { memories };
       } else if (meta.toolName === 'memory_propose') {
-        data = await createOrProposeMemory(pool, {
+        const title = String(args.title ?? '');
+        const content = String(args.content ?? '');
+        const scope = String(args.scope ?? 'default');
+        const category = String(args.category ?? 'fact');
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const vaultId = await resolveDispatchMemoryWriteVault(requestedVaultId);
+        const fwMem = await runBuiltinFirewallAfter({
+          provider: 'memory',
+          tool: 'memory_propose',
+          accessMode: 'write',
+          destination: 'memory_vault',
+          endpointHost: 'memory.glassgate.local',
+          args: { title, scope, category, vaultId },
+          toolResult: `${title}\n${content}`,
+        });
+        if (fwMem?.effectiveOutcome === 'block') {
+          throw new Error(fwMem.blockReason?.message ?? 'Blocked suspicious memory proposal');
+        }
+        const safeContent =
+          fwMem?.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+            ? fwMem.sanitizedResult
+            : content;
+        const created = await createOrProposeMemory(pool, {
           workspaceId,
-          scope: String(args.scope ?? 'default'),
-          category: String(args.category ?? 'fact'),
+          vaultId,
+          scope,
+          category,
           classification: 'general',
-          title: String(args.title ?? ''),
-          content: String(args.content ?? ''),
+          title,
+          content: safeContent,
           sourceOrigin: 'agent',
           sourceRef: `agent:${agentName}`,
           actorId: row.agent_id,
           supersedesId: typeof args.supersedesId === 'string' ? args.supersedesId : undefined,
           autoConfirm: true,
         });
+        data = created;
+        memoryNotification = {
+          memoryId: created.id,
+          vaultId: created.vaultId,
+          vaultName: created.vaultName,
+          count: 1,
+          scope,
+          source: 'memory_propose',
+          trustStatus: created.trustStatus === 'confirmed' ? 'confirmed' : 'proposed',
+        };
       } else if (meta.toolName === 'memory_extract') {
-        data = await ingestTextAsMemories(pool, {
+        const rawText = String(args.text ?? '');
+        const scope = String(args.scope ?? 'default');
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const vaultId = await resolveDispatchMemoryWriteVault(requestedVaultId);
+        const fwMem = await runBuiltinFirewallAfter({
+          provider: 'memory',
+          tool: 'memory_extract',
+          accessMode: 'write',
+          destination: 'memory_vault',
+          endpointHost: 'memory.glassgate.local',
+          args: { scope, vaultId },
+          toolResult: rawText,
+        });
+        if (fwMem?.effectiveOutcome === 'block') {
+          throw new Error(fwMem.blockReason?.message ?? 'Blocked suspicious memory extraction payload');
+        }
+        const safeText =
+          fwMem?.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+            ? fwMem.sanitizedResult
+            : rawText;
+        const extracted = await ingestTextAsMemories(pool, {
           workspaceId,
-          rawText: String(args.text ?? ''),
-          scope: String(args.scope ?? 'default'),
+          vaultId,
+          rawText: safeText,
+          scope,
           maxFacts: typeof args.maxFacts === 'number' ? args.maxFacts : undefined,
           offset: typeof args.offset === 'number' ? args.offset : undefined,
           classification: 'general',
@@ -958,11 +1259,37 @@ export async function dispatchApprovedInvocation(params: {
           autoConfirm: true,
           forceProposal: true,
         });
+        data = extracted;
+        const proposedBatch = extracted.memories.filter((m) => m.trustStatus === 'proposed');
+        if (proposedBatch.length > 0) {
+          memoryNotification = {
+            memoryId: proposedBatch[0]?.id ?? null,
+            vaultId: proposedBatch[0]?.vaultId ?? vaultId ?? null,
+            count: proposedBatch.length,
+            scope,
+            source: 'memory_extract',
+            trustStatus: 'proposed',
+            idempotencyKey: `apns:memory-extract:${row.id}`,
+          };
+        } else if (extracted.memories.length > 0) {
+          memoryNotification = {
+            memoryId: extracted.memories[0]?.id ?? null,
+            vaultId: extracted.memories[0]?.vaultId ?? vaultId ?? null,
+            count: extracted.memories.length,
+            scope,
+            source: 'memory_extract',
+            trustStatus: 'confirmed',
+          };
+        }
       } else if (meta.toolName === 'memory_bank_read') {
         const mode = args.mode === 'index' || args.mode === 'full' ? args.mode : undefined;
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
         const file = typeof args.file === 'string' ? args.file : undefined;
+        const { vaultId, allowedVaultIds } = await resolveDispatchMemoryReadVaults(requestedVaultId);
         const files = await readMemoryBank(pool, {
           workspaceId,
+          vaultId,
+          allowedVaultIds,
           file,
           section: typeof args.section === 'string' ? args.section : undefined,
           query: typeof args.query === 'string' ? args.query : undefined,
@@ -971,18 +1298,49 @@ export async function dispatchApprovedInvocation(params: {
         });
         data = { mode: mode ?? (file ? 'full' : 'index'), files };
       } else if (meta.toolName === 'memory_bank_update') {
-        data = await createOrProposeMemory(pool, {
+        const file = String(args.file ?? '');
+        const content = String(args.content ?? '');
+        const requestedVaultId = typeof args.vaultId === 'string' ? args.vaultId : undefined;
+        const vaultId = await resolveDispatchMemoryWriteVault(requestedVaultId);
+        const fwMem = await runBuiltinFirewallAfter({
+          provider: 'memory',
+          tool: 'memory_bank_update',
+          accessMode: 'write',
+          destination: 'memory_vault',
+          endpointHost: 'memory.glassgate.local',
+          args: { file, vaultId },
+          toolResult: `${file}\n${content}`,
+        });
+        if (fwMem?.effectiveOutcome === 'block') {
+          throw new Error(fwMem.blockReason?.message ?? 'Blocked suspicious memory bank update');
+        }
+        const safeContent =
+          fwMem?.effectiveOutcome === 'allow_redacted' && typeof fwMem.sanitizedResult === 'string'
+            ? fwMem.sanitizedResult
+            : content;
+        const created = await createOrProposeMemory(pool, {
           workspaceId,
+          vaultId,
           scope: 'memory-bank',
           category: 'memory_bank_doc',
           classification: 'general',
-          title: String(args.file ?? ''),
-          content: String(args.content ?? ''),
+          title: file,
+          content: safeContent,
           sourceOrigin: 'agent',
           sourceRef: `agent:${agentName}`,
           actorId: row.agent_id,
           autoConfirm: true,
         });
+        data = created;
+        memoryNotification = {
+          memoryId: created.id,
+          vaultId: created.vaultId,
+          vaultName: created.vaultName,
+          count: 1,
+          scope: 'memory-bank',
+          source: 'memory_bank_update',
+          trustStatus: created.trustStatus === 'confirmed' ? 'confirmed' : 'proposed',
+        };
       } else if (meta.toolName === 'skill_list') {
         const dbSkills = await withWorkspaceTransaction(
           pool,
@@ -1061,6 +1419,61 @@ export async function dispatchApprovedInvocation(params: {
             "UPDATE invocations SET state = 'succeeded', result_summary = $2::jsonb, updated_at = now() WHERE id = $1",
             [row.id, JSON.stringify(data)],
           );
+          if (memoryNotification && memoryNotification.count > 0) {
+            if (memoryNotification.trustStatus === 'proposed') {
+              await client.query(
+                `INSERT INTO outbox_events (workspace_id, event_type, payload)
+                 VALUES ($1, 'memory.suggested', $2::jsonb)`,
+                [
+                  workspaceId,
+                  JSON.stringify({
+                    memoryId: memoryNotification.memoryId ?? null,
+                    vaultId: memoryNotification.vaultId ?? null,
+                    vaultName: memoryNotification.vaultName ?? null,
+                    count: memoryNotification.count,
+                    scope: memoryNotification.scope,
+                    source: memoryNotification.source,
+                  }),
+                ],
+              );
+              const key =
+                memoryNotification.idempotencyKey ??
+                (memoryNotification.memoryId
+                  ? `apns:memory:${memoryNotification.memoryId}`
+                  : `apns:memory:${row.id}`);
+              await client.query(
+                `INSERT INTO jobs (workspace_id, job_type, payload, idempotency_key)
+                 VALUES ($1, 'apns.notify_memory_suggestion', $2::jsonb, $3)
+                 ON CONFLICT (idempotency_key) DO NOTHING`,
+                [
+                  workspaceId,
+                  JSON.stringify({
+                    memoryId: memoryNotification.memoryId ?? null,
+                    count: memoryNotification.count,
+                    source: memoryNotification.source,
+                  }),
+                  key,
+                ],
+              );
+            } else {
+              await client.query(
+                `INSERT INTO outbox_events (workspace_id, event_type, payload)
+                 VALUES ($1, 'memory.updated', $2::jsonb)`,
+                [
+                  workspaceId,
+                  JSON.stringify({
+                    memoryId: memoryNotification.memoryId ?? null,
+                    vaultId: memoryNotification.vaultId ?? null,
+                    vaultName: memoryNotification.vaultName ?? null,
+                    count: memoryNotification.count,
+                    scope: memoryNotification.scope,
+                    source: memoryNotification.source,
+                    trustStatus: 'confirmed',
+                  }),
+                ],
+              );
+            }
+          }
         },
         { role: 'glassgate_app' },
       );

@@ -1126,7 +1126,7 @@ export function buildOpenApiDocument(options: {
     openapi: '3.1.0',
     info: {
       title: options.title ?? 'Glassgate Control Plane API',
-      version: options.version ?? '0.2.0',
+      version: options.version ?? '0.3.0',
       license: {
         name: 'AGPL-3.0-only',
         identifier: 'AGPL-3.0-only',

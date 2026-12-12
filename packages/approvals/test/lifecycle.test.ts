@@ -1,10 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
   APPROVAL_TTL_DEFAULTS,
+  ApprovalError,
   EXECUTION_GRANT_TTL_SECONDS,
   computeExecutionGrantExpiresAt,
   determineGrantPolicy,
   resolveApprovalTtlSeconds,
+  resolveGrantTargetString,
 } from '../src/index.js';
 
 describe('Approval TTL resolution & grant expiry decoupling', () => {
@@ -250,5 +252,70 @@ describe('Approval TTL resolution & grant expiry decoupling', () => {
       safetyCeiling: 'none',
     });
     expect(hardFirewall.permittedGrantModes).toEqual(['once']);
+  });
+
+  it('prevents grantTarget scope escalation across tools, connections, and vaults while allowing valid narrowing', () => {
+    const connA = '11111111-1111-4111-8111-111111111111';
+    const connB = '22222222-2222-4222-8222-222222222222';
+    const vaultB = '33333333-3333-4333-8333-333333333333';
+
+    const readPolicy = determineGrantPolicy({
+      action: 'mcp.linear.list_issues',
+      trustedFacts: { provider: 'linear', connectionId: connA, tool: 'list_issues' },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'read', toolName: 'list_issues' },
+      safetyCeiling: 'none',
+    });
+
+    // Valid default target and valid narrowing from connection -> this approval's own tool
+    expect(resolveGrantTargetString(readPolicy, 'lease_15m', `connection:${connA}`).grantTarget).toBe(
+      `connection:${connA}`,
+    );
+    expect(resolveGrantTargetString(readPolicy, 'lease_15m', `tool:${connA}:list_issues`)).toMatchObject({
+      targetKind: 'tool',
+      targetId: `${connA}:list_issues`,
+      grantTarget: `tool:${connA}:list_issues`,
+    });
+
+    // Cross-connection, cross-tool, wildcard, and cross-vault escalations MUST fail closed
+    expect(() => resolveGrantTargetString(readPolicy, 'lease_15m', `connection:${connB}`)).toThrow(
+      ApprovalError,
+    );
+    expect(() => resolveGrantTargetString(readPolicy, 'agent_always', `tool:${connA}:delete_issue`)).toThrow(
+      ApprovalError,
+    );
+    expect(() => resolveGrantTargetString(readPolicy, 'agent_always', `memory_vault:${vaultB}`)).toThrow(
+      ApprovalError,
+    );
+    expect(() => resolveGrantTargetString(readPolicy, 'agent_always', 'tool:*')).toThrow(ApprovalError);
+
+    // tool_always write approval cannot be widened to a whole connection or switched to another tool
+    const writePolicy = determineGrantPolicy({
+      action: 'mcp.gmail.send_email',
+      trustedFacts: {
+        provider: 'gmail',
+        connectionId: connA,
+        tool: 'send_email',
+        actionImpact: 'external_comms',
+      },
+      resultSummary: { kind: 'federated_mcp', accessMode: 'write', toolName: 'send_email' },
+      safetyCeiling: 'none',
+    });
+    expect(resolveGrantTargetString(writePolicy, 'tool_always', `tool:${connA}:send_email`).grantTarget).toBe(
+      `tool:${connA}:send_email`,
+    );
+    expect(() => resolveGrantTargetString(writePolicy, 'tool_always', `connection:${connA}`)).toThrow(
+      ApprovalError,
+    );
+    expect(() => resolveGrantTargetString(writePolicy, 'tool_always', `tool:${connB}:send_email`)).toThrow(
+      ApprovalError,
+    );
+
+    // trust_connection cannot target another connection
+    expect(resolveGrantTargetString(readPolicy, 'trust_connection', `firewall_private:${connA}`).grantTarget).toBe(
+      `firewall_private:${connA}`,
+    );
+    expect(() =>
+      resolveGrantTargetString(readPolicy, 'trust_connection', `firewall_private:${connB}`),
+    ).toThrow(ApprovalError);
   });
 });

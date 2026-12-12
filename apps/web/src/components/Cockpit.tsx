@@ -807,6 +807,31 @@ export function Cockpit({
       }
       onUpdate();
     };
+    const onMemorySuggested = (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(String(ev.data)) as { count?: number };
+        const count = typeof data.count === 'number' && data.count > 1 ? data.count : 1;
+        if (
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          window.Notification.permission === 'granted' &&
+          document.hidden
+        ) {
+          new window.Notification(
+            count > 1 ? 'Glassgate Memory Suggestions' : 'Glassgate Memory Suggestion',
+            {
+              body:
+                count > 1
+                  ? `Open Glassgate to review ${count} new memory suggestions.`
+                  : 'Open Glassgate to review a new memory suggestion.',
+            },
+          );
+        }
+      } catch {
+        // ignore
+      }
+      onUpdate();
+    };
     const onNotificationTest = () => {
       setBanner('Live notification ping received.');
       try {
@@ -822,6 +847,8 @@ export function Cockpit({
     es.addEventListener('approval.created', onApprovalCreated);
     es.addEventListener('approval.approved', onUpdate);
     es.addEventListener('approval.denied', onUpdate);
+    es.addEventListener('memory.suggested', onMemorySuggested);
+    es.addEventListener('memory.updated', onUpdate);
     es.addEventListener('security.lockdown', onUpdate);
     es.addEventListener('security.restored', onUpdate);
     es.addEventListener('workspace.lockdown', onUpdate);

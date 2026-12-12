@@ -90,13 +90,21 @@ struct GlassgateApp: App {
             ContentView(client: client, appDelegate: appDelegate)
                 .tint(.accentColor)
                 .onOpenURL { url in
-                    guard url.scheme == "glassgate" else { return }
-                    if url.host == "pair",
+                    guard url.scheme?.lowercased() == "glassgate" else { return }
+                    if GlassgateDemoMode.isDemoPairingInput(url.absoluteString) {
+                        client.enterDemoMode(source: .pairingLink)
+                        return
+                    }
+                    if url.host?.lowercased() == "pair",
                        let payload = PairingPayload.parse(
                         url.absoluteString,
                         defaultBaseURL: client.activeProfile.baseURL,
                         defaultWorkspaceID: client.activeProfile.workspaceID
                        ) {
+                        if payload.isDemo {
+                            client.enterDemoMode(source: .pairingLink)
+                            return
+                        }
                         Task {
                             do {
                                 try await client.pairDevice(
@@ -173,7 +181,7 @@ struct ContentView: View {
         .task {
             appDelegate.attach(client: client)
             GlassgateTelemetry.shared.capture("ios_app_launched", properties: [
-                "outcome": client.isPaired ? "paired" : "unpaired"
+                "outcome": client.isDemoMode ? "demo" : (client.isRealPaired ? "paired" : "unpaired")
             ])
             await client.requestPushNotifications()
             if client.isPaired {
@@ -241,6 +249,24 @@ struct ConnectDeviceView: View {
 
                 PairingFormSections(client: client)
 
+                Section {
+                    Button {
+                        client.enterDemoMode(source: .button)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.circle.fill")
+                            Text("Try Demo Mode")
+                        }
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .secondaryActionButtonStyle()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                } footer: {
+                    Text("Explore sample approvals, Safety Shield, and activity locally without connecting a server.")
+                }
+
                 if let err = client.lastError {
                     Section {
                         Label {
@@ -274,7 +300,7 @@ struct PairingSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Pair iPhone")
+            .navigationTitle(client.isDemoMode ? "Pair Real Server" : "Pair iPhone")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -324,7 +350,7 @@ private struct PairingFormSections: View {
 
     private var defaultFallbackURL: String {
         let base = client.activeProfile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !client.isPaired && base == "http://localhost:4100" {
+        if !client.isRealPaired && base == "http://localhost:4100" {
             return ""
         }
         return base
@@ -368,7 +394,7 @@ private struct PairingFormSections: View {
                             isPairing = true
                             defer { isPairing = false }
                             await client.acceptNewTlsPin(mismatch)
-                            if client.isPaired {
+                            if client.isRealPaired {
                                 onPaired?()
                             }
                         }
@@ -411,7 +437,11 @@ private struct PairingFormSections: View {
                 if let check = connectionCheckResult {
                     Text(check)
                         .font(.footnote)
-                        .foregroundStyle(check.hasPrefix("Connected") ? .green : .orange)
+                        .foregroundStyle(
+                            check.hasPrefix("Connected")
+                                ? Color.green
+                                : (check.hasPrefix("Demo") ? Color.accentColor : Color.orange)
+                        )
                 }
 
                 Button {
@@ -465,13 +495,24 @@ private struct PairingFormSections: View {
         }
         .sheet(isPresented: $showScanner) {
             QRScannerView { code in
-                handlePayload(code)
+                handlePayload(code, fromQR: true)
             }
         }
     }
 
-    private func handlePayload(_ raw: String) {
+    private func handlePayload(_ raw: String, fromQR: Bool = false) {
         let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if GlassgateDemoMode.isDemoPairingInput(trimmedRaw) {
+            errorMsg = nil
+            if client.enterDemoMode(source: fromQR ? .qrCode : .pairingLink) {
+                onPaired?()
+            } else {
+                errorMsg = client.lastError
+                showManual = true
+            }
+            return
+        }
+
         let enteredURL = instanceURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let isLinkPayload = trimmedRaw.lowercased().hasPrefix("glassgate://") ||
             ((trimmedRaw.lowercased().hasPrefix("https://") || trimmedRaw.lowercased().hasPrefix("http://")) && trimmedRaw.contains("token="))
@@ -492,6 +533,17 @@ private struct PairingFormSections: View {
             defaultBaseURL: fallbackURL,
             defaultWorkspaceID: client.activeProfile.workspaceID
         ) else {
+            return
+        }
+
+        if payload.isDemo {
+            errorMsg = nil
+            if client.enterDemoMode(source: fromQR ? .qrCode : .pairingLink) {
+                onPaired?()
+            } else {
+                errorMsg = client.lastError
+                showManual = true
+            }
             return
         }
 

@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import {
   BackupBundlePayloadSchema,
+  CloudflareClefModelSchema,
   ExportBackupQuerySchema,
   ImportBackupRequestSchema,
   PolicyRuleSchema,
@@ -738,6 +739,7 @@ export function registerBackupRoutes(
             );
             const fw = fwRes.rows[0];
             const canIncludeSidecar = !hostedMode && human.role === 'owner';
+            const parsedCfModel = CloudflareClefModelSchema.safeParse(fw?.cloudflare_model);
             out.firewall = fw
               ? {
                   enabled: fw.enabled,
@@ -745,7 +747,7 @@ export function registerBackupRoutes(
                   provider: fw.provider,
                   sidecarUrl: canIncludeSidecar ? fw.sidecar_url : null,
                   cloudflareAccountId: fw.cloudflare_account_id,
-                  cloudflareModel: fw.cloudflare_model,
+                  cloudflareModel: parsedCfModel.success ? parsedCfModel.data : null,
                   webhookUrl: fw.webhook_url,
                   zdrMode: fw.zdr_mode,
                   taskScope: fw.task_scope,

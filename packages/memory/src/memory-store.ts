@@ -332,10 +332,11 @@ export async function createOrProposeMemory(
     entities?: string[];
     metadata?: Record<string, unknown>;
     autoConfirm?: boolean;
+    forceSecretWarning?: boolean;
   },
 ) {
   const fullText = `${input.title}\n${input.content}`;
-  const containsSecretWarning = detectLikelySecretWarning(fullText);
+  const containsSecretWarning = Boolean(input.forceSecretWarning) || detectLikelySecretWarning(fullText);
   // Agent proposals land as 'proposed' unless the agent's profile explicitly grants memory:write (autoConfirm) and no secret warning is detected.
   const trustStatus =
     input.sourceOrigin === 'user' || (input.autoConfirm && !containsSecretWarning)
@@ -393,6 +394,71 @@ export async function createOrProposeMemory(
       .filter((item) => item.similarity >= 0.45)
       .sort((a, b) => b.similarity - a.similarity)
       .slice(0, 3);
+
+    // Direct confirmed updates to an existing Memory Bank doc merge in place (bumping revision
+    // and preserving history in memory_versions) instead of inserting duplicate confirmed rows.
+    if (input.scope === 'memory-bank' && trustStatus === 'confirmed') {
+      const existingDoc = await client.query<{ id: string; revision: number }>(
+        `SELECT id, revision
+         FROM memories
+         WHERE workspace_id = $1
+           AND vault_id = $2
+           AND scope = 'memory-bank'
+           AND title = $3
+           AND trust_status = 'confirmed'
+           AND deleted_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+        [input.workspaceId, resolvedVault.id, input.title],
+      );
+      const curDoc = existingDoc.rows[0];
+      if (curDoc) {
+        const nextRev = curDoc.revision + 1;
+        const updRes = await client.query<{
+          id: string;
+          trust_status: string;
+          contains_secret_warning: boolean;
+          revision: number;
+          updated_at: Date;
+        }>(
+          `UPDATE memories
+           SET content = $3,
+               entities = $4::jsonb,
+               contains_secret_warning = $5,
+               revision = $6,
+               updated_at = now()
+           WHERE id = $1 AND workspace_id = $2
+           RETURNING id, trust_status, contains_secret_warning, revision, updated_at`,
+          [
+            curDoc.id,
+            input.workspaceId,
+            input.content,
+            JSON.stringify(extractedEntities),
+            containsSecretWarning,
+            nextRev,
+          ],
+        );
+        const updatedRow = updRes.rows[0]!;
+        await client.query(
+          `INSERT INTO memory_versions (workspace_id, memory_id, revision, title, content, changed_by)
+           VALUES ($1,$2,$3,$4,$5,$6)`,
+          [input.workspaceId, updatedRow.id, nextRev, input.title, input.content, input.actorId],
+        );
+        await upsertOptionalEmbedding(client, input.workspaceId, updatedRow.id, fullText);
+        return {
+          id: updatedRow.id,
+          vaultId: resolvedVault.id,
+          vaultName: resolvedVault.name,
+          trustStatus: updatedRow.trust_status,
+          containsSecretWarning: updatedRow.contains_secret_warning,
+          revision: updatedRow.revision,
+          category: resolvedCategory,
+          createdAt: updatedRow.updated_at.toISOString(),
+          extractedEntities,
+          similarExisting,
+        };
+      }
+    }
 
     const res = await client.query<{
       id: string;
@@ -548,12 +614,13 @@ export async function confirmMemoryProposal(
     if (decision === 'confirmed') {
       const target = await client.query<{
         id: string;
+        vault_id: string | null;
         scope: string;
         title: string;
         content: string;
         trust_status: string;
       }>(
-        `SELECT id, scope, title, content, trust_status FROM memories
+        `SELECT id, vault_id, scope, title, content, trust_status FROM memories
          WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL`,
         [memoryId, workspaceId],
       );
@@ -564,9 +631,10 @@ export async function confirmMemoryProposal(
         const existing = await client.query<{ id: string; revision: number }>(
           `SELECT id, revision FROM memories
            WHERE workspace_id = $1 AND scope = 'memory-bank' AND title = $2
+             AND (vault_id = $4 OR ($4::uuid IS NULL AND vault_id IS NULL))
              AND trust_status = 'confirmed' AND deleted_at IS NULL AND id <> $3
            ORDER BY updated_at DESC LIMIT 1`,
-          [workspaceId, row.title, row.id],
+          [workspaceId, row.title, row.id, row.vault_id],
         );
         const cur = existing.rows[0];
         if (cur) {
@@ -609,11 +677,12 @@ export async function confirmAllMemoryProposals(
   return withWorkspaceTransaction(pool, workspaceId, async (client) => {
     const proposedRes = await client.query<{
       id: string;
+      vault_id: string | null;
       scope: string;
       title: string;
       content: string;
     }>(
-      `SELECT id, scope, title, content
+      `SELECT id, vault_id, scope, title, content
        FROM memories
        WHERE workspace_id = $1 AND trust_status = 'proposed' AND deleted_at IS NULL
        ORDER BY created_at ASC`,
@@ -630,9 +699,10 @@ export async function confirmAllMemoryProposals(
           const existing = await client.query<{ id: string; revision: number }>(
             `SELECT id, revision FROM memories
              WHERE workspace_id = $1 AND scope = 'memory-bank' AND title = $2
+               AND (vault_id = $4 OR ($4::uuid IS NULL AND vault_id IS NULL))
                AND trust_status = 'confirmed' AND deleted_at IS NULL AND id <> $3
              ORDER BY updated_at DESC LIMIT 1`,
-            [workspaceId, row.title, row.id],
+            [workspaceId, row.title, row.id, row.vault_id],
           );
           const cur = existing.rows[0];
           if (cur) {

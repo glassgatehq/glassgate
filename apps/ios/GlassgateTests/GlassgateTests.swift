@@ -23,7 +23,7 @@ final class GlassgateTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.selectedProfileID.v2")
         let client = GlassgateClient()
         XCTAssertEqual(client.activeProfile.name, "glassgate")
-        XCTAssertEqual(GlassgateClient.appVersion, "0.2.0")
+        XCTAssertEqual(GlassgateClient.appVersion, "0.3.0")
         XCTAssertFalse(client.security.lockedDown)
         XCTAssertEqual(client.pendingApprovalsCount, 0)
     }
@@ -458,5 +458,232 @@ final class GlassgateTests: XCTestCase {
         let tlsMsg = client.describeError(URLError(.secureConnectionFailed), host: "api.example.com")
         XCTAssertTrue(tlsMsg.contains("TLS connection failed"))
         XCTAssertTrue(tlsMsg.contains("api.example.com"))
+    }
+
+    func testDemoPairingPayloadDetectionAndRejectionOfRealServers() {
+        let acceptedDemoInputs = [
+            GlassgateDemoMode.pairingLink,
+            GlassgateDemoMode.shortDemoLink,
+            GlassgateDemoMode.shortcutLink,
+            GlassgateDemoMode.pairingCode,
+            GlassgateDemoMode.shortDemoCode,
+            "  GG_PAIR_4F9A2C7E8B1D4063A5C2E9F1  ",
+            "  GG_PAIR_DEMO  ",
+            "GLASSGATE://PAIR?DEMO=true",
+            "glassgate://pair?demo=yes",
+            "https://sandbox.glassgate.local/pair?token=gg_pair_4f9a2c7e8b1d4063a5c2e9f1",
+            "https://demo.glassgate.local/pair?token=gg_pair_demo"
+        ]
+
+        for input in acceptedDemoInputs {
+            XCTAssertTrue(GlassgateDemoMode.isDemoPairingInput(input), "Expected demo input to match: \(input)")
+            let parsed = PairingPayload.parse(input, defaultBaseURL: "", defaultWorkspaceID: "")
+            XCTAssertNotNil(parsed, "Expected demo input to parse: \(input)")
+            XCTAssertEqual(parsed?.isDemo, true, "Expected isDemo=true for: \(input)")
+            XCTAssertEqual(parsed?.pairingToken, GlassgateDemoMode.pairingCode)
+            XCTAssertEqual(parsed?.instanceURL, GlassgateDemoMode.instanceURL)
+            XCTAssertEqual(parsed?.workspaceID, GlassgateDemoMode.workspaceID)
+        }
+
+        let nonDemoInputs = [
+            "",
+            "   ",
+            "gg_pair_real_12345",
+            "glassgate://pair?url=https%3A%2F%2Fdemo.example.com&ws=ws-1&token=gg_pair_real_12345",
+            "glassgate://pair?url=https%3A%2F%2Fsandbox.example.com&ws=ws-1&token=gg_pair_real_12345",
+            "glassgate://pair?url=https%3A%2F%2Fapi.example.com&token=gg_pair_abc&demo=0",
+            "https://demo.example.com/pair?token=gg_pair_abc"
+        ]
+
+        for input in nonDemoInputs {
+            XCTAssertFalse(GlassgateDemoMode.isDemoPairingInput(input), "Expected non-demo input NOT to match: \(input)")
+            if let parsed = PairingPayload.parse(input, defaultBaseURL: "https://api.example.com", defaultWorkspaceID: "ws-1") {
+                XCTAssertFalse(parsed.isDemo, "Expected isDemo=false for: \(input)")
+            }
+        }
+    }
+
+    @MainActor
+    func testDemoModeInteractiveLifecycleAndSessionIsolation() async throws {
+        UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.profiles.v2")
+        UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.selectedProfileID.v2")
+        let client = GlassgateClient()
+        client.cryptoStore.deleteSessionToken(profileID: client.selectedProfileID)
+
+        XCTAssertFalse(client.isPaired)
+        XCTAssertFalse(client.isDemoMode)
+        XCTAssertFalse(client.isRealPaired)
+
+        // Enter via QR code
+        XCTAssertTrue(client.enterDemoMode(source: .qrCode))
+        XCTAssertTrue(client.isDemoMode)
+        XCTAssertTrue(client.isPaired)
+        XCTAssertFalse(client.isRealPaired)
+        XCTAssertNil(client.cryptoStore.loadSessionToken(profileID: client.selectedProfileID))
+        XCTAssertEqual(client.friendlyServerHost, "Demo Mode (Offline)")
+        XCTAssertEqual(client.statusNotice, "Demo mode started from QR code")
+        XCTAssertEqual(client.pendingApprovals.count, 3)
+        XCTAssertEqual(client.unlinkedFlaggedToolsForReview.count, 1)
+        XCTAssertEqual(client.pendingApprovalsCount, 4)
+        XCTAssertTrue(client.sseConnected)
+
+        let connStatus = await client.checkServerConnection()
+        XCTAssertEqual(connStatus, "Demo Mode (Offline)")
+
+        // Approve one pending item with lease15m
+        let linearItem = try XCTUnwrap(client.pendingApprovals.first(where: { $0.id == "demo-approval-linear-read" }))
+        let initialReceiptCount = client.receipts.count
+        await client.approve(item: linearItem, grantMode: .lease15m)
+        XCTAssertEqual(client.approvals.first(where: { $0.id == linearItem.id })?.status, "approved")
+        XCTAssertEqual(client.statusNotice, "Reads allowed for 15 min")
+        XCTAssertEqual(client.receipts.count, initialReceiptCount + 1)
+
+        // Decline another pending item
+        let slackItem = try XCTUnwrap(client.pendingApprovals.first(where: { $0.id == "demo-approval-slack-post" }))
+        await client.deny(item: slackItem)
+        XCTAssertEqual(client.approvals.first(where: { $0.id == slackItem.id })?.status, "denied")
+        XCTAssertEqual(client.receipts.first?.stage, "blocked")
+
+        // Delete a history item
+        await client.deleteApproval(slackItem)
+        XCTAssertNil(client.approvals.first(where: { $0.id == slackItem.id }))
+
+        // Review flagged tool (block -> hides from Approvals inbox, stays blocked in Safety)
+        let flagged = try XCTUnwrap(client.firewallOverview?.flaggedTools.first)
+        await client.reviewFlaggedTool(tool: flagged, decision: "block")
+        XCTAssertEqual(client.unlinkedFlaggedToolsForReview.count, 0)
+        XCTAssertEqual(client.firewallOverview?.flaggedTools.first?.firewall_status, "blocked")
+
+        // Update harness profile and revoke a harness
+        let claude = try XCTUnwrap(client.harnesses.first(where: { $0.id == "demo-harness-claude" }))
+        await client.updateHarnessProfile(
+            harnessID: claude.id,
+            workspaceID: GlassgateDemoMode.workspaceID,
+            profileID: "demo-profile-readonly",
+            enabled: true
+        )
+        XCTAssertEqual(
+            client.harnesses.first(where: { $0.id == claude.id })?.effective_binding?.profile_id,
+            "demo-profile-readonly"
+        )
+        await client.revokeHarness(harnessID: claude.id)
+        XCTAssertEqual(client.harnesses.first(where: { $0.id == claude.id })?.status, "revoked")
+
+        // Safety ceiling + Emergency Pause & Resume
+        await client.updateWorkspaceSafety(workspaceID: GlassgateDemoMode.workspaceID, safetyCeiling: "read_only")
+        XCTAssertEqual(client.workspaces.first?.safety_ceiling, "read_only")
+
+        let epochBefore = client.security.securityEpoch
+        await client.triggerLockdown()
+        XCTAssertTrue(client.security.lockedDown)
+        XCTAssertEqual(client.security.securityEpoch, epochBefore + 1)
+        XCTAssertEqual(client.workspaces.first?.suspended, true)
+
+        await client.triggerRestore()
+        XCTAssertFalse(client.security.lockedDown)
+        XCTAssertEqual(client.security.securityEpoch, epochBefore + 2)
+        XCTAssertEqual(client.workspaces.first?.suspended, false)
+
+        // Add sample approval + test approval
+        let pendingBeforeAdd = client.pendingApprovals.count
+        client.addDemoSampleApproval()
+        await client.sendTestApproval()
+        XCTAssertEqual(client.pendingApprovals.count, pendingBeforeAdd + 2)
+
+        // Reset demo data
+        client.resetDemoMode()
+        XCTAssertEqual(client.pendingApprovals.count, 3)
+        XCTAssertEqual(client.unlinkedFlaggedToolsForReview.count, 1)
+        XCTAssertFalse(client.security.lockedDown)
+
+        // Exit demo mode cleanly
+        await client.disconnectCurrentDevice()
+        XCTAssertFalse(client.isDemoMode)
+        XCTAssertFalse(client.isPaired)
+        XCTAssertTrue(client.approvals.isEmpty)
+        XCTAssertTrue(client.receipts.isEmpty)
+        XCTAssertNil(client.firewallOverview)
+
+        // Entering via pairDevice with demo token works when unpaired
+        try await client.pairDevice(
+            pairingToken: GlassgateDemoMode.pairingCode,
+            instanceURL: GlassgateDemoMode.instanceURL,
+            workspaceID: GlassgateDemoMode.workspaceID
+        )
+        XCTAssertTrue(client.isDemoMode)
+        client.exitDemoMode()
+
+        // Guard: Real paired sessions must NOT be overwritten by demo mode
+        let testProfileID = client.selectedProfileID
+        defer {
+            client.cryptoStore.deleteSessionToken(profileID: testProfileID)
+            UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.profiles.v2")
+            UserDefaults.standard.removeObject(forKey: "com.glassgate.companion.selectedProfileID.v2")
+        }
+        if let idx = client.profiles.firstIndex(where: { $0.id == testProfileID }) {
+            client.profiles[idx].userDeviceID = "real-device-1"
+            client.profiles[idx].deviceID = "real-device-1"
+        }
+        try client.cryptoStore.saveSessionToken("real-session-token-for-test", profileID: testProfileID)
+        XCTAssertTrue(client.isRealPaired)
+        XCTAssertFalse(client.enterDemoMode(source: .pairingLink))
+        XCTAssertFalse(client.isDemoMode)
+        XCTAssertEqual(client.cryptoStore.loadSessionToken(profileID: testProfileID), "real-session-token-for-test")
+    }
+
+    @MainActor
+    func testMemorySuggestionDecodingAndInboxBadgeAccounting() async throws {
+        let json = """
+        {
+          "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "workspace_id": "33333333-3333-4333-8333-333333333333",
+          "workspace_name": "Work",
+          "vault_id": "44444444-4444-4444-8444-444444444444",
+          "vault_name": "Engineering",
+          "scope": "memory-bank",
+          "category": "memory_bank_doc",
+          "classification": "general",
+          "trust_status": "proposed",
+          "source_origin": "agent",
+          "source_ref": "agent:OpenCode",
+          "title": "activeContext.md",
+          "content": "Working on memory suggestion notifications.",
+          "entities": ["OpenCode", "Glassgate"],
+          "contains_secret_warning": true,
+          "revision": "2",
+          "created_at": "2026-12-06T12:00:00Z",
+          "updated_at": "2026-12-06T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+
+        let item = try JSONDecoder().decode(MemorySuggestionItem.self, from: json)
+        XCTAssertEqual(item.workspace_name, "Work")
+        XCTAssertEqual(item.displayVaultName, "Engineering")
+        XCTAssertEqual(item.sourceAgentName, "OpenCode")
+        XCTAssertTrue(item.isMemoryBankDoc)
+        XCTAssertTrue(item.contains_secret_warning)
+        XCTAssertEqual(item.revision, 2)
+
+        let client = GlassgateClient()
+        client.enterDemoMode(source: .button)
+        let baselineCount = client.pendingApprovalsCount
+        client.memorySuggestions = [
+            item,
+            MemorySuggestionItem(
+                id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                trust_status: "confirmed",
+                title: "Already saved",
+                content: "Should not count as pending."
+            )
+        ]
+        XCTAssertEqual(client.pendingMemorySuggestions.count, 1)
+        XCTAssertEqual(client.pendingApprovalsCount, baselineCount + 1)
+
+        await client.confirmMemorySuggestion(item, decision: "confirmed")
+        XCTAssertEqual(client.pendingMemorySuggestions.count, 0)
+        XCTAssertEqual(client.pendingApprovalsCount, baselineCount)
+        XCTAssertEqual(client.statusNotice, "Saved to Memory")
+        client.exitDemoMode()
+        XCTAssertTrue(client.memorySuggestions.isEmpty)
     }
 }

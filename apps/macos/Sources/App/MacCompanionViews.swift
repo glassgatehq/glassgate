@@ -187,7 +187,7 @@ struct MacMainWindowView: View {
     private var watermarkEmphasis: GlassgateWatermarkBackground.Emphasis {
         switch store.selectedSection {
         case .approvals:
-            return store.pendingApprovals.isEmpty ? .prominent : .subtle
+            return (store.pendingApprovals.isEmpty && store.pendingMemorySuggestions.isEmpty) ? .prominent : .subtle
         case .activity:
             return store.receipts.isEmpty ? .prominent : .subtle
         case .device:
@@ -307,8 +307,8 @@ struct MacMainWindowView: View {
             ToolbarItem(placement: .principal) {
                 Picker("Section", selection: $store.selectedSection) {
                     ForEach(MacCompanionSection.allCases) { sec in
-                        if sec == .approvals && store.pendingApprovalsCount > 0 {
-                            Text("Approvals (\(store.pendingApprovalsCount))").tag(sec)
+                        if sec == .approvals && store.totalPendingInboxCount > 0 {
+                            Text("Approvals (\(store.totalPendingInboxCount))").tag(sec)
                         } else {
                             Text(sec.rawValue).tag(sec)
                         }
@@ -373,6 +373,7 @@ struct MacApprovalsView: View {
     @State private var selectedHistoryItem: MacApprovalItem?
 
     @State private var selectedPendingDetail: MacApprovalItem?
+    @State private var selectedMemorySuggestion: MacMemorySuggestionItem?
 
     enum InboxFilter: String, CaseIterable, Identifiable {
         case pending = "Waiting"
@@ -385,6 +386,21 @@ struct MacApprovalsView: View {
         store.pendingApprovals
     }
 
+    private var filteredMemorySuggestions: [MacMemorySuggestionItem] {
+        store.pendingMemorySuggestions
+    }
+
+    private var bulkConfirmableMemoryWorkspaceID: String? {
+        let items = filteredMemorySuggestions
+        guard items.count > 1, !items.contains(where: \.contains_secret_warning) else { return nil }
+        let wsIDs = Set(items.compactMap { $0.workspace_id ?? (store.activeWorkspaceID.isEmpty ? nil : store.activeWorkspaceID) })
+        guard wsIDs.count == 1, let onlyWS = wsIDs.first else { return nil }
+        if let ws = store.workspaces.first(where: { $0.id == onlyWS }), !ws.isOwner {
+            return nil
+        }
+        return onlyWS
+    }
+
     private var filteredHistory: [MacApprovalItem] {
         store.approvals.filter { $0.status != "pending" }
     }
@@ -393,7 +409,7 @@ struct MacApprovalsView: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Picker("View", selection: $filter) {
-                    Text(store.pendingApprovalsCount > 0 ? "Waiting (\(store.pendingApprovalsCount))" : "Waiting")
+                    Text(store.totalPendingInboxCount > 0 ? "Waiting (\(store.totalPendingInboxCount))" : "Waiting")
                         .tag(InboxFilter.pending)
                     Text("History").tag(InboxFilter.history)
                 }
@@ -415,7 +431,7 @@ struct MacApprovalsView: View {
             Divider()
 
             if filter == .pending {
-                if filteredPending.isEmpty {
+                if filteredPending.isEmpty && filteredMemorySuggestions.isEmpty {
                     ScrollView {
                         VStack(spacing: 20) {
                             VStack(spacing: 10) {
@@ -426,7 +442,7 @@ struct MacApprovalsView: View {
                                 Text("All Clear")
                                     .font(.title3.weight(.semibold))
 
-                                Text("When an AI asks to make a change, it appears here.")
+                                Text("When an AI asks to act or suggests a memory note, it appears here.")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
@@ -481,6 +497,37 @@ struct MacApprovalsView: View {
                                         onInspect: { selectedPendingDetail = item }
                                     )
                                 }
+
+                                if !filteredMemorySuggestions.isEmpty {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        HStack {
+                                            Label(
+                                                "Memory Suggestions (\(filteredMemorySuggestions.count))",
+                                                systemImage: "brain.head.profile"
+                                            )
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                            Spacer()
+                                            if let wsID = bulkConfirmableMemoryWorkspaceID {
+                                                Button("Save All") {
+                                                    Task { await store.confirmAllMemorySuggestions(workspaceID: wsID, decision: "confirmed") }
+                                                }
+                                                .buttonStyle(.link)
+                                                .font(.caption.weight(.semibold))
+                                            }
+                                        }
+                                        .padding(.horizontal, 4)
+                                        .padding(.top, filteredPending.isEmpty ? 0 : 6)
+
+                                        ForEach(filteredMemorySuggestions) { suggestion in
+                                            MacMemorySuggestionCard(
+                                                item: suggestion,
+                                                store: store,
+                                                onInspect: { selectedMemorySuggestion = suggestion }
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             .padding(14)
                         }
@@ -513,6 +560,231 @@ struct MacApprovalsView: View {
         .sheet(item: $selectedPendingDetail) { item in
             MacApprovalDetailSheet(item: item, store: store)
         }
+        .sheet(item: $selectedMemorySuggestion) { suggestion in
+            MacMemorySuggestionDetailSheet(item: suggestion, store: store)
+        }
+    }
+}
+
+private struct MacMemorySuggestionCard: View {
+    let item: MacMemorySuggestionItem
+    @ObservedObject var store: MacCompanionStore
+    let onInspect: () -> Void
+
+    private var isSpaceOwner: Bool {
+        let wsId = item.workspace_id ?? store.activeWorkspaceID
+        guard let ws = store.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
+    private var isBusy: Bool {
+        store.busyMemoryIDs.contains(item.id)
+    }
+
+    private var contextLine: String {
+        var parts = [item.sourceAgentName, item.displayVaultName]
+        if store.workspaces.count > 1, let ws = item.workspace_name, !ws.isEmpty {
+            parts.append(ws)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onInspect) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.glassgateAccent.opacity(0.12))
+                            Image(systemName: item.isMemoryBankDoc ? "doc.text.fill" : "brain.head.profile")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.glassgateAccent)
+                        }
+                        .frame(width: 28, height: 28)
+
+                        Spacer()
+
+                        if item.contains_secret_warning {
+                            MacStatusTag(text: "Secret Warning", color: .orange, systemImage: "exclamationmark.triangle.fill")
+                        } else {
+                            MacStatusTag(text: item.isMemoryBankDoc ? "Project Doc" : "Memory", color: .glassgateAccent)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+
+                        Text(item.content)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 4) {
+                            Text(contextLine)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if item.contains_secret_warning {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Looks like a password, API key, or private key. Decline instead of storing secrets in Memory.")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if isSpaceOwner {
+                HStack(spacing: 10) {
+                    Button("Decline", role: .destructive) {
+                        Task { await store.confirmMemorySuggestion(item, decision: "rejected") }
+                    }
+                    .macSecondaryButtonStyle()
+                    .disabled(isBusy)
+
+                    Spacer()
+
+                    Button {
+                        Task { await store.confirmMemorySuggestion(item, decision: "confirmed") }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBusy {
+                                ProgressView().controlSize(.small)
+                                Text("Saving…")
+                            } else {
+                                Image(systemName: "checkmark")
+                                Text("Save to Memory")
+                            }
+                        }
+                    }
+                    .macPrimaryButtonStyle()
+                    .disabled(isBusy)
+                }
+            } else {
+                Text("Only a Space owner can approve or decline memory suggestions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .macContentCard(cornerRadius: 12)
+    }
+}
+
+private struct MacMemorySuggestionDetailSheet: View {
+    let item: MacMemorySuggestionItem
+    @ObservedObject var store: MacCompanionStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var isSpaceOwner: Bool {
+        let wsId = item.workspace_id ?? store.activeWorkspaceID
+        guard let ws = store.workspaces.first(where: { $0.id == wsId }) else {
+            return true
+        }
+        return ws.isOwner
+    }
+
+    private var isBusy: Bool {
+        store.busyMemoryIDs.contains(item.id)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Memory Suggestion")
+                    .font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Divider()
+            Form {
+                if item.contains_secret_warning {
+                    Section {
+                        Label(
+                            "This suggestion may contain a secret or private key. Decline it instead of storing credentials in Memory.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .foregroundStyle(.orange)
+                    }
+                }
+                Section("Suggested Content") {
+                    LabeledContent("Title", value: item.title)
+                    Text(item.content)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Section("Details") {
+                    LabeledContent("Suggested by", value: item.sourceAgentName)
+                    LabeledContent("Memory Vault", value: item.displayVaultName)
+                    if let wsName = item.workspace_name, !wsName.isEmpty {
+                        LabeledContent("Space", value: wsName)
+                    }
+                    LabeledContent("Scope", value: item.scope)
+                    LabeledContent("Category", value: item.category)
+                    if !item.created_at.isEmpty {
+                        LabeledContent("Suggested", value: MacDateFormatter.relative(item.created_at))
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            if isSpaceOwner {
+                Divider()
+                HStack(spacing: 10) {
+                    Button("Decline", role: .destructive) {
+                        Task {
+                            await store.confirmMemorySuggestion(item, decision: "rejected")
+                            dismiss()
+                        }
+                    }
+                    .macSecondaryButtonStyle()
+                    .disabled(isBusy)
+
+                    Spacer()
+
+                    Button {
+                        Task {
+                            await store.confirmMemorySuggestion(item, decision: "confirmed")
+                            dismiss()
+                        }
+                    } label: {
+                        Label("Save to Memory", systemImage: "checkmark")
+                    }
+                    .macPrimaryButtonStyle()
+                    .disabled(isBusy)
+                }
+                .padding(14)
+            }
+        }
+        .frame(width: 400, height: 440)
     }
 }
 

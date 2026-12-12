@@ -460,6 +460,8 @@ function ConsentContent() {
         const names = mr.vaults.slice(0, 2).map((r) => vaultMap.get(r.vaultId) ?? 'Vault');
         parts.push(`Memory: ${names.join(', ')}${mr.vaults.length > 2 ? ` +${mr.vaults.length - 2}` : ''}`);
       }
+    } else if (capMemWrite && (selectionMode === 'custom' || chosenProfile?.base_preset !== 'read-only')) {
+      parts.push('Memory (all vaults · write)');
     } else if (capMemPropose && (selectionMode === 'custom' || chosenProfile?.base_preset !== 'read-only')) {
       parts.push('Memory (all vaults · propose)');
     } else if (capMemRead) {
@@ -469,7 +471,7 @@ function ConsentContent() {
       parts.push('Skills');
     }
     return parts.length > 0 ? parts.join(' · ') : 'No sources enabled';
-  }, [capMcp, capMemPropose, capMemRead, capSkills, info?.connections, info?.memoryVaults, appModes, selectionMode, chosenProfile]);
+  }, [capMcp, capMemWrite, capMemPropose, capMemRead, capSkills, info?.connections, info?.memoryVaults, appModes, selectionMode, chosenProfile]);
 
   async function submitDecision(decision: 'allow' | 'deny') {
     setSubmitting(decision);

@@ -87,7 +87,7 @@ export async function sendGenericApnsNotification(
   apnsConfig: ApnsConfig,
   deviceToken: string,
   approvalId: string,
-  options?: { title?: string; body?: string; kind?: string },
+  options?: { title?: string; body?: string; kind?: string; category?: string; memoryId?: string; count?: number },
 ): Promise<{ delivered: boolean; status: string }> {
   if (
     !apnsConfig.keyId ||
@@ -111,7 +111,13 @@ export async function sendGenericApnsNotification(
 
   const host = apnsConfig.useSandbox !== false ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com';
 
-  // Strictly generic opaque payload: NO secret values, NO commit diffs, NO message bodies!
+  // Strictly generic opaque payload: NO secret values, NO commit diffs, NO message bodies, NO memory text!
+  const category =
+    options?.category !== undefined
+      ? options.category
+      : options?.kind === 'test'
+        ? undefined
+        : 'APPROVAL_REQUEST';
   const payload = JSON.stringify({
     aps: {
       alert: {
@@ -119,11 +125,19 @@ export async function sendGenericApnsNotification(
         body: options?.body ?? 'Open Glassgate to review and authorize a pending request.',
       },
       sound: 'default',
-      ...(options?.kind === 'test' ? {} : { category: 'APPROVAL_REQUEST' }),
+      ...(category ? { category } : {}),
     },
     glassgate: {
-      approvalId,
-      ...(options?.kind ? { kind: options.kind } : {}),
+      ...(options?.kind === 'memory_suggestion'
+        ? {
+            kind: 'memory_suggestion',
+            ...(options.memoryId ? { memoryId: options.memoryId } : {}),
+            ...(typeof options.count === 'number' ? { count: options.count } : {}),
+          }
+        : {
+            approvalId,
+            ...(options?.kind ? { kind: options.kind } : {}),
+          }),
     },
   });
 
@@ -239,7 +253,7 @@ export async function runWorkerSweep(
     id: string;
     workspace_id: string;
     job_type: string;
-    payload: { approvalId?: string };
+    payload: { approvalId?: string; memoryId?: string; count?: number };
   }>(
     `UPDATE jobs SET status = 'running', locked_at = now(), attempts = attempts + 1
      WHERE id IN (
@@ -256,6 +270,7 @@ export async function runWorkerSweep(
     try {
       if (
         (job.job_type === 'apns.notify_approval' && job.payload.approvalId) ||
+        job.job_type === 'apns.notify_memory_suggestion' ||
         job.job_type === 'apns.notify_test'
       ) {
         const subs = await pool.query<{ apns_token_enc: Buffer | null; environment: string | null }>(
@@ -296,6 +311,9 @@ export async function runWorkerSweep(
         }
 
         const isTest = job.job_type === 'apns.notify_test';
+        const isMemorySuggestion = job.job_type === 'apns.notify_memory_suggestion';
+        const suggestionCount =
+          typeof job.payload.count === 'number' && job.payload.count > 1 ? Math.floor(job.payload.count) : 1;
         let deliveredCount = 0;
         let attemptedCount = 0;
         const failureStatuses: string[] = [];
@@ -310,21 +328,38 @@ export async function runWorkerSweep(
           const res = await sendGenericApnsNotification(
             { ...apnsConfig, useSandbox },
             target.token,
-            job.payload.approvalId ?? 'test-ping',
+            job.payload.approvalId ?? job.payload.memoryId ?? 'test-ping',
             isTest
               ? {
                   title: 'Glassgate Test Notification',
                   body: 'Push notifications to this device are working.',
                   kind: 'test',
                 }
-              : undefined,
+              : isMemorySuggestion
+                ? {
+                    title: suggestionCount > 1 ? 'Glassgate Memory Suggestions' : 'Glassgate Memory Suggestion',
+                    body:
+                      suggestionCount > 1
+                        ? `Open Glassgate to review ${suggestionCount} new memory suggestions.`
+                        : 'Open Glassgate to review a new memory suggestion.',
+                    kind: 'memory_suggestion',
+                    category: 'MEMORY_SUGGESTION',
+                    memoryId: job.payload.memoryId,
+                    count: suggestionCount,
+                  }
+                : undefined,
           );
           if (res.delivered) {
             deliveredCount++;
           } else {
             failureStatuses.push(res.status);
             logger.warn(
-              { approvalId: job.payload.approvalId, jobType: job.job_type, status: res.status },
+              {
+                approvalId: job.payload.approvalId,
+                memoryId: job.payload.memoryId,
+                jobType: job.job_type,
+                status: res.status,
+              },
               'APNs delivery skipped or failed',
             );
           }

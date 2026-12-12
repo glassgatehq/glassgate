@@ -475,8 +475,69 @@ export function resolveGrantTargetString(
     };
   }
 
+  if (grantMode === 'trust_connection') {
+    const id = policy.connectionId ?? policy.defaultTargetId;
+    const expected = `firewall_private:${id}`;
+    if (requestedGrantTarget && requestedGrantTarget !== expected) {
+      throw new ApprovalError(
+        'INVALID_GRANT_TARGET',
+        'Requested grantTarget does not match this approval connection scope',
+      );
+    }
+    return {
+      targetKind: 'connection',
+      targetId: id,
+      accessMode: policy.accessMode,
+      grantTarget: expected,
+    };
+  }
+
+  const derivedToolId =
+    policy.connectionId && policy.toolName
+      ? `${policy.connectionId}:${policy.toolName}`
+      : policy.provider && policy.toolName
+        ? `${policy.provider}:${policy.toolName}`
+        : policy.defaultTargetId;
+
+  if (grantMode === 'tool_always') {
+    const expected = `tool:${derivedToolId}`;
+    if (requestedGrantTarget && requestedGrantTarget !== expected) {
+      throw new ApprovalError(
+        'INVALID_GRANT_TARGET',
+        'Requested grantTarget cannot widen or alter a tool_always approval',
+      );
+    }
+    return {
+      targetKind: 'tool',
+      targetId: derivedToolId,
+      accessMode: 'write',
+      grantTarget: expected,
+    };
+  }
+
+  const defaultGrantTarget = `${policy.targetKind}:${policy.defaultTargetId}`;
+
   if (requestedGrantTarget) {
-    if (requestedGrantTarget.startsWith('tool:')) {
+    if (requestedGrantTarget === defaultGrantTarget) {
+      return {
+        targetKind: policy.targetKind,
+        targetId: policy.defaultTargetId,
+        accessMode: policy.accessMode,
+        grantTarget: defaultGrantTarget,
+      };
+    }
+
+    // Only permit narrowing a connection-scoped approval down to this approval's own specific tool
+    const allowedNarrowToolTargets = new Set<string>();
+    if (policy.targetKind === 'connection' && policy.toolName) {
+      if (policy.connectionId) {
+        allowedNarrowToolTargets.add(`tool:${policy.connectionId}:${policy.toolName}`);
+      }
+      if (policy.provider) {
+        allowedNarrowToolTargets.add(`tool:${policy.provider}:${policy.toolName}`);
+      }
+    }
+    if (allowedNarrowToolTargets.has(requestedGrantTarget)) {
       return {
         targetKind: 'tool',
         targetId: requestedGrantTarget.slice('tool:'.length),
@@ -484,54 +545,18 @@ export function resolveGrantTargetString(
         grantTarget: requestedGrantTarget,
       };
     }
-    if (requestedGrantTarget.startsWith('connection:')) {
-      return {
-        targetKind: 'connection',
-        targetId: requestedGrantTarget.slice('connection:'.length),
-        accessMode: policy.accessMode,
-        grantTarget: requestedGrantTarget,
-      };
-    }
-    if (requestedGrantTarget.startsWith('memory_vault:')) {
-      return {
-        targetKind: 'memory_vault',
-        targetId: requestedGrantTarget.slice('memory_vault:'.length),
-        accessMode: policy.accessMode,
-        grantTarget: requestedGrantTarget,
-      };
-    }
-  }
 
-  if (grantMode === 'trust_connection') {
-    const id = policy.connectionId ?? policy.defaultTargetId;
-    return {
-      targetKind: 'connection',
-      targetId: id,
-      accessMode: policy.accessMode,
-      grantTarget: `firewall_private:${id}`,
-    };
-  }
-
-  if (grantMode === 'tool_always') {
-    const id =
-      policy.connectionId && policy.toolName
-        ? `${policy.connectionId}:${policy.toolName}`
-        : policy.provider && policy.toolName
-          ? `${policy.provider}:${policy.toolName}`
-          : policy.defaultTargetId;
-    return {
-      targetKind: 'tool',
-      targetId: id,
-      accessMode: 'write',
-      grantTarget: `tool:${id}`,
-    };
+    throw new ApprovalError(
+      'INVALID_GRANT_TARGET',
+      'Requested grantTarget is outside the scope of this approval',
+    );
   }
 
   return {
     targetKind: policy.targetKind,
     targetId: policy.defaultTargetId,
     accessMode: policy.accessMode,
-    grantTarget: `${policy.targetKind}:${policy.defaultTargetId}`,
+    grantTarget: defaultGrantTarget,
   };
 }
 
@@ -743,6 +768,7 @@ export class ApprovalError extends Error {
       | 'DEVICE_REVOKED'
       | 'GRANT_CONSUMED'
       | 'GRANT_MODE_NOT_PERMITTED'
+      | 'INVALID_GRANT_TARGET'
       | 'FORBIDDEN'
       | 'FEATURE_DISABLED'
       | 'SAFETY_CEILING_EXCEEDED'

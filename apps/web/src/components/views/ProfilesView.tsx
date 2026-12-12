@@ -777,6 +777,15 @@ export function ProfilesView({
                     onClick={() => {
                       setBasePreset(id);
                       if (id === 'read-only') {
+                        setMemoryRouting((prev) =>
+                          prev.mode === 'selected'
+                            ? {
+                                mode: 'selected',
+                                vaults: prev.vaults.map((v) => ({ vaultId: v.vaultId, access: 'read' as const })),
+                                defaultWriteVaultId: null,
+                              }
+                            : { ...prev, defaultWriteVaultId: null },
+                        );
                         setScopes((prev) => {
                           const preserved = prev.filter(
                             (s) =>

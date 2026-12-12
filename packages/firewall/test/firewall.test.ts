@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
-import { FirewallHookSchema } from '@glassgate/contracts';
+import { CloudflareClefModelSchema, FirewallHookSchema } from '@glassgate/contracts';
 import {
   BUILTIN_CONNECTOR_PROFILES,
   ConnectorProfileRegistry,
   FirewallEngine,
+  FirewallProviderClient,
   LEGACY_BUILTIN_DESTRUCTIVE_ACTION_CONDITIONS,
   BUILTIN_DESTRUCTIVE_ACTION_CONDITION,
   computeToolDefinitionDigest,
@@ -1485,5 +1486,33 @@ describe('@glassgate/firewall', () => {
     });
     expect(seenQuestions).toContain('custom_block');
     expect(targetedConnRes.effectiveOutcome).toBe('block');
+  });
+
+  it('rejects non-allowlisted and path-traversal cloudflareModel values before calling Cloudflare API', async () => {
+    expect(CloudflareClefModelSchema.safeParse('@cf/cloudflare/clef-flash').success).toBe(true);
+    expect(CloudflareClefModelSchema.safeParse('@cf/cloudflare/clef').success).toBe(true);
+    expect(CloudflareClefModelSchema.safeParse('@cf/cloudflare/clef-omni').success).toBe(true);
+    expect(CloudflareClefModelSchema.safeParse('../../../memberships').success).toBe(false);
+    expect(CloudflareClefModelSchema.safeParse('@cf/meta/llama-3-8b-instruct').success).toBe(false);
+
+    let fetchCalls = 0;
+    const provider = new FirewallProviderClient({
+      cloudflareAccountId: 'acct-test-1234',
+      cloudflareApiToken: 'cf-token-example',
+      cloudflareModel: '../../../memberships',
+      fetchImpl: (async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ result: { answers: {} } }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    await expect(
+      provider.evaluateSystemOne({
+        preferredProvider: 'cloudflare_clef',
+        state: 'state',
+        questions: [{ id: 'q1', instructions: 'Is this risky?' }],
+      }),
+    ).rejects.toThrow(/Unsupported Cloudflare Clef model/);
+    expect(fetchCalls).toBe(0);
   });
 });

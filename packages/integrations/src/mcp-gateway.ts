@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import type { SecretHandle } from '@glassgate/credentials';
-import { validateOutboundUrl } from './ssrf.js';
+import { isBlockedIp, SsrfBlockedError, validateOutboundUrl } from './ssrf.js';
 import { globalToolMetrics } from './metrics.js';
 import { UpstreamInsufficientScopeError, UpstreamUnauthorizedError } from './errors.js';
 
@@ -268,16 +269,56 @@ export function httpRequest(
   });
 }
 
-async function assertAllowedMcpUrl(rawUrl: string, allowInsecureLocal = false): Promise<URL> {
+export async function assertAllowedMcpUrl(rawUrl: string, allowInsecureLocal = false): Promise<URL> {
   const parsed = new URL(rawUrl);
   if (
     allowInsecureLocal &&
     parsed.protocol === 'http:' &&
     (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
   ) {
+    if (parsed.username || parsed.password) {
+      throw new SsrfBlockedError('URL credentials are not allowed');
+    }
     return parsed;
   }
   return validateOutboundUrl(rawUrl);
+}
+
+/**
+ * Strictly validates an untrusted OAuth `authorization_endpoint` before returning it
+ * to a browser client. Blocks `javascript:`, `data:`, `http:` (except loopback when
+ * explicitly enabled), embedded credentials, internal hostnames, and private IP literals.
+ */
+export function assertSafeBrowserAuthorizeUrl(rawUrl: string, allowInsecureLocal = false): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new SsrfBlockedError('Invalid OAuth authorization_endpoint URL');
+  }
+  if (parsed.username || parsed.password) {
+    throw new SsrfBlockedError('OAuth authorization_endpoint must not contain credentials');
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (
+    allowInsecureLocal &&
+    parsed.protocol === 'http:' &&
+    (hostname === '127.0.0.1' || hostname === 'localhost')
+  ) {
+    return parsed;
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new SsrfBlockedError(
+      `Blocked OAuth authorization_endpoint protocol ${parsed.protocol}; HTTPS required`,
+    );
+  }
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+    throw new SsrfBlockedError(`Blocked internal OAuth authorization_endpoint host: ${hostname}`);
+  }
+  if (net.isIP(hostname) && isBlockedIp(hostname)) {
+    throw new SsrfBlockedError(`Blocked private IP in OAuth authorization_endpoint: ${hostname}`);
+  }
+  return parsed;
 }
 
 /**
@@ -576,8 +617,17 @@ export async function discoverUpstreamMcpOAuth(
     : [];
   const authServer = authServers[0] ?? origin;
   const prmScopes = Array.isArray(prm?.scopes_supported) ? prm.scopes_supported.map(String).filter(Boolean) : null;
-  const resourceDocumentation =
-    typeof prm?.resource_documentation === 'string' ? prm.resource_documentation : undefined;
+  const rawResourceDoc =
+    typeof prm?.resource_documentation === 'string' ? prm.resource_documentation.trim() : undefined;
+  let resourceDocumentation: string | undefined;
+  if (rawResourceDoc) {
+    try {
+      assertSafeBrowserAuthorizeUrl(rawResourceDoc, allowLocal);
+      resourceDocumentation = rawResourceDoc;
+    } catch {
+      resourceDocumentation = undefined;
+    }
+  }
 
   // 3. Fetch RFC 8414 Authorization Server Metadata (path-aware + root fallback)
   const authOrigin = new URL(authServer);
@@ -632,6 +682,15 @@ export async function discoverUpstreamMcpOAuth(
     };
   }
 
+  // Strictly validate untrusted upstream OAuth endpoints before accepting or returning them:
+  // - authorization_endpoint must be a safe browser HTTPS URL (blocks javascript:, data:, internal hosts)
+  // - token_endpoint must pass full outbound SSRF/DNS validation
+  const safeAuthorizationEndpoint = assertSafeBrowserAuthorizeUrl(
+    asMeta.authorization_endpoint,
+    allowLocal,
+  ).toString();
+  const safeTokenEndpoint = (await assertAllowedMcpUrl(asMeta.token_endpoint, allowLocal)).toString();
+
   const supportedAuthMethods = Array.isArray(asMeta.token_endpoint_auth_methods_supported)
     ? asMeta.token_endpoint_auth_methods_supported.map(String)
     : [];
@@ -649,8 +708,8 @@ export async function discoverUpstreamMcpOAuth(
     resource: typeof prm?.resource === 'string' ? prm.resource : target.toString(),
     ...(resourceDocumentation ? { resourceDocumentation } : {}),
     authorizationServer: authServer,
-    authorizationEndpoint: asMeta.authorization_endpoint,
-    tokenEndpoint: asMeta.token_endpoint,
+    authorizationEndpoint: safeAuthorizationEndpoint,
+    tokenEndpoint: safeTokenEndpoint,
     registrationEndpoint:
       typeof asMeta.registration_endpoint === 'string' ? asMeta.registration_endpoint : undefined,
     clientIdMetadataDocumentSupported,

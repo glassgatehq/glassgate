@@ -77,6 +77,10 @@ struct DeviceView: View {
                         }
 
                         Spacer()
+
+                        if client.isDemoMode {
+                            StatusTag(text: "Demo", color: .accentColor, systemImage: "play.circle.fill")
+                        }
                     }
                     .padding(.vertical, 4)
 
@@ -102,6 +106,26 @@ struct DeviceView: View {
                     }
                 }
 
+                if client.isDemoMode {
+                    Section {
+                        Button {
+                            showPairingSheet = true
+                        } label: {
+                            Label("Pair Real Server", systemImage: "qrcode.viewfinder")
+                        }
+
+                        Button {
+                            client.resetDemoMode()
+                        } label: {
+                            Label("Reset Demo Data", systemImage: "arrow.counterclockwise")
+                        }
+                    } header: {
+                        Text("Demo Mode")
+                    } footer: {
+                        Text("You are exploring glassgate with local sample data. No server connection or account is required.")
+                    }
+                }
+
                 // Simple, Human Essentials
                 Section {
                     if client.enableDiagnostics {
@@ -109,7 +133,7 @@ struct DeviceView: View {
                             Label {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Notifications")
-                                    Text("Alerts when an AI asks to act")
+                                    Text("Alerts for approvals and memory suggestions")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -136,7 +160,11 @@ struct DeviceView: View {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Face ID Lock")
-                                Text("Hardware key stays on this iPhone")
+                                Text(
+                                    client.isDemoMode
+                                        ? "Simulated locally in Demo Mode"
+                                        : "Hardware key stays on this iPhone"
+                                )
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -145,7 +173,7 @@ struct DeviceView: View {
                                 .foregroundStyle(.tint)
                         }
                         Spacer()
-                        Text("Active")
+                        Text(client.isDemoMode ? "Demo" : "Active")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -153,9 +181,13 @@ struct DeviceView: View {
                     Text("This iPhone")
                 } footer: {
                     Text(
-                        client.enableDiagnostics && client.serverPushStatus?.apnsConfigured == false
-                            ? "This server doesn't send push alerts to iPhone. New requests appear when you open glassgate, in the Web Cockpit, and in the Mac menu bar app. Your Face ID key stays on this iPhone."
-                            : "Your Face ID key stays on this iPhone and is never shared."
+                        client.isDemoMode
+                            ? "Pair with a Glassgate server to create a hardware-backed Secure Enclave key on this iPhone."
+                            : (
+                                client.enableDiagnostics && client.serverPushStatus?.apnsConfigured == false
+                                    ? "This server doesn't send push alerts to iPhone. New requests appear when you open glassgate, in the Web Cockpit, and in the Mac menu bar app. Your Face ID key stays on this iPhone."
+                                    : "Your Face ID key stays on this iPhone and is never shared."
+                            )
                     )
                 }
 
@@ -224,20 +256,24 @@ struct DeviceView: View {
                         )
                     }
 
-                    Button("Disconnect This iPhone", role: .destructive) {
+                    Button(client.isDemoMode ? "Exit Demo Mode" : "Disconnect This iPhone", role: .destructive) {
                         confirmDisconnect = true
                     }
                     .confirmationDialog(
-                        "Disconnect this iPhone?",
+                        client.isDemoMode ? "Exit Demo Mode?" : "Disconnect this iPhone?",
                         isPresented: $confirmDisconnect,
                         titleVisibility: .visible
                     ) {
-                        Button("Disconnect iPhone", role: .destructive) {
+                        Button(client.isDemoMode ? "Exit Demo Mode" : "Disconnect iPhone", role: .destructive) {
                             Task { await client.disconnectCurrentDevice() }
                         }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("This removes this iPhone's pairing. You can pair again anytime with a QR code.")
+                        Text(
+                            client.isDemoMode
+                                ? "Returns to the pairing screen and clears temporary demo changes."
+                                : "This removes this iPhone's pairing. You can pair again anytime with a QR code."
+                        )
                     }
                 } footer: {
                     Text("glassgate v\(GlassgateClient.appVersion)")
@@ -274,9 +310,13 @@ struct DeviceDiagnosticsView: View {
             Section {
                 HStack {
                     Label("Live Stream (SSE)", systemImage: "bolt.horizontal.circle.fill")
-                        .foregroundStyle(.primary, client.sseConnected ? .green : (client.sseConnecting ? .orange : .secondary))
+                        .foregroundStyle(.primary, client.isDemoMode ? .accentColor : (client.sseConnected ? .green : (client.sseConnecting ? .orange : .secondary)))
                     Spacer()
-                    if client.sseConnected {
+                    if client.isDemoMode {
+                        Text("Demo (Simulated)")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.tint)
+                    } else if client.sseConnected {
                         Text("Connected")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.green)
@@ -350,7 +390,11 @@ struct DeviceDiagnosticsView: View {
                         } else if let status = connectionCheckStatus {
                             Text(status)
                                 .font(.caption)
-                                .foregroundStyle(status.hasPrefix("Connected") ? .green : .orange)
+                                .foregroundStyle(
+                                    status.hasPrefix("Connected")
+                                        ? Color.green
+                                        : (status.hasPrefix("Demo") ? Color.accentColor : Color.orange)
+                                )
                                 .lineLimit(1)
                         }
                     }
@@ -444,13 +488,17 @@ struct DeviceDiagnosticsView: View {
                 .disabled(isTestingApproval)
 
                 Button {
-                    Task {
-                        if await client.authenticateForSensitiveAction(reason: "Re-pair this iPhone with glassgate") {
-                            showPairingSheet = true
+                    if client.isDemoMode {
+                        showPairingSheet = true
+                    } else {
+                        Task {
+                            if await client.authenticateForSensitiveAction(reason: "Re-pair this iPhone with glassgate") {
+                                showPairingSheet = true
+                            }
                         }
                     }
                 } label: {
-                    Label("Re-pair iPhone", systemImage: "qrcode.viewfinder")
+                    Label(client.isDemoMode ? "Pair Real Server" : "Re-pair iPhone", systemImage: "qrcode.viewfinder")
                 }
             }
 
@@ -458,9 +506,17 @@ struct DeviceDiagnosticsView: View {
                 Section("Hardware Key") {
                     AdaptiveFactRow(
                         label: "Key Storage",
-                        value: client.cryptoStore.usesSecureEnclave ? "Secure Enclave (P-256)" : "Keychain P-256"
+                        value: client.isDemoMode
+                            ? "Demo Mode (No Key Stored)"
+                            : (client.cryptoStore.usesSecureEnclave ? "Secure Enclave (P-256)" : "Keychain P-256")
                     )
-                    if isFingerprintRevealed {
+                    if client.isDemoMode {
+                        AdaptiveFactRow(
+                            label: "Fingerprint",
+                            value: "Not created in Demo Mode",
+                            valueColor: .secondary
+                        )
+                    } else if isFingerprintRevealed {
                         Button {
                             UIPasteboard.general.string = dev.fingerprint
                             copiedFingerprint = true

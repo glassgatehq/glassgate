@@ -33,9 +33,17 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSFaceIDUsageDescription: "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate."
         INFOPLIST_KEY_NSCameraUsageDescription: "Scan glassgate pairing QR codes."
-        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES
-        INFOPLIST_KEY_CFBundleURLTypes:
-          - CFBundleURLSchemes:
+    info:
+      path: Glassgate/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.glassgate.companion
+            CFBundleURLSchemes:
               - glassgate
     entitlements:
       path: Glassgate/Glassgate.entitlements
