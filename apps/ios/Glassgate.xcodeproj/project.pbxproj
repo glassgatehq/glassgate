@@ -11,6 +11,7 @@
 		0941F955C8258DC487320167 /* GlassgateTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1182C9D9C4C832331605E747 /* GlassgateTheme.swift */; };
 		140FD15769C4F45FA630D57B /* FirewallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DE71B061DA2A45CD41C88B1 /* FirewallView.swift */; };
 		330AD9A6CACDC5CCCB02EB93 /* ApprovalsInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57D9D1B489B23184800351A6 /* ApprovalsInboxView.swift */; };
+		3623B3AE37917EDFF8E5825D /* GlassgateDemoMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6095136F089AB0ABF980B8D /* GlassgateDemoMode.swift */; };
 		4F8BF36040C0E6EF0581EA0E /* DevicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F91E8B2454CEEEDCC8B9E29 /* DevicesView.swift */; };
 		685268BE27D6C4BD6767E8A5 /* GlassgateApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3966B08520CFBC7BF575778D /* GlassgateApp.swift */; };
 		6E70C2E5C3F0DADC998DF808 /* GlassgatePinnedSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A2824A635A6F1260AAF2643 /* GlassgatePinnedSession.swift */; };
@@ -38,6 +39,7 @@
 		1AABADB3D393E89144647D9E /* DeviceCryptoStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCryptoStore.swift; sourceTree = "<group>"; };
 		1F91E8B2454CEEEDCC8B9E29 /* DevicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesView.swift; sourceTree = "<group>"; };
 		3966B08520CFBC7BF575778D /* GlassgateApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateApp.swift; sourceTree = "<group>"; };
+		39ABDEB300068979F22BF6B5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		3A7B4E8E5DA5CE1357B1E92F /* GlassgateClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateClient.swift; sourceTree = "<group>"; };
 		50122EF52194F3AEEAB950EA /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
 		57D9D1B489B23184800351A6 /* ApprovalsInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsInboxView.swift; sourceTree = "<group>"; };
@@ -49,6 +51,7 @@
 		79728D65B5156B3BFA6A282E /* BrandLogos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrandLogos.swift; sourceTree = "<group>"; };
 		AC6D6669664692D52B58F590 /* Glassgate.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Glassgate.entitlements; sourceTree = "<group>"; };
 		B0003DAD624849C02E5B6902 /* LogsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsView.swift; sourceTree = "<group>"; };
+		C6095136F089AB0ABF980B8D /* GlassgateDemoMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateDemoMode.swift; sourceTree = "<group>"; };
 		EDEC663F14694FF23541844D /* GlassgateTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = GlassgateTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateTelemetry.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -66,9 +69,11 @@
 				AC6D6669664692D52B58F590 /* Glassgate.entitlements */,
 				3966B08520CFBC7BF575778D /* GlassgateApp.swift */,
 				3A7B4E8E5DA5CE1357B1E92F /* GlassgateClient.swift */,
+				C6095136F089AB0ABF980B8D /* GlassgateDemoMode.swift */,
 				5A2824A635A6F1260AAF2643 /* GlassgatePinnedSession.swift */,
 				FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */,
 				1182C9D9C4C832331605E747 /* GlassgateTheme.swift */,
+				39ABDEB300068979F22BF6B5 /* Info.plist */,
 				B0003DAD624849C02E5B6902 /* LogsView.swift */,
 				50122EF52194F3AEEAB950EA /* QRScannerView.swift */,
 			);
@@ -205,6 +210,7 @@
 				140FD15769C4F45FA630D57B /* FirewallView.swift in Sources */,
 				685268BE27D6C4BD6767E8A5 /* GlassgateApp.swift in Sources */,
 				FF064A1B16BEC0C72396776D /* GlassgateClient.swift in Sources */,
+				3623B3AE37917EDFF8E5825D /* GlassgateDemoMode.swift in Sources */,
 				6E70C2E5C3F0DADC998DF808 /* GlassgatePinnedSession.swift in Sources */,
 				E228C67D629A2BEB30C02408 /* GlassgateTelemetry.swift in Sources */,
 				0941F955C8258DC487320167 /* GlassgateTheme.swift in Sources */,
@@ -235,9 +241,8 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Glassgate/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = glassgate;
-				INFOPLIST_KEY_CFBundleURLTypes = "[[\"CFBundleURLSchemes\": [\"glassgate\"]]]";
-				INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan glassgate pairing QR codes.";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -387,9 +392,8 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 3;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Glassgate/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = glassgate;
-				INFOPLIST_KEY_CFBundleURLTypes = "[[\"CFBundleURLSchemes\": [\"glassgate\"]]]";
-				INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan glassgate pairing QR codes.";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

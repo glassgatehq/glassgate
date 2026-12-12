@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import OSLog
 import UIKit
 import UserNotifications
@@ -71,6 +72,21 @@ public struct PairingPayload: Equatable, Sendable {
     public let instanceURL: String
     public let workspaceID: String
     public let tlsSpkiPins: [String]
+    public let isDemo: Bool
+
+    public init(
+        pairingToken: String,
+        instanceURL: String,
+        workspaceID: String,
+        tlsSpkiPins: [String] = [],
+        isDemo: Bool = false
+    ) {
+        self.pairingToken = pairingToken
+        self.instanceURL = instanceURL
+        self.workspaceID = workspaceID
+        self.tlsSpkiPins = tlsSpkiPins
+        self.isDemo = isDemo
+    }
 
     public static func parse(
         _ raw: String,
@@ -79,6 +95,16 @@ public struct PairingPayload: Equatable, Sendable {
     ) -> PairingPayload? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        if GlassgateDemoMode.isDemoPairingInput(trimmed) {
+            return PairingPayload(
+                pairingToken: GlassgateDemoMode.pairingCode,
+                instanceURL: GlassgateDemoMode.instanceURL,
+                workspaceID: GlassgateDemoMode.workspaceID,
+                tlsSpkiPins: [],
+                isDemo: true
+            )
+        }
 
         if let url = URL(string: trimmed),
            let scheme = url.scheme?.lowercased(),
@@ -151,6 +177,20 @@ public struct ApprovalGrantPolicy: Codable, Sendable {
     public let defaultGrantMode: String
     public let recoverableWhenExpired: Bool
     public let accessMode: String?
+
+    public init(
+        category: String,
+        permittedGrantModes: [String],
+        defaultGrantMode: String,
+        recoverableWhenExpired: Bool,
+        accessMode: String? = nil
+    ) {
+        self.category = category
+        self.permittedGrantModes = permittedGrantModes
+        self.defaultGrantMode = defaultGrantMode
+        self.recoverableWhenExpired = recoverableWhenExpired
+        self.accessMode = accessMode
+    }
 }
 
 public struct ApprovalTrustedFacts: Codable, Sendable {
@@ -166,6 +206,34 @@ public struct ApprovalTrustedFacts: Codable, Sendable {
     public let repoSlug: String?
     public let branch: String?
     public let messagePreview: String?
+
+    public init(
+        service: String? = nil,
+        provider: String? = nil,
+        tool: String? = nil,
+        toolId: String? = nil,
+        firewallStatus: String? = nil,
+        accessLevel: String? = nil,
+        plainImpacts: [String]? = nil,
+        repo: String? = nil,
+        title: String? = nil,
+        repoSlug: String? = nil,
+        branch: String? = nil,
+        messagePreview: String? = nil
+    ) {
+        self.service = service
+        self.provider = provider
+        self.tool = tool
+        self.toolId = toolId
+        self.firewallStatus = firewallStatus
+        self.accessLevel = accessLevel
+        self.plainImpacts = plainImpacts
+        self.repo = repo
+        self.title = title
+        self.repoSlug = repoSlug
+        self.branch = branch
+        self.messagePreview = messagePreview
+    }
 }
 
 public struct ApprovalItem: Codable, Identifiable, Sendable {
@@ -195,6 +263,62 @@ public struct ApprovalItem: Codable, Identifiable, Sendable {
     public let expires_at: String
     public let decided_at: String?
     public let created_at: String?
+
+    public init(
+        id: String,
+        workspace_id: String? = nil,
+        workspace_name: String? = nil,
+        workspace_slug: String? = nil,
+        subject_id: String? = nil,
+        agent_name: String? = nil,
+        agent_client_type: String? = nil,
+        action: String,
+        resource_summary: String,
+        destination: String,
+        key_fingerprint: String? = nil,
+        operation_digest: String,
+        policy_revision: Int = 0,
+        security_epoch: Int = 1,
+        status: String,
+        grant_mode: String? = nil,
+        grant_scope: String? = nil,
+        profile_id: String? = nil,
+        profile_name: String? = nil,
+        profile_agents_count: Int? = nil,
+        grant_policy: ApprovalGrantPolicy? = nil,
+        trusted_facts: ApprovalTrustedFacts? = nil,
+        agent_reported_reason: String? = nil,
+        expires_at: String,
+        decided_at: String? = nil,
+        created_at: String? = nil
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.workspace_slug = workspace_slug
+        self.subject_id = subject_id
+        self.agent_name = agent_name
+        self.agent_client_type = agent_client_type
+        self.action = action
+        self.resource_summary = resource_summary
+        self.destination = destination
+        self.key_fingerprint = key_fingerprint
+        self.operation_digest = operation_digest
+        self.policy_revision = policy_revision
+        self.security_epoch = security_epoch
+        self.status = status
+        self.grant_mode = grant_mode
+        self.grant_scope = grant_scope
+        self.profile_id = profile_id
+        self.profile_name = profile_name
+        self.profile_agents_count = profile_agents_count
+        self.grant_policy = grant_policy
+        self.trusted_facts = trusted_facts
+        self.agent_reported_reason = agent_reported_reason
+        self.expires_at = expires_at
+        self.decided_at = decided_at
+        self.created_at = created_at
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, workspace_id, workspace_name, workspace_slug, subject_id, agent_name, agent_client_type
@@ -286,6 +410,13 @@ public struct ReceiptResourceItem: Codable, Sendable, Hashable {
     public let resourceId: String
     public let displayLabel: String
     public let accessKind: String
+
+    public init(resourceType: String, resourceId: String, displayLabel: String, accessKind: String) {
+        self.resourceType = resourceType
+        self.resourceId = resourceId
+        self.displayLabel = displayLabel
+        self.accessKind = accessKind
+    }
 }
 
 public struct ReceiptItem: Codable, Identifiable, Sendable {
@@ -306,6 +437,44 @@ public struct ReceiptItem: Codable, Identifiable, Sendable {
     public let agent_reported_reason: String?
     public let resources: [ReceiptResourceItem]?
     public let created_at: String
+
+    public init(
+        id: String,
+        workspace_id: String? = nil,
+        workspace_name: String? = nil,
+        workspace_slug: String? = nil,
+        agent_name: String? = nil,
+        agent_client_type: String? = nil,
+        adapter: String,
+        action: String,
+        stage: String,
+        plain_summary: String,
+        destination: String? = nil,
+        result_status: String? = nil,
+        trace_id: String? = nil,
+        policy_revision: Int? = nil,
+        agent_reported_reason: String? = nil,
+        resources: [ReceiptResourceItem]? = nil,
+        created_at: String
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.workspace_slug = workspace_slug
+        self.agent_name = agent_name
+        self.agent_client_type = agent_client_type
+        self.adapter = adapter
+        self.action = action
+        self.stage = stage
+        self.plain_summary = plain_summary
+        self.destination = destination
+        self.result_status = result_status
+        self.trace_id = trace_id
+        self.policy_revision = policy_revision
+        self.agent_reported_reason = agent_reported_reason
+        self.resources = resources
+        self.created_at = created_at
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, workspace_id, workspace_name, workspace_slug, agent_name, agent_client_type
@@ -339,6 +508,12 @@ public struct WorkspaceProfileSummary: Codable, Identifiable, Equatable, Sendabl
     public let id: String
     public let name: String
     public let base_preset: String?
+
+    public init(id: String, name: String, base_preset: String? = nil) {
+        self.id = id
+        self.name = name
+        self.base_preset = base_preset
+    }
 }
 
 public struct WorkspaceSummary: Codable, Identifiable, Equatable, Sendable {
@@ -353,6 +528,26 @@ public struct WorkspaceSummary: Codable, Identifiable, Equatable, Sendable {
 
     /// A missing `role` (older servers) is treated as owner; the server still enforces owner-only actions.
     public var isOwner: Bool { role == nil || role == "owner" }
+
+    public init(
+        id: String,
+        name: String,
+        slug: String,
+        safety_ceiling: String = "none",
+        suspended: Bool = false,
+        connectionsCount: Int = 0,
+        profiles: [WorkspaceProfileSummary] = [],
+        role: String? = "owner"
+    ) {
+        self.id = id
+        self.name = name
+        self.slug = slug
+        self.safety_ceiling = safety_ceiling
+        self.suspended = suspended
+        self.connectionsCount = connectionsCount
+        self.profiles = profiles
+        self.role = role
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, slug, safety_ceiling, suspended, connectionsCount, profiles, role
@@ -380,6 +575,26 @@ public struct HarnessBindingSummary: Codable, Identifiable, Equatable, Sendable 
     public let profile_name: String?
     public let preset: String
     public let enabled: Bool
+
+    public init(
+        id: String,
+        workspace_id: String,
+        workspace_name: String? = nil,
+        agent_id: String,
+        profile_id: String? = nil,
+        profile_name: String? = nil,
+        preset: String = "balanced",
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.agent_id = agent_id
+        self.profile_id = profile_id
+        self.profile_name = profile_name
+        self.preset = preset
+        self.enabled = enabled
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, workspace_id, workspace_name, agent_id, profile_id, profile_name, preset, enabled
@@ -410,6 +625,32 @@ public struct HarnessSummary: Codable, Identifiable, Equatable, Sendable {
     public let effective_binding: HarnessBindingSummary?
     public let last_seen_at: String?
     public let bindings: [HarnessBindingSummary]
+
+    public init(
+        id: String,
+        name: String,
+        client_type: String = "cli",
+        routing_mode: String = "follow_user",
+        active_workspace_id: String? = nil,
+        status: String = "active",
+        effective_workspace_id: String? = nil,
+        effective_workspace_name: String? = nil,
+        effective_binding: HarnessBindingSummary? = nil,
+        last_seen_at: String? = nil,
+        bindings: [HarnessBindingSummary] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.client_type = client_type
+        self.routing_mode = routing_mode
+        self.active_workspace_id = active_workspace_id
+        self.status = status
+        self.effective_workspace_id = effective_workspace_id
+        self.effective_workspace_name = effective_workspace_name
+        self.effective_binding = effective_binding
+        self.last_seen_at = last_seen_at
+        self.bindings = bindings
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, client_type, routing_mode, active_workspace_id, status
@@ -443,6 +684,28 @@ public struct UserDeviceBinding: Codable, Identifiable, Equatable, Sendable {
     public let device_status: String
     public let acknowledged_epoch: Int?
     public let has_push: Bool
+
+    public init(
+        id: String,
+        workspace_id: String,
+        workspace_name: String,
+        user_device_id: String,
+        device_id: String,
+        enabled: Bool = true,
+        device_status: String = "active",
+        acknowledged_epoch: Int? = nil,
+        has_push: Bool = false
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.user_device_id = user_device_id
+        self.device_id = device_id
+        self.enabled = enabled
+        self.device_status = device_status
+        self.acknowledged_epoch = acknowledged_epoch
+        self.has_push = has_push
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, workspace_id, workspace_name, user_device_id, device_id, enabled
@@ -478,6 +741,38 @@ public struct UserDeviceSummary: Codable, Identifiable, Equatable, Sendable {
     public let last_seen_at: String?
     public let created_at: String
     public let bindings: [UserDeviceBinding]
+
+    public init(
+        id: String,
+        name: String,
+        platform: String,
+        status: String,
+        assign_mode: String = "all_spaces",
+        capabilities: [String]? = nil,
+        purpose: String = "approval",
+        algorithm: String = "ecdsa-p256-sha256",
+        fingerprint: String = "",
+        has_push: Bool = false,
+        apns_environment: String? = nil,
+        last_seen_at: String? = nil,
+        created_at: String = "",
+        bindings: [UserDeviceBinding] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.status = status
+        self.assign_mode = assign_mode
+        self.capabilities = capabilities
+        self.purpose = purpose
+        self.algorithm = algorithm
+        self.fingerprint = fingerprint
+        self.has_push = has_push
+        self.apns_environment = apns_environment
+        self.last_seen_at = last_seen_at
+        self.created_at = created_at
+        self.bindings = bindings
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, platform, status, assign_mode, capabilities, purpose
@@ -547,6 +842,12 @@ public struct ApnsJobSummary: Codable, Equatable, Sendable {
     public let status: String
     public let last_error: String?
     public let updated_at: String
+
+    public init(status: String, last_error: String? = nil, updated_at: String) {
+        self.status = status
+        self.last_error = last_error
+        self.updated_at = updated_at
+    }
 }
 
 public struct ServerPushStatus: Codable, Equatable, Sendable {
@@ -557,6 +858,24 @@ public struct ServerPushStatus: Codable, Equatable, Sendable {
     public let thisDeviceEnvironment: String?
     public let pushSubscriptionsCount: Int
     public let lastApnsJob: ApnsJobSummary?
+
+    public init(
+        apnsConfigured: Bool = false,
+        apnsBundleId: String? = nil,
+        apnsSandboxDefault: Bool? = nil,
+        thisDeviceHasPush: Bool = false,
+        thisDeviceEnvironment: String? = nil,
+        pushSubscriptionsCount: Int = 0,
+        lastApnsJob: ApnsJobSummary? = nil
+    ) {
+        self.apnsConfigured = apnsConfigured
+        self.apnsBundleId = apnsBundleId
+        self.apnsSandboxDefault = apnsSandboxDefault
+        self.thisDeviceHasPush = thisDeviceHasPush
+        self.thisDeviceEnvironment = thisDeviceEnvironment
+        self.pushSubscriptionsCount = pushSubscriptionsCount
+        self.lastApnsJob = lastApnsJob
+    }
 
     enum CodingKeys: String, CodingKey {
         case apnsConfigured, apnsBundleId, apnsSandboxDefault
@@ -662,6 +981,12 @@ public struct FirewallToolFinding: Codable, Equatable, Sendable {
     public let severity: String?
     public let code: String?
     public let detail: String?
+
+    public init(severity: String? = nil, code: String? = nil, detail: String? = nil) {
+        self.severity = severity
+        self.code = code
+        self.detail = detail
+    }
 }
 
 public struct FirewallFlaggedTool: Codable, Identifiable, Equatable, Sendable {
@@ -674,6 +999,28 @@ public struct FirewallFlaggedTool: Codable, Identifiable, Equatable, Sendable {
     public let connection_name: String?
     public let firewall_status: String
     public let firewall_findings: [FirewallToolFinding]?
+
+    public init(
+        id: String,
+        workspace_id: String? = nil,
+        workspace_name: String? = nil,
+        name: String,
+        description: String? = nil,
+        provider: String = "remote_mcp",
+        connection_name: String? = nil,
+        firewall_status: String = "poisoning_suspected",
+        firewall_findings: [FirewallToolFinding]? = nil
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.name = name
+        self.description = description
+        self.provider = provider
+        self.connection_name = connection_name
+        self.firewall_status = firewall_status
+        self.firewall_findings = firewall_findings
+    }
 
     public var displayName: String {
         let stripped = name.contains(":") ? String(name.split(separator: ":", maxSplits: 1).last ?? Substring(name)) : name
@@ -716,6 +1063,34 @@ public struct FirewallEventItem: Codable, Identifiable, Equatable, Sendable {
     public let latency_ms: Int
     public let created_at: String
 
+    public init(
+        id: String,
+        workspace_id: String? = nil,
+        workspace_name: String? = nil,
+        trace_id: String? = nil,
+        stage: String = "before_execute",
+        provider: String = "heuristic",
+        model: String? = nil,
+        outcome: String = "allow",
+        hook_id: String? = nil,
+        score: Double? = nil,
+        latency_ms: Int = 0,
+        created_at: String = ""
+    ) {
+        self.id = id
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.trace_id = trace_id
+        self.stage = stage
+        self.provider = provider
+        self.model = model
+        self.outcome = outcome
+        self.hook_id = hook_id
+        self.score = score
+        self.latency_ms = latency_ms
+        self.created_at = created_at
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, workspace_id, workspace_name, trace_id, stage, provider, model
         case outcome, hook_id, score, latency_ms, created_at
@@ -748,6 +1123,24 @@ public struct FirewallSpaceStatus: Codable, Identifiable, Equatable, Sendable {
     public let flagged_tools_count: Int
     public let blocked_count: Int
 
+    public init(
+        workspace_id: String,
+        workspace_name: String,
+        enabled: Bool = false,
+        mode: String = "enforce",
+        provider: String = "local_onnx",
+        flagged_tools_count: Int = 0,
+        blocked_count: Int = 0
+    ) {
+        self.workspace_id = workspace_id
+        self.workspace_name = workspace_name
+        self.enabled = enabled
+        self.mode = mode
+        self.provider = provider
+        self.flagged_tools_count = flagged_tools_count
+        self.blocked_count = blocked_count
+    }
+
     enum CodingKeys: String, CodingKey {
         case workspace_id, workspace_name, enabled, mode, provider, flagged_tools_count, blocked_count
     }
@@ -775,6 +1168,30 @@ public struct FirewallOverview: Codable, Equatable, Sendable {
     public let flaggedTools: [FirewallFlaggedTool]
     public let recentEvents: [FirewallEventItem]
     public let spaces: [FirewallSpaceStatus]
+
+    public init(
+        windowDays: Int = 30,
+        enabledSpacesCount: Int = 0,
+        totalSpacesCount: Int = 0,
+        activeMode: String = "off",
+        engines: FirewallEnginesStatus = FirewallEnginesStatus(),
+        summary: FirewallSummaryStats = FirewallSummaryStats(),
+        coverage: FirewallCoverageStats = FirewallCoverageStats(),
+        flaggedTools: [FirewallFlaggedTool] = [],
+        recentEvents: [FirewallEventItem] = [],
+        spaces: [FirewallSpaceStatus] = []
+    ) {
+        self.windowDays = windowDays
+        self.enabledSpacesCount = enabledSpacesCount
+        self.totalSpacesCount = totalSpacesCount
+        self.activeMode = activeMode
+        self.engines = engines
+        self.summary = summary
+        self.coverage = coverage
+        self.flaggedTools = flaggedTools
+        self.recentEvents = recentEvents
+        self.spaces = spaces
+    }
 
     enum CodingKeys: String, CodingKey {
         case windowDays, enabledSpacesCount, totalSpacesCount, activeMode
@@ -963,6 +1380,7 @@ public final class GlassgateClient: ObservableObject {
     @Published public var hapticWarningCount: Int = 0
     @Published public var tlsPinMismatch: TlsPinMismatchInfo?
     @Published public var currentPinnedTLS: PinnedTLSRecord?
+    @Published public var isDemoMode: Bool = false
 
     public let cryptoStore = DeviceCryptoStore()
     public let pinStore = GlassgatePinStore()
@@ -971,6 +1389,7 @@ public final class GlassgateClient: ObservableObject {
     private var lastRegisteredPushKey: String?
     private let profileIDBox = ProfileIDBox("local-bench")
     private var pendingPairingRetry: (pairingToken: String, instanceURL: String, workspaceID: String, tlsSpkiPins: [String])?
+    private var demoSampleCounter: Int = 0
 
     private final class ProfileIDBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -1026,6 +1445,10 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func refreshTlsPinState() {
+        if isDemoMode {
+            currentPinnedTLS = nil
+            return
+        }
         guard let url = URL(string: activeProfile.baseURL), let host = url.host, !GlassgateSPKI.isLoopbackHost(host) else {
             currentPinnedTLS = nil
             return
@@ -1034,6 +1457,7 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public var isLoopbackServer: Bool {
+        if isDemoMode { return false }
         guard let host = URL(string: activeProfile.baseURL)?.host else { return false }
         return GlassgateSPKI.isLoopbackHost(host) && activeProfile.baseURL.lowercased().hasPrefix("http://")
     }
@@ -1091,11 +1515,17 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func checkServerConnection(baseURL: String? = nil) async -> String {
+        if isDemoMode && baseURL == nil {
+            return "Demo Mode (Offline)"
+        }
         let rawBase = baseURL ?? activeProfile.baseURL
         guard let normalized = GlassgateSPKI.normalizeServerURL(rawBase),
               let url = URL(string: normalized + "/healthz"),
               let host = url.host else {
             return "Invalid server URL"
+        }
+        if GlassgateDemoMode.isDemoServerURL(normalized) {
+            return "Demo Mode (Offline)"
         }
         let resolvedIPs = Self.resolveIPs(host: host)
         let started = Date()
@@ -1248,6 +1678,10 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func registerPushTokenIfReady(force: Bool = false) async {
+        if isDemoMode {
+            pushStatus = "Disabled in Demo Mode"
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = effectiveDeviceID else {
             if apnsTokenHex != nil {
@@ -1297,6 +1731,12 @@ public final class GlassgateClient: ObservableObject {
 
     public func startLiveStream() {
         sseTask?.cancel()
+        if isDemoMode {
+            sseConnected = true
+            sseConnecting = false
+            sseLastError = nil
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else {
             sseConnected = false
             sseConnecting = false
@@ -1436,6 +1876,12 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func ensureLiveStreamRunning(forceReconnect: Bool = false) {
+        if isDemoMode {
+            sseConnected = true
+            sseConnecting = false
+            sseLastError = nil
+            return
+        }
         guard isPaired else { return }
         if forceReconnect || sseTask == nil || sseTask?.isCancelled == true || (!sseConnected && !sseConnecting) {
             startLiveStream()
@@ -1443,6 +1889,12 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func reconnectLiveStream() {
+        if isDemoMode {
+            sseConnected = true
+            sseConnecting = false
+            sseLastError = nil
+            return
+        }
         guard isPaired else { return }
         startLiveStream()
     }
@@ -1454,11 +1906,19 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public var effectiveDeviceID: String? {
-        activeProfile.userDeviceID ?? activeProfile.deviceID
+        if isDemoMode {
+            return GlassgateDemoMode.deviceID
+        }
+        return activeProfile.userDeviceID ?? activeProfile.deviceID
+    }
+
+    public var isRealPaired: Bool {
+        (activeProfile.userDeviceID ?? activeProfile.deviceID) != nil &&
+            cryptoStore.loadSessionToken(profileID: selectedProfileID) != nil
     }
 
     public var isPaired: Bool {
-        effectiveDeviceID != nil && cryptoStore.loadSessionToken(profileID: selectedProfileID) != nil
+        isDemoMode || isRealPaired
     }
 
     public var pendingApprovals: [ApprovalItem] {
@@ -1486,6 +1946,9 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public var currentUserDevice: UserDeviceSummary? {
+        if isDemoMode {
+            return userDevices.first
+        }
         if let udid = activeProfile.userDeviceID,
            let match = userDevices.first(where: { $0.id == udid }) {
             return match
@@ -1498,6 +1961,9 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public var friendlyServerHost: String {
+        if isDemoMode {
+            return "Demo Mode (Offline)"
+        }
         guard let url = URL(string: activeProfile.baseURL), let host = url.host else {
             return activeProfile.baseURL
         }
@@ -1505,6 +1971,148 @@ public final class GlassgateClient: ObservableObject {
             return "\(host):\(port)"
         }
         return host
+    }
+
+    // MARK: - Demo Mode (Offline Preview / App Review)
+
+    /// Enters offline Demo Mode with local sample data. Never overwrites a real paired session or Keychain secrets.
+    @discardableResult
+    public func enterDemoMode(source: DemoEntrySource = .button) -> Bool {
+        guard !isRealPaired else {
+            lastError = "Disconnect your paired server first to enter Demo Mode."
+            hapticWarningCount += 1
+            return false
+        }
+        stopLiveStream()
+        let initial = GlassgateDemoMode.makeInitialState(deviceName: UIDevice.current.name)
+        applyDemoState(initial)
+        demoSampleCounter = 0
+        isDemoMode = true
+        sseConnected = true
+        sseConnecting = false
+        sseLastError = nil
+        currentPinnedTLS = nil
+        tlsPinMismatch = nil
+        pendingPairingRetry = nil
+        lastError = nil
+        isSessionExpired = false
+        enableDiagnostics = false
+        statusNotice = source.entryNotice
+        hapticSuccessCount += 1
+        return true
+    }
+
+    public func resetDemoMode() {
+        guard isDemoMode else { return }
+        let initial = GlassgateDemoMode.makeInitialState(deviceName: UIDevice.current.name)
+        applyDemoState(initial)
+        demoSampleCounter = 0
+        lastError = nil
+        isSessionExpired = false
+        sseConnected = true
+        sseConnecting = false
+        sseLastError = nil
+        statusNotice = "Demo data reset"
+        hapticSuccessCount += 1
+    }
+
+    public func exitDemoMode() {
+        guard isDemoMode else { return }
+        stopLiveStream()
+        isDemoMode = false
+        approvals = []
+        memorySuggestions = []
+        receipts = []
+        workspaces = []
+        harnesses = []
+        userDevices = []
+        firewallOverview = nil
+        serverPushStatus = nil
+        security = SecurityStatus(securityEpoch: 1, lockedDown: false, reason: nil)
+        enableDiagnostics = false
+        sseConnected = false
+        sseConnecting = false
+        sseLastError = nil
+        statusNotice = nil
+        lastError = nil
+        isSessionExpired = false
+        refreshTlsPinState()
+    }
+
+    public func addDemoSampleApproval() {
+        guard isDemoMode else { return }
+        let item = GlassgateDemoMode.makeSampleApproval(
+            index: demoSampleCounter,
+            epoch: security.securityEpoch
+        )
+        demoSampleCounter += 1
+        approvals.insert(item, at: 0)
+        lastError = nil
+        statusNotice = "Added sample approval request"
+        hapticSuccessCount += 1
+    }
+
+    private func applyDemoState(_ state: DemoWorkspaceState) {
+        workspaces = state.workspaces
+        harnesses = state.harnesses
+        security = state.security
+        approvals = state.approvals
+        receipts = state.receipts
+        userDevices = state.userDevices
+        firewallOverview = state.firewallOverview
+        serverPushStatus = state.serverPushStatus
+    }
+
+    /// Demo-only local confirmation prompt. Uses Face ID / Touch ID / passcode when available on the device,
+    /// and degrades gracefully on review devices without biometrics/passcode configured. Never touches hardware signing keys.
+    private func authenticateForDemoAction(reason: String) async -> Bool {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return true
+        }
+        let context = LAContext()
+        var err: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            return true
+        }
+        do {
+            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+        } catch let laErr as LAError where laErr.code == .userCancel || laErr.code == .appCancel || laErr.code == .systemCancel {
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    private func appendDemoReceipt(
+        agentName: String?,
+        agentClientType: String?,
+        adapter: String,
+        action: String,
+        stage: String,
+        summary: String,
+        destination: String?,
+        reason: String? = nil
+    ) {
+        let receipt = ReceiptItem(
+            id: "demo-rcpt-\(UUID().uuidString.lowercased().prefix(8))",
+            workspace_id: GlassgateDemoMode.workspaceID,
+            workspace_name: GlassgateDemoMode.workspaceName,
+            workspace_slug: "demo-space",
+            agent_name: agentName,
+            agent_client_type: agentClientType,
+            adapter: adapter,
+            action: action,
+            stage: stage,
+            plain_summary: summary,
+            destination: destination,
+            result_status: stage == "blocked" ? "denied" : "ok",
+            trace_id: "demo-trace-\(UUID().uuidString.lowercased().prefix(6))",
+            policy_revision: 4,
+            agent_reported_reason: reason,
+            resources: nil,
+            created_at: GlassgateDemoMode.isoString(Date())
+        )
+        receipts.insert(receipt, at: 0)
     }
 
     // MARK: - Pairing & Device Connection
@@ -1515,6 +2123,16 @@ public final class GlassgateClient: ObservableObject {
         workspaceID: String,
         tlsSpkiPins: [String] = []
     ) async throws {
+        if GlassgateDemoMode.isDemoPairingInput(pairingToken) {
+            if !enterDemoMode(source: .pairingLink) {
+                throw NSError(
+                    domain: "GlassgatePairing",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Disconnect your paired server first to enter Demo Mode."]
+                )
+            }
+            return
+        }
         guard let cleanURL = GlassgateSPKI.normalizeServerURL(instanceURL) else {
             throw NSError(
                 domain: "GlassgatePairing",
@@ -1593,6 +2211,7 @@ public final class GlassgateClient: ObservableObject {
             }
         }
         try cryptoStore.saveSessionToken(resp.sessionToken, profileID: selectedProfileID)
+        isDemoMode = false
         refreshTlsPinState()
         lastError = nil
         isSessionExpired = false
@@ -1611,6 +2230,27 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func updateThisDevice(name: String? = nil, assignMode: String? = nil) async {
+        if isDemoMode {
+            if let existing = userDevices.first {
+                userDevices = [UserDeviceSummary(
+                    id: existing.id,
+                    name: name ?? existing.name,
+                    platform: existing.platform,
+                    status: existing.status,
+                    assign_mode: assignMode ?? existing.assign_mode,
+                    capabilities: existing.capabilities,
+                    purpose: existing.purpose,
+                    algorithm: existing.algorithm,
+                    fingerprint: existing.fingerprint,
+                    has_push: existing.has_push,
+                    apns_environment: existing.apns_environment,
+                    last_seen_at: GlassgateDemoMode.isoString(Date()),
+                    created_at: existing.created_at,
+                    bindings: existing.bindings
+                )]
+            }
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = currentUserDevice?.id ?? effectiveDeviceID else { return }
         var body: [String: Any] = [:]
@@ -1634,6 +2274,7 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func toggleThisDeviceSpace(workspaceID: String, assign: Bool) async {
+        if isDemoMode { return }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = currentUserDevice?.id ?? effectiveDeviceID else { return }
         do {
@@ -1676,6 +2317,10 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func disconnectCurrentDevice() async {
+        if isDemoMode {
+            exitDemoMode()
+            return
+        }
         guard await authenticateForSensitiveAction(reason: "Disconnect this iPhone from glassgate") else { return }
         let token = cryptoStore.loadSessionToken(profileID: selectedProfileID)
         let deviceID = currentUserDevice?.id ?? effectiveDeviceID
@@ -1713,6 +2358,14 @@ public final class GlassgateClient: ObservableObject {
     // MARK: - Sync
 
     public func refreshAll() async {
+        if isDemoMode {
+            sseConnected = true
+            sseConnecting = false
+            sseLastError = nil
+            lastError = nil
+            isSessionExpired = false
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         let p = activeProfile
 
@@ -1993,6 +2646,15 @@ public final class GlassgateClient: ObservableObject {
 
     public func confirmMemorySuggestion(_ item: MemorySuggestionItem, decision: String) async {
         guard !busyMemoryIDs.contains(item.id) else { return }
+        if isDemoMode {
+            busyMemoryIDs.insert(item.id)
+            defer { busyMemoryIDs.remove(item.id) }
+            memorySuggestions.removeAll { $0.id == item.id }
+            lastError = nil
+            statusNotice = decision == "confirmed" ? "Saved to Memory" : "Suggestion declined"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else {
             lastError = "No active session. Pair this iPhone first."
             return
@@ -2034,6 +2696,13 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func confirmAllMemorySuggestions(workspaceID: String, decision: String = "confirmed") async {
+        if isDemoMode {
+            memorySuggestions.removeAll { ($0.workspace_id ?? GlassgateDemoMode.workspaceID) == workspaceID }
+            lastError = nil
+            statusNotice = decision == "confirmed" ? "Saved all suggestions" : "Declined all suggestions"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         struct ConfirmAllResp: Decodable {
             let updatedCount: Int
@@ -2069,6 +2738,57 @@ public final class GlassgateClient: ObservableObject {
         grantTarget: String? = nil
     ) async {
         guard !busyApprovalIDs.contains(item.id) else { return }
+        if isDemoMode {
+            busyApprovalIDs.insert(item.id)
+            defer { busyApprovalIDs.remove(item.id) }
+            guard await authenticateForDemoAction(reason: "Approve \(item.resource_summary)") else { return }
+            let nowISO = GlassgateDemoMode.isoString(Date())
+            if let idx = approvals.firstIndex(where: { $0.id == item.id }) {
+                let current = approvals[idx]
+                approvals[idx] = ApprovalItem(
+                    id: current.id,
+                    workspace_id: current.workspace_id,
+                    workspace_name: current.workspace_name,
+                    workspace_slug: current.workspace_slug,
+                    subject_id: current.subject_id,
+                    agent_name: current.agent_name,
+                    agent_client_type: current.agent_client_type,
+                    action: current.action,
+                    resource_summary: current.resource_summary,
+                    destination: current.destination,
+                    key_fingerprint: "SHA256:DemoPreviewOnly0000000000000000",
+                    operation_digest: current.operation_digest,
+                    policy_revision: current.policy_revision,
+                    security_epoch: security.securityEpoch,
+                    status: "approved",
+                    grant_mode: grantMode.rawValue,
+                    grant_scope: current.grant_scope ?? "operation",
+                    profile_id: current.profile_id,
+                    profile_name: current.profile_name,
+                    profile_agents_count: current.profile_agents_count,
+                    grant_policy: current.grant_policy,
+                    trusted_facts: current.trusted_facts,
+                    agent_reported_reason: current.agent_reported_reason,
+                    expires_at: current.expires_at,
+                    decided_at: nowISO,
+                    created_at: current.created_at
+                )
+            }
+            appendDemoReceipt(
+                agentName: item.agent_name,
+                agentClientType: item.agent_client_type,
+                adapter: item.trusted_facts?.provider ?? "glassgate",
+                action: item.action,
+                stage: "executed",
+                summary: "Approved: \(item.resource_summary)",
+                destination: item.destination,
+                reason: item.agent_reported_reason
+            )
+            lastError = nil
+            statusNotice = Self.approvalNotice(for: grantMode, accessMode: item.grant_policy?.accessMode)
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = effectiveDeviceID else {
             lastError = "Device not paired yet"
@@ -2129,24 +2849,7 @@ public final class GlassgateClient: ObservableObject {
                 jsonBody: body
             )
             lastError = nil
-            let isRead = item.grant_policy?.accessMode == "read"
-            if grantMode == .leaseCalls5 {
-                statusNotice = "Allowed for next 5 calls"
-            } else if grantMode == .lease15m {
-                statusNotice = isRead ? "Reads allowed for 15 min" : "Allowed for 15 min"
-            } else if grantMode == .lease1h {
-                statusNotice = isRead ? "Reads allowed for 1 hour" : "Allowed for 1 hour"
-            } else if grantMode == .agentAlways {
-                statusNotice = "Always allowed for this agent"
-            } else if grantMode == .profileAlways {
-                statusNotice = "Updated Security Profile"
-            } else if grantMode == .toolAlways {
-                statusNotice = "Allowed tool going forward"
-            } else if grantMode == .trustConnection {
-                statusNotice = "Approved and marked Private in Firewall"
-            } else {
-                statusNotice = "Approved"
-            }
+            statusNotice = Self.approvalNotice(for: grantMode, accessMode: item.grant_policy?.accessMode)
             hapticSuccessCount += 1
             GlassgateTelemetry.shared.capture("ios_approval_decided", properties: [
                 "decision": "approved",
@@ -2159,11 +2862,33 @@ public final class GlassgateClient: ObservableObject {
         }
     }
 
+    private static func approvalNotice(for grantMode: GrantMode, accessMode: String?) -> String {
+        let isRead = accessMode == "read"
+        switch grantMode {
+        case .leaseCalls5: return "Allowed for next 5 calls"
+        case .lease15m: return isRead ? "Reads allowed for 15 min" : "Allowed for 15 min"
+        case .lease1h: return isRead ? "Reads allowed for 1 hour" : "Allowed for 1 hour"
+        case .agentAlways: return "Always allowed for this agent"
+        case .profileAlways: return "Updated Security Profile"
+        case .toolAlways: return "Allowed tool going forward"
+        case .trustConnection: return "Approved and marked Private in Firewall"
+        case .once: return "Approved"
+        }
+    }
+
     public func recoverExpiredReadLease(
         item: ApprovalItem,
         grantMode: GrantMode = .lease15m
     ) async {
         guard !busyApprovalIDs.contains(item.id) else { return }
+        if isDemoMode {
+            let resolvedMode: GrantMode =
+                (grantMode == .lease15m || grantMode == .lease1h || grantMode == .agentAlways)
+                    ? grantMode
+                    : .lease15m
+            await approve(item: item, grantMode: resolvedMode)
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = effectiveDeviceID else {
             lastError = "Device not paired yet"
@@ -2231,6 +2956,56 @@ public final class GlassgateClient: ObservableObject {
 
     public func deny(item: ApprovalItem) async {
         guard !busyApprovalIDs.contains(item.id) else { return }
+        if isDemoMode {
+            busyApprovalIDs.insert(item.id)
+            defer { busyApprovalIDs.remove(item.id) }
+            let nowISO = GlassgateDemoMode.isoString(Date())
+            if let idx = approvals.firstIndex(where: { $0.id == item.id }) {
+                let current = approvals[idx]
+                approvals[idx] = ApprovalItem(
+                    id: current.id,
+                    workspace_id: current.workspace_id,
+                    workspace_name: current.workspace_name,
+                    workspace_slug: current.workspace_slug,
+                    subject_id: current.subject_id,
+                    agent_name: current.agent_name,
+                    agent_client_type: current.agent_client_type,
+                    action: current.action,
+                    resource_summary: current.resource_summary,
+                    destination: current.destination,
+                    key_fingerprint: current.key_fingerprint,
+                    operation_digest: current.operation_digest,
+                    policy_revision: current.policy_revision,
+                    security_epoch: current.security_epoch,
+                    status: "denied",
+                    grant_mode: nil,
+                    grant_scope: nil,
+                    profile_id: current.profile_id,
+                    profile_name: current.profile_name,
+                    profile_agents_count: current.profile_agents_count,
+                    grant_policy: current.grant_policy,
+                    trusted_facts: current.trusted_facts,
+                    agent_reported_reason: current.agent_reported_reason,
+                    expires_at: current.expires_at,
+                    decided_at: nowISO,
+                    created_at: current.created_at
+                )
+            }
+            appendDemoReceipt(
+                agentName: item.agent_name,
+                agentClientType: item.agent_client_type,
+                adapter: item.trusted_facts?.provider ?? "glassgate",
+                action: item.action,
+                stage: "blocked",
+                summary: "Declined: \(item.resource_summary)",
+                destination: item.destination,
+                reason: item.agent_reported_reason
+            )
+            lastError = nil
+            statusNotice = "Declined"
+            hapticWarningCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         let p = activeProfile
         let targetWorkspaceID = item.workspace_id ?? p.workspaceID
@@ -2265,6 +3040,13 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func deleteApproval(_ item: ApprovalItem) async {
+        if isDemoMode {
+            approvals.removeAll { $0.id == item.id }
+            lastError = nil
+            statusNotice = "Request deleted"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         guard let wsID = item.workspace_id ?? workspaces.first?.id else {
             lastError = "Unable to identify this request."
@@ -2290,6 +3072,67 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func reviewFlaggedTool(tool: FirewallFlaggedTool, decision: String) async {
+        if isDemoMode {
+            if decision == "approve" {
+                guard await authenticateForDemoAction(reason: "Allow \(tool.displayName) in glassgate") else { return }
+            }
+            if let ov = firewallOverview {
+                let updatedTools: [FirewallFlaggedTool]
+                let cleanDelta: Int
+                if decision == "approve" {
+                    updatedTools = ov.flaggedTools.filter { $0.id != tool.id }
+                    cleanDelta = 1
+                } else {
+                    updatedTools = ov.flaggedTools.map { existing in
+                        guard existing.id == tool.id else { return existing }
+                        return FirewallFlaggedTool(
+                            id: existing.id,
+                            workspace_id: existing.workspace_id,
+                            workspace_name: existing.workspace_name,
+                            name: existing.name,
+                            description: existing.description,
+                            provider: existing.provider,
+                            connection_name: existing.connection_name,
+                            firewall_status: "blocked",
+                            firewall_findings: existing.firewall_findings
+                        )
+                    }
+                    cleanDelta = 0
+                }
+                let pendingFlaggedCount = updatedTools.filter { $0.firewall_status != "blocked" }.count
+                firewallOverview = FirewallOverview(
+                    windowDays: ov.windowDays,
+                    enabledSpacesCount: ov.enabledSpacesCount,
+                    totalSpacesCount: ov.totalSpacesCount,
+                    activeMode: ov.activeMode,
+                    engines: ov.engines,
+                    summary: ov.summary,
+                    coverage: FirewallCoverageStats(
+                        activeConnectionsCount: ov.coverage.activeConnectionsCount,
+                        cleanToolsCount: ov.coverage.cleanToolsCount + cleanDelta,
+                        flaggedToolsCount: pendingFlaggedCount
+                    ),
+                    flaggedTools: updatedTools,
+                    recentEvents: ov.recentEvents,
+                    spaces: ov.spaces
+                )
+            }
+            appendDemoReceipt(
+                agentName: "You",
+                agentClientType: nil,
+                adapter: "heuristic",
+                action: "mcp.tool.trust",
+                stage: decision == "approve" ? "executed" : "blocked",
+                summary: decision == "approve"
+                    ? "Allowed flagged tool \(tool.displayName)"
+                    : "Kept flagged tool \(tool.displayName) blocked",
+                destination: tool.connection_name ?? tool.provider
+            )
+            lastError = nil
+            statusNotice = decision == "approve" ? "Allowed \(tool.displayName)" : "Kept \(tool.displayName) blocked"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         guard let wsID = tool.workspace_id ?? workspaces.first?.id else {
             lastError = "Unable to identify this tool."
@@ -2327,6 +3170,36 @@ public final class GlassgateClient: ObservableObject {
         safetyCeiling: String? = nil,
         suspended: Bool? = nil
     ) async {
+        if isDemoMode {
+            if suspended == false {
+                await triggerRestore()
+                if safetyCeiling == nil { return }
+            }
+            if suspended == true {
+                await triggerLockdown()
+                if safetyCeiling == nil { return }
+            }
+            if let safetyCeiling {
+                guard await authenticateForDemoAction(reason: "Change safety limit") else { return }
+                workspaces = workspaces.map { ws in
+                    guard ws.id == workspaceID else { return ws }
+                    return WorkspaceSummary(
+                        id: ws.id,
+                        name: ws.name,
+                        slug: ws.slug,
+                        safety_ceiling: safetyCeiling,
+                        suspended: ws.suspended,
+                        connectionsCount: ws.connectionsCount,
+                        profiles: ws.profiles,
+                        role: ws.role
+                    )
+                }
+                lastError = nil
+                statusNotice = "Safety limit updated"
+                hapticSuccessCount += 1
+            }
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         if suspended == false {
             if let ws = workspaces.first(where: { $0.id == workspaceID }) {
@@ -2362,6 +3235,32 @@ public final class GlassgateClient: ObservableObject {
         activeWorkspaceID: String? = nil,
         ensureBindingWithProfileID: String? = nil
     ) async {
+        if isDemoMode {
+            guard await authenticateForDemoAction(reason: "Update AI app access") else { return }
+            if let wsID = activeWorkspaceID, let profID = ensureBindingWithProfileID {
+                await applyDemoHarnessProfile(harnessID: harnessID, workspaceID: wsID, profileID: profID, preset: nil, enabled: true)
+            }
+            harnesses = harnesses.map { h in
+                guard h.id == harnessID else { return h }
+                return HarnessSummary(
+                    id: h.id,
+                    name: h.name,
+                    client_type: h.client_type,
+                    routing_mode: routingMode,
+                    active_workspace_id: activeWorkspaceID ?? h.active_workspace_id,
+                    status: h.status,
+                    effective_workspace_id: activeWorkspaceID ?? h.effective_workspace_id,
+                    effective_workspace_name: h.effective_workspace_name,
+                    effective_binding: h.effective_binding,
+                    last_seen_at: h.last_seen_at,
+                    bindings: h.bindings
+                )
+            }
+            lastError = nil
+            statusNotice = "Updated AI app routing"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         guard await authenticateForSensitiveAction(reason: "Update AI app access") else { return }
         do {
@@ -2403,6 +3302,20 @@ public final class GlassgateClient: ObservableObject {
         preset: String? = nil,
         enabled: Bool? = nil
     ) async {
+        if isDemoMode {
+            guard await authenticateForDemoAction(reason: "Update AI app permissions") else { return }
+            await applyDemoHarnessProfile(
+                harnessID: harnessID,
+                workspaceID: workspaceID,
+                profileID: profileID,
+                preset: preset,
+                enabled: enabled
+            )
+            lastError = nil
+            statusNotice = "Updated AI app permissions"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         guard await authenticateForSensitiveAction(reason: "Update AI app permissions") else { return }
         var body: [String: Any] = [:]
@@ -2427,7 +3340,83 @@ public final class GlassgateClient: ObservableObject {
         }
     }
 
+    private func applyDemoHarnessProfile(
+        harnessID: String,
+        workspaceID: String,
+        profileID: String?,
+        preset: String?,
+        enabled: Bool?
+    ) async {
+        let matchedProfile = workspaces
+            .first(where: { $0.id == workspaceID })?
+            .profiles
+            .first(where: { $0.id == profileID })
+        harnesses = harnesses.map { h in
+            guard h.id == harnessID else { return h }
+            let updatedBindings = h.bindings.map { b -> HarnessBindingSummary in
+                guard b.workspace_id == workspaceID else { return b }
+                return HarnessBindingSummary(
+                    id: b.id,
+                    workspace_id: b.workspace_id,
+                    workspace_name: b.workspace_name,
+                    agent_id: b.agent_id,
+                    profile_id: profileID ?? b.profile_id,
+                    profile_name: matchedProfile?.name ?? b.profile_name,
+                    preset: preset ?? matchedProfile?.base_preset ?? b.preset,
+                    enabled: enabled ?? b.enabled
+                )
+            }
+            let effective = updatedBindings.first(where: { $0.workspace_id == workspaceID }) ?? h.effective_binding
+            return HarnessSummary(
+                id: h.id,
+                name: h.name,
+                client_type: h.client_type,
+                routing_mode: h.routing_mode,
+                active_workspace_id: h.active_workspace_id,
+                status: h.status,
+                effective_workspace_id: h.effective_workspace_id,
+                effective_workspace_name: h.effective_workspace_name,
+                effective_binding: effective,
+                last_seen_at: h.last_seen_at,
+                bindings: updatedBindings
+            )
+        }
+    }
+
     public func revokeHarness(harnessID: String) async {
+        if isDemoMode {
+            guard await authenticateForDemoAction(reason: "Disconnect AI app from glassgate") else { return }
+            let targetName = harnesses.first(where: { $0.id == harnessID })?.name ?? "AI app"
+            harnesses = harnesses.map { h in
+                guard h.id == harnessID else { return h }
+                return HarnessSummary(
+                    id: h.id,
+                    name: h.name,
+                    client_type: h.client_type,
+                    routing_mode: h.routing_mode,
+                    active_workspace_id: h.active_workspace_id,
+                    status: "revoked",
+                    effective_workspace_id: h.effective_workspace_id,
+                    effective_workspace_name: h.effective_workspace_name,
+                    effective_binding: h.effective_binding,
+                    last_seen_at: h.last_seen_at,
+                    bindings: h.bindings
+                )
+            }
+            appendDemoReceipt(
+                agentName: targetName,
+                agentClientType: nil,
+                adapter: "glassgate",
+                action: "harness.revoke",
+                stage: "blocked",
+                summary: "Disconnected \(targetName)",
+                destination: "glassgate.local"
+            )
+            lastError = nil
+            statusNotice = "AI app disconnected"
+            hapticWarningCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         guard await authenticateForSensitiveAction(reason: "Disconnect AI app from glassgate") else { return }
         do {
@@ -2461,6 +3450,42 @@ public final class GlassgateClient: ObservableObject {
     public var activeOwnedSpaces: [WorkspaceSummary] { ownedSpaces.filter { !$0.suspended } }
 
     public func triggerLockdown() async {
+        if isDemoMode {
+            guard await authenticateForDemoAction(reason: "Pause all AI access in glassgate") else { return }
+            security = SecurityStatus(
+                securityEpoch: security.securityEpoch + 1,
+                lockedDown: true,
+                reason: "Paused from glassgate iPhone (Demo)",
+                instanceId: security.instanceId ?? "demo-instance",
+                instanceLockdownAvailable: true,
+                instanceRestoreAvailable: true
+            )
+            workspaces = workspaces.map { ws in
+                WorkspaceSummary(
+                    id: ws.id,
+                    name: ws.name,
+                    slug: ws.slug,
+                    safety_ceiling: ws.safety_ceiling,
+                    suspended: true,
+                    connectionsCount: ws.connectionsCount,
+                    profiles: ws.profiles,
+                    role: ws.role
+                )
+            }
+            appendDemoReceipt(
+                agentName: "You",
+                agentClientType: nil,
+                adapter: "glassgate",
+                action: "security.lockdown",
+                stage: "blocked",
+                summary: "Paused all AI access across Demo Space",
+                destination: "glassgate.local"
+            )
+            lastError = nil
+            statusNotice = "All AI access paused"
+            hapticWarningCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         guard canPauseInstance else {
             await pauseOwnedSpaces(token: token)
@@ -2524,6 +3549,42 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func triggerRestore() async {
+        if isDemoMode {
+            guard await authenticateForDemoAction(reason: "Resume AI access in glassgate") else { return }
+            security = SecurityStatus(
+                securityEpoch: security.securityEpoch + 1,
+                lockedDown: false,
+                reason: nil,
+                instanceId: security.instanceId ?? "demo-instance",
+                instanceLockdownAvailable: true,
+                instanceRestoreAvailable: true
+            )
+            workspaces = workspaces.map { ws in
+                WorkspaceSummary(
+                    id: ws.id,
+                    name: ws.name,
+                    slug: ws.slug,
+                    safety_ceiling: ws.safety_ceiling,
+                    suspended: false,
+                    connectionsCount: ws.connectionsCount,
+                    profiles: ws.profiles,
+                    role: ws.role
+                )
+            }
+            appendDemoReceipt(
+                agentName: "You",
+                agentClientType: nil,
+                adapter: "glassgate",
+                action: "security.restore",
+                stage: "executed",
+                summary: "Resumed AI access across Demo Space",
+                destination: "glassgate.local"
+            )
+            lastError = nil
+            statusNotice = "AI access resumed"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = effectiveDeviceID else { return }
         do {
@@ -2576,6 +3637,10 @@ public final class GlassgateClient: ObservableObject {
 
     /// Resuming a paused Space needs a fresh Face ID–signed device proof; one signature covers every listed Space.
     public func resumeSpaces(_ spaces: [WorkspaceSummary]) async {
+        if isDemoMode {
+            await triggerRestore()
+            return
+        }
         guard !spaces.isEmpty,
               let token = cryptoStore.loadSessionToken(profileID: selectedProfileID),
               let deviceID = effectiveDeviceID else { return }
@@ -2636,6 +3701,12 @@ public final class GlassgateClient: ObservableObject {
     // MARK: - Diagnostics
 
     public func sendTestNotification(workspaceID: String? = nil) async {
+        if isDemoMode {
+            lastError = nil
+            statusNotice = "Simulated live ping received (Demo Mode)"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         let wsID = workspaceID ?? (activeProfile.workspaceID.isEmpty ? workspaces.first?.id : activeProfile.workspaceID) ?? ""
         guard !wsID.isEmpty else { return }
@@ -2672,6 +3743,14 @@ public final class GlassgateClient: ObservableObject {
     }
 
     public func sendTestApproval(workspaceID: String? = nil) async {
+        if isDemoMode {
+            let item = GlassgateDemoMode.makeTestApproval(epoch: security.securityEpoch)
+            approvals.insert(item, at: 0)
+            lastError = nil
+            statusNotice = "Test approval added to Approvals tab"
+            hapticSuccessCount += 1
+            return
+        }
         guard let token = cryptoStore.loadSessionToken(profileID: selectedProfileID) else { return }
         let wsID = workspaceID ?? (activeProfile.workspaceID.isEmpty ? workspaces.first?.id : activeProfile.workspaceID) ?? ""
         guard !wsID.isEmpty else { return }

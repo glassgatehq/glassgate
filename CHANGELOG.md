@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **iOS Companion Offline Demo Mode & Custom URL Scheme (`apps/ios`):** Added an isolated offline Demo Mode (`GlassgateDemoMode.swift`) accessible from onboarding or demo pairing links/QR codes so users and App Store reviewers can explore approvals, Safety Shield, activity logs, and emergency pause without touching real Keychain sessions or hardware signing keys; added explicit `apps/ios/Glassgate/Info.plist` for `glassgate://` URL handling and local networking.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

@@ -219,7 +219,20 @@ struct ApprovalsInboxView: View {
                                 Label("All Clear", systemImage: "checkmark.shield.fill")
                                     .foregroundStyle(.green)
                             } description: {
-                                Text("When an AI asks to make a change, it appears here.")
+                                Text(
+                                    client.isDemoMode
+                                        ? "You reviewed all sample requests. Add another sample request or reset Demo Mode to keep exploring."
+                                        : "When an AI asks to make a change, it appears here."
+                                )
+                            } actions: {
+                                if client.isDemoMode {
+                                    Button {
+                                        client.addDemoSampleApproval()
+                                    } label: {
+                                        Label("Add Sample Request", systemImage: "plus.circle.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 20)
@@ -296,8 +309,43 @@ struct ApprovalsInboxView: View {
                     LiveStatusIndicator(
                         isLockedDown: client.security.lockedDown,
                         isConnected: client.sseConnected,
-                        isConnecting: client.sseConnecting
+                        isConnecting: client.sseConnecting,
+                        isDemoMode: client.isDemoMode
                     )
+                }
+
+                if client.isDemoMode {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button {
+                                client.addDemoSampleApproval()
+                            } label: {
+                                Label("Add Sample Request", systemImage: "plus.circle")
+                            }
+
+                            Button {
+                                client.resetDemoMode()
+                            } label: {
+                                Label("Reset Demo Data", systemImage: "arrow.counterclockwise")
+                            }
+
+                            Button {
+                                onRequestRepair()
+                            } label: {
+                                Label("Pair Real Server", systemImage: "qrcode.viewfinder")
+                            }
+
+                            Divider()
+
+                            Button(role: .destructive) {
+                                client.exitDemoMode()
+                            } label: {
+                                Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                        } label: {
+                            Label("Demo Options", systemImage: "ellipsis.circle")
+                        }
+                    }
                 }
             }
             .refreshable {

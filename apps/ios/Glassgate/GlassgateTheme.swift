@@ -169,9 +169,11 @@ struct LiveStatusIndicator: View {
     let isLockedDown: Bool
     let isConnected: Bool
     let isConnecting: Bool
+    var isDemoMode: Bool = false
 
     private var label: String {
         if isLockedDown { return "Paused" }
+        if isDemoMode { return "Demo" }
         if isConnected { return "Live" }
         if isConnecting { return "Connecting" }
         return "Standby"
@@ -179,6 +181,7 @@ struct LiveStatusIndicator: View {
 
     private var color: Color {
         if isLockedDown { return .red }
+        if isDemoMode { return .accentColor }
         if isConnected { return .green }
         if isConnecting { return .orange }
         return .secondary
@@ -186,6 +189,7 @@ struct LiveStatusIndicator: View {
 
     private var symbol: String {
         if isLockedDown { return "pause.circle.fill" }
+        if isDemoMode { return "play.circle.fill" }
         if isConnected { return "dot.radiowaves.left.and.right" }
         if isConnecting { return "antenna.radiowaves.left.and.right" }
         return "circle.dotted"
