@@ -1,6 +1,6 @@
 import Foundation
 
-public let glassgateVersion = "0.2.1"
+public let glassgateVersion = "0.3.0"
 
 public enum MacAppVersion {
     /// Full SemVer string of the running build (reads `GlassgateVersion` from Info.plist when bundled).

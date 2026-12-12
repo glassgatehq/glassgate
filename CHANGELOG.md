@@ -6,13 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Added
-- **iOS Companion Offline Demo Mode & Custom URL Scheme (`apps/ios`):** Added an isolated offline Demo Mode (`GlassgateDemoMode.swift`) accessible from onboarding or demo pairing links/QR codes so users and App Store reviewers can explore approvals, Safety Shield, activity logs, and emergency pause without touching real Keychain sessions or hardware signing keys; added explicit `apps/ios/Glassgate/Info.plist` for `glassgate://` URL handling and local networking.
-
-## [0.2.1] - 2026-12-11
+## [0.3.0] - 2026-12-12
 
 ### Added
 - **Memory Suggestion Notifications & Companion Review (`apps/api`, `apps/worker`, `apps/ios`, `apps/macos`, `apps/web`):** Emit metadata-only `memory.suggested` / `memory.updated` SSE outbox events and opaque `apns.notify_memory_suggestion` APNs pushes when agents propose memory updates, added account-wide `GET /v1/memory?scope=all&trustStatus=proposed`, and added native **Memory Suggestions** notifications, badges, detail sheets, and Save/Decline/Save All actions in the iOS and macOS companions (plus live SSE updates in Web Cockpit).
+- **iOS Companion Offline Demo Mode & Custom URL Scheme (`apps/ios`):** Added an isolated offline Demo Mode (`GlassgateDemoMode.swift`) accessible from onboarding or demo pairing links/QR codes so users and App Store reviewers can explore approvals, Safety Shield, activity logs, and emergency pause without touching real Keychain sessions or hardware signing keys; added explicit `apps/ios/Glassgate/Info.plist` for `glassgate://` URL handling and local networking.
 
 ### Security
 - **OAuth Connect CSRF Protection (`RFC 9700 §4.7.1`) (`apps/api`, `@glassgate/database`):** Added browser transaction cookie binding (`glassgate_conn_oauth_tx`, `HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS) backed by additive migration `0030_upstream_oauth_tx_binding.sql` (`upstream_oauth_states.tx_hash`), verified with timing-safe comparison on `/v1/connections/oauth/callback` so third-party OAuth authorization codes cannot be attached to an attacker's workspace.
@@ -32,7 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade Notes
 - **Forward-only database migration (`0030_upstream_oauth_tx_binding.sql`):** Adds nullable `tx_hash` column to `upstream_oauth_states`. Docker Compose runs `migrate` automatically on startup; take an encrypted backup (`scripts/backup-restore.sh`) before upgrading.
-- **In-flight OAuth connect flows:** Any browser OAuth connect popup opened *before* upgrading to `0.2.1` and completed *after* upgrading will be asked to restart the connect flow once so it carries the new `glassgate_conn_oauth_tx` browser binding cookie.
+- **In-flight OAuth connect flows:** Any browser OAuth connect popup opened *before* upgrading to `0.3.0` and completed *after* upgrading will be asked to restart the connect flow once so it carries the new `glassgate_conn_oauth_tx` browser binding cookie.
 - **Backward compatible:** Existing macOS, iOS, Web, and MCP clients continue working without modification.
 
 ## [0.2.0] - 2026-12-11

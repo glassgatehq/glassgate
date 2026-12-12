@@ -1,6 +1,6 @@
 # Governance
 
-Glassgate is an open-source project (`AGPL-3.0-only`) currently maintained in alpha (`v0.1.x`) by the project founder and maintainers.
+Glassgate is an open-source project (`AGPL-3.0-only`) currently maintained in alpha by the project founder and maintainers.
 
 ## Maintainer Responsibilities
 

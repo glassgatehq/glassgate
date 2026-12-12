@@ -1333,7 +1333,7 @@ private struct StatusResponse: Decodable {
 
 @MainActor
 public final class GlassgateClient: ObservableObject {
-    public static let appVersion = "0.2.1"
+    public static let appVersion = "0.3.0"
     private static let profilesStorageKey = "com.glassgate.companion.profiles.v2"
     private static let selectedProfileStorageKey = "com.glassgate.companion.selectedProfileID.v2"
 

@@ -2,7 +2,7 @@
 
 Glassgate is built to run anywhere Docker runs—your laptop, a homelab, a private Tailscale tailnet, a Linux VPS, or your own container orchestrator—using prebuilt multi-architecture (`linux/amd64`, `linux/arm64`) images from GitHub Container Registry (`ghcr.io/glassgatehq/glassgate-*`) with zero vendor lock-in and zero mandatory cloud services.
 
-> **Security notice:** Glassgate `v0.1.x` is an open-source alpha and has not yet undergone an independent third-party audit for public multi-tenant SaaS. Review [`SECURITY.md`](../../SECURITY.md) and [`THREAT_MODEL.md`](./../../THREAT_MODEL.md) before exposing an instance on the public internet.
+> **Security notice:** Glassgate is currently an open-source alpha and has not yet undergone an independent third-party audit for public multi-tenant SaaS. Review [`SECURITY.md`](../../SECURITY.md) and [`THREAT_MODEL.md`](./../../THREAT_MODEL.md) before exposing an instance on the public internet.
 
 ---
 

@@ -86,9 +86,9 @@ def capture_event(event: str, properties: Optional[Dict[str, Any]] = None) -> No
         "$process_person_profile": False,
         "$geoip_disable": True,
         "$lib": "glassgate-telemetry-py",
-        "$lib_version": "0.2.1",
+        "$lib_version": "0.3.0",
         "service": "glassgate-firewall",
-        "version": "0.2.1",
+        "version": "0.3.0",
         "platform": platform.system().lower(),
         "arch": platform.machine().lower(),
     }

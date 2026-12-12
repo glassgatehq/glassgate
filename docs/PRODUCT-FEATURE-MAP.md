@@ -74,7 +74,7 @@
 
 ## 3. What We Have Today vs. Where We Should Go
 
-### What Is Built & Verified Today (v0.1)
+### What Is Built & Verified Today
 - **Central Control Plane & Gateway (`apps/api`, `apps/executor`, `apps/worker`)**:
   - Streamable HTTP `/mcp` gateway + OAuth 2.1 with PKCE + Dynamic Client Registration
   - Strict credential isolation (`SecretHandle` never serialized to logs, receipts, or MCP output; `apps/api` never holds `GLASSGATE_ROOT_WRAPPING_KEY`)
