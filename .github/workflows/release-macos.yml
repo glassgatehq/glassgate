@@ -166,7 +166,7 @@ jobs:
         with:
           name: "Glassgate for Mac v${{ needs.verify.outputs.version }}"
           body_path: dist-release/RELEASE_NOTES.md
-          prerelease: ${{ contains(github.ref, '-') }}
+          prerelease: ${{ contains(needs.verify.outputs.version, '-') }}
           make_latest: false
           files: |
             dist-release/Glassgate-*
