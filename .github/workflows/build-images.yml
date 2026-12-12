@@ -21,8 +21,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-changes:
+    name: Check Server & Container Changes
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether container images need rebuilding
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" || "${REF_NAME}" == refs/tags/v* ]]; then
+            echo "Tag or manual dispatch; building all 6 container images."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "No prior commit baseline; building all 6 container images."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")"
+          SHOULD_RUN="$(CHANGED_FILES="${CHANGED}" node -e '
+            const files = (process.env.CHANGED_FILES || "").split(/\r?\n/).filter(Boolean);
+            const ignored = /^(apps\/(macos|ios)\/|docs\/|\.agents\/|.*\.md$|CITATION\.cff$|LICENSE$|NOTICE$|\.github\/workflows\/(release-macos|release-ios|prepare-release)\.yml$)/;
+            const relevant = files.some((f) => !ignored.test(f));
+            console.log(relevant ? "true" : "false");
+          ')"
+          echo "Server/container files changed: ${SHOULD_RUN}"
+          echo "should_run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+
   build-push:
     name: Build ${{ matrix.service_cfg.service }} (${{ matrix.arch_cfg.arch }})
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ${{ matrix.arch_cfg.runner }}
     strategy:
       fail-fast: false
@@ -141,7 +185,8 @@ jobs:
 
   publish-manifests:
     name: Publish Multi-Arch Manifests (Atomic)
-    needs: [build-push]
+    needs: [check-changes, build-push]
+    if: needs.check-changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

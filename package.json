@@ -28,7 +28,9 @@
     "macos:bundle": "bash apps/macos/bundle.sh",
     "check:docs": "node scripts/check-docs-links.mjs",
     "check:hygiene": "node scripts/check-repo-hygiene.mjs",
-    "release:bump": "node scripts/bump-version.mjs",
+    "release:bump": "node scripts/bump-version.mjs --track server",
+    "release:bump:macos": "node scripts/bump-version.mjs --track macos",
+    "release:bump:ios": "node scripts/bump-version.mjs --track ios",
     "release:check": "node scripts/bump-version.mjs --check"
   },
   "devDependencies": {

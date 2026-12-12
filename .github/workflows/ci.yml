@@ -13,6 +13,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changed Subsystems
+    runs-on: ubuntu-latest
+    outputs:
+      typescript: ${{ steps.filter.outputs.typescript }}
+      firewall: ${{ steps.filter.outputs.firewall }}
+      macos: ${{ steps.filter.outputs.macos }}
+      ios: ${{ steps.filter.outputs.ios }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          CHANGED=""
+          RUN_ALL="false"
+
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+            git fetch origin "${BASE_REF}" --depth=50 >/dev/null 2>&1 || true
+            if git rev-parse "origin/${BASE_REF}" >/dev/null 2>&1; then
+              CHANGED="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+            else
+              RUN_ALL="true"
+            fi
+          elif [[ "${EVENT_NAME}" == "push" && -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED="$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")"
+          else
+            RUN_ALL="true"
+          fi
+
+          RUN_ALL="${RUN_ALL}" CHANGED_FILES="${CHANGED}" node -e '
+            const fs = require("fs");
+            const out = process.env.GITHUB_OUTPUT;
+            const runAll = process.env.RUN_ALL === "true";
+            const files = (process.env.CHANGED_FILES || "").split(/\r?\n/).filter(Boolean);
+            const ciChanged = files.some((f) => f === ".github/workflows/ci.yml");
+
+            const flags = {
+              typescript:
+                runAll ||
+                ciChanged ||
+                files.some((f) =>
+                  /^(apps\/(api|executor|worker|web)\/|packages\/|tests\/|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|tsconfig.*\.json$|turbo\.json$|vitest\.config\.)/.test(f),
+                ),
+              firewall: runAll || ciChanged || files.some((f) => /^apps\/firewall\//.test(f)),
+              macos: runAll || ciChanged || files.some((f) => /^apps\/macos\//.test(f)),
+              ios: runAll || ciChanged || files.some((f) => /^apps\/ios\//.test(f)),
+            };
+
+            console.log("Changed files count:", files.length);
+            console.log("Subsystem triggers:", flags);
+            for (const [k, v] of Object.entries(flags)) {
+              fs.appendFileSync(out, `${k}=${v}\n`);
+            }
+          '
+
   docs-and-hygiene:
     name: Docs, License & Hygiene
     runs-on: ubuntu-latest
@@ -25,7 +89,7 @@ jobs:
         run: node scripts/check-docs-links.mjs
       - name: Verify SPDX license metadata, secret hygiene, and boundary invariants
         run: node scripts/check-repo-hygiene.mjs
-      - name: Verify cross-package release version consistency
+      - name: Verify release track version consistency (server, macos, ios)
         run: node scripts/bump-version.mjs --check
       - name: Validate Docker Compose syntax
         env:
@@ -39,6 +103,8 @@ jobs:
 
   typescript:
     name: TypeScript, Security & Integration Tests
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -78,6 +144,8 @@ jobs:
 
   firewall-python:
     name: Python ONNX Firewall Sidecar Syntax
+    needs: changes
+    if: needs.changes.outputs.firewall == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -88,7 +156,45 @@ jobs:
 
   macos-swift:
     name: macOS Companion Swift Tests
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - run: cd apps/macos && swift test
+
+  ios-swift:
+    name: iOS Companion Swift Tests
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install XcodeGen and regenerate project
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          cd apps/ios
+          xcodegen generate
+      - name: Run iOS Companion unit tests on Simulator
+        run: |
+          set -euo pipefail
+          SIM_ID="$(xcrun simctl list devices available -j | node -e '
+            const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const devices = Object.entries(data.devices || {})
+              .filter(([runtime]) => runtime.includes("iOS"))
+              .flatMap(([, list]) => list)
+              .filter((d) => d.isAvailable && /iPhone/i.test(d.name));
+            const preferred = devices.find((d) => /iPhone 16/i.test(d.name)) || devices[0];
+            if (!preferred) process.exit(1);
+            console.log(preferred.udid);
+          ')"
+          xcodebuild test \
+            -project apps/ios/Glassgate.xcodeproj \
+            -scheme Glassgate \
+            -destination "id=${SIM_ID}" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            -only-testing:GlassgateTests

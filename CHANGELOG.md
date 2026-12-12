@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Independent Monorepo Release Tracks & Cloud iOS Pipeline (`.github/workflows/`, `scripts/bump-version.mjs`, `apps/macos`, `apps/ios`, `apps/web`):** Decoupled releases into three independent tag tracks inside the single monorepo—Server & Web (`v*`, GHCR + GitHub Latest Release), macOS Companion (`macos-v*`, signed & notarized Universal `.dmg`/`.zip` with `make_latest: false`), and iOS Companion (`ios-v*` / manual dispatch → automated cloud `xcodegen` + simulator tests + signed archive → App Store Connect / TestFlight)—added subsystem path filtering to `ci.yml`, `build-images.yml`, and `nightly.yml`, switched iOS and macOS telemetry/version lookups to read bundle metadata dynamically, and updated `MacAppUpdater` and `/api/downloads` to resolve `macos-v*` releases cleanly across server-only `v*` updates.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

@@ -1,4 +1,4 @@
-name: Release
+name: Release (Server & Web)
 
 on:
   push:
@@ -12,6 +12,8 @@ jobs:
   verify:
     name: Verify Tag, Docs & Hygiene
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -28,7 +30,9 @@ jobs:
           cache: pnpm
 
       - name: Verify tag matches package.json and all version targets
+        id: meta
         run: |
+          set -euo pipefail
           TAG_VERSION="${GITHUB_REF#refs/tags/v}"
           PKG_VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")"
           if [[ "${TAG_VERSION}" != "${PKG_VERSION}" ]]; then
@@ -36,6 +40,7 @@ jobs:
             exit 1
           fi
           node scripts/bump-version.mjs --check
+          echo "version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Verify docs and repository hygiene
         run: |
@@ -49,94 +54,21 @@ jobs:
           pnpm lint
           pnpm test
 
-  build-macos:
-    name: Build & Package macOS App (Universal DMG + ZIP)
-    needs: verify
-    environment: macos-release
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Run macOS Swift tests
-        run: cd apps/macos && swift test
-
-      - name: Package universal macOS app (.dmg + .zip)
-        env:
-          GLASSGATE_BUILD_NUMBER: ${{ github.run_number }}
-          APPLE_DEVELOPER_ID_CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
-          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          EXTRA_ARGS=(--universal --dmg --zip --skip-lsregister)
-
-          if [[ -n "${APPLE_DEVELOPER_ID_CERT_P12_BASE64:-}" ]]; then
-            KEYCHAIN_PATH="$RUNNER_TEMP/glassgate-release.keychain-db"
-            KEYCHAIN_PASS="$(openssl rand -hex 24)"
-            CERT_P12="$RUNNER_TEMP/dev-id.p12"
-            echo "$APPLE_DEVELOPER_ID_CERT_P12_BASE64" | base64 --decode > "$CERT_P12"
-
-            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security import "$CERT_P12" -P "${APPLE_DEVELOPER_ID_CERT_PASSWORD:-}" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
-            rm -f "$CERT_P12"
-
-            if [[ -n "${APPLE_NOTARY_KEY_BASE64:-}" && -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
-              NOTARY_KEY="$RUNNER_TEMP/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
-              echo "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY"
-              export APPLE_NOTARY_KEY_PATH="$NOTARY_KEY"
-              EXTRA_ARGS+=(--notarize)
-            fi
-          else
-            echo "::warning::APPLE_DEVELOPER_ID_CERT_P12_BASE64 not set; building ad-hoc signed macOS artifacts."
-            EXTRA_ARGS+=(--sign -)
-          fi
-
-          bash apps/macos/bundle.sh "${EXTRA_ARGS[@]}"
-
-      - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-release
-          path: |
-            apps/macos/dist/Glassgate-*.dmg
-            apps/macos/dist/Glassgate-*.zip
-
   publish:
-    name: Publish GitHub Release
-    needs: [verify, build-macos]
+    name: Publish Server GitHub Release
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: macos-release
-          path: dist-release
-
-      - name: Assemble release assets & checksums
-        run: |
-          ls -la dist-release/Glassgate-*
-          (cd dist-release && sha256sum Glassgate-* > SHA256SUMS.txt)
 
       - name: Generate release notes
         env:
           RELEASE_OWNER: ${{ github.repository_owner }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          mkdir -p dist-release
           VERSION="${GITHUB_REF#refs/tags/v}"
           node -e '
             const fs = require("fs");
@@ -167,13 +99,10 @@ jobs:
               "",
               "Published images: `glassgate-api`, `glassgate-executor`, `glassgate-worker`, `glassgate-web`, `glassgate-migrate`, `glassgate-firewall`.",
               "",
-              "### macOS Menu Bar Companion (Universal arm64 + x86_64)",
+              "### Native Companion Apps",
               "",
-              `Download \`Glassgate-${v}-macos-universal.dmg\` (interactive installer) or \`Glassgate-${v}-macos-universal.zip\` (used by the built-in app updater), and verify checksums:`,
-              "",
-              "```bash",
-              "shasum -a 256 -c SHA256SUMS.txt",
-              "```",
+              `- **macOS Menu Bar Companion:** Published independently under \`macos-v*\` tags on [GitHub Releases](https://github.com/${repo}/releases) and delivered automatically via the built-in updater.`,
+              "- **iOS Companion:** Published independently via TestFlight and the Apple App Store.",
               "",
               "### Upgrade & Migration Notes",
               "",
@@ -187,9 +116,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          name: "Glassgate v${{ needs.verify.outputs.version }}"
           body_path: dist-release/RELEASE_NOTES.md
           prerelease: ${{ contains(github.ref, '-') }}
           make_latest: ${{ contains(github.ref, '-') && 'false' || 'true' }}
-          files: |
-            dist-release/Glassgate-*
-            dist-release/SHA256SUMS.txt

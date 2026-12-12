@@ -1,0 +1,317 @@
+name: Release (iOS Companion)
+
+on:
+  push:
+    tags:
+      - "ios-v*"
+  workflow_dispatch:
+    inputs:
+      upload_to_testflight:
+        description: "Archive, sign, and upload build directly to App Store Connect / TestFlight"
+        required: false
+        type: boolean
+        default: true
+      build_number:
+        description: "Optional CFBundleVersion override (defaults to monotonic UTC YYYYMMDDHHMM)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify iOS Version & Hygiene
+    runs-on: ubuntu-latest
+    outputs:
+      marketing_version: ${{ steps.meta.outputs.marketing_version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      should_upload: ${{ steps.meta.outputs.should_upload }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify iOS version metadata and compute build number
+        id: meta
+        env:
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_UPLOAD: ${{ inputs.upload_to_testflight }}
+        run: |
+          set -euo pipefail
+          PROJECT_VERSION="$(node -e '
+            const fs = require("fs");
+            const yml = fs.readFileSync("apps/ios/project.yml", "utf8");
+            const m = yml.match(/^\s*MARKETING_VERSION:\s*"([^"]+)"/m);
+            if (!m) process.exit(1);
+            console.log(m[1].trim());
+          ')"
+          PROJECT_BUILD="$(node -e '
+            const fs = require("fs");
+            const yml = fs.readFileSync("apps/ios/project.yml", "utf8");
+            const m = yml.match(/^\s*CURRENT_PROJECT_VERSION:\s*"([^"]+)"/m);
+            if (!m) process.exit(1);
+            console.log(m[1].trim());
+          ')"
+
+          if [[ "${GITHUB_REF}" == refs/tags/ios-v* ]]; then
+            TAG_VERSION="${GITHUB_REF#refs/tags/ios-v}"
+            BASE_VERSION="${TAG_VERSION%%-*}"
+            if [[ "${BASE_VERSION}" != "${PROJECT_VERSION}" ]]; then
+              echo "Error: Git tag ios-v${TAG_VERSION} (base ${BASE_VERSION}) does not match apps/ios/project.yml MARKETING_VERSION (${PROJECT_VERSION})" >&2
+              exit 1
+            fi
+            SHOULD_UPLOAD="true"
+          else
+            SHOULD_UPLOAD="${INPUT_UPLOAD:-true}"
+          fi
+
+          if [[ -n "${INPUT_BUILD_NUMBER}" ]]; then
+            if [[ ! "${INPUT_BUILD_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Error: build_number must be a positive integer (got '${INPUT_BUILD_NUMBER}')" >&2
+              exit 1
+            fi
+            BUILD_NUMBER="${INPUT_BUILD_NUMBER}"
+          else
+            UTC_STAMP="$(date -u +%Y%m%d%H%M)"
+            if (( UTC_STAMP <= PROJECT_BUILD )); then
+              BUILD_NUMBER="$((PROJECT_BUILD + 1))"
+            else
+              BUILD_NUMBER="${UTC_STAMP}"
+            fi
+          fi
+
+          node scripts/bump-version.mjs --track ios --check
+          node scripts/check-repo-hygiene.mjs
+
+          echo "marketing_version=${PROJECT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "should_upload=${SHOULD_UPLOAD}" >> "$GITHUB_OUTPUT"
+
+  build-and-upload-ios:
+    name: Test, Archive & Upload iOS Companion (App Store Connect)
+    needs: verify
+    environment: ios-release
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install XcodeGen and regenerate Xcode project
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          cd apps/ios
+          xcodegen generate
+
+      - name: Run iOS Companion unit tests on Simulator
+        run: |
+          set -euo pipefail
+          SIM_ID="$(xcrun simctl list devices available -j | node -e '
+            const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const devices = Object.entries(data.devices || {})
+              .filter(([runtime]) => runtime.includes("iOS"))
+              .flatMap(([, list]) => list)
+              .filter((d) => d.isAvailable && /iPhone/i.test(d.name));
+            const preferred = devices.find((d) => /iPhone 16/i.test(d.name)) || devices[0];
+            if (!preferred) process.exit(1);
+            console.log(preferred.udid);
+          ')"
+          echo "Running iOS unit tests on simulator UDID: ${SIM_ID}"
+          xcodebuild test \
+            -project apps/ios/Glassgate.xcodeproj \
+            -scheme Glassgate \
+            -destination "id=${SIM_ID}" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            -only-testing:GlassgateTests
+
+      - name: Dry-run Release compile check (when upload_to_testflight is false)
+        if: needs.verify.outputs.should_upload != 'true'
+        env:
+          MARKETING_VERSION: ${{ needs.verify.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.verify.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project apps/ios/Glassgate.xcodeproj \
+            -scheme Glassgate \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            MARKETING_VERSION="${MARKETING_VERSION}" \
+            CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive, Sign & Upload to App Store Connect / TestFlight
+        if: needs.verify.outputs.should_upload == 'true'
+        env:
+          MARKETING_VERSION: ${{ needs.verify.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.verify.outputs.build_number }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_KEY_BASE64 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_IOS_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_IOS_DIST_CERT_P12_BASE64 }}
+          APPLE_IOS_DIST_CERT_PASSWORD: ${{ secrets.APPLE_IOS_DIST_CERT_PASSWORD }}
+          APPLE_IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          MISSING=()
+          [[ -n "${APPLE_TEAM_ID:-}" ]] || MISSING+=("APPLE_TEAM_ID")
+          [[ -n "${APP_STORE_CONNECT_KEY_BASE64:-}" ]] || MISSING+=("APP_STORE_CONNECT_KEY_BASE64")
+          [[ -n "${APP_STORE_CONNECT_KEY_ID:-}" ]] || MISSING+=("APP_STORE_CONNECT_KEY_ID")
+          [[ -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]] || MISSING+=("APP_STORE_CONNECT_ISSUER_ID")
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "Error: Missing required secret(s) in the 'ios-release' GitHub Environment: ${MISSING[*]}" >&2
+            echo "Configure these under Settings -> Environments -> ios-release (see docs/development/releasing.md)." >&2
+            exit 1
+          fi
+
+          ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          echo "$APP_STORE_CONNECT_KEY_BASE64" | base64 --decode > "$ASC_KEY_PATH"
+          chmod 600 "$ASC_KEY_PATH"
+
+          if [[ -n "${APPLE_IOS_DIST_CERT_P12_BASE64:-}" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/glassgate-ios-release.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_P12="$RUNNER_TEMP/ios-dist.p12"
+            echo "$APPLE_IOS_DIST_CERT_P12_BASE64" | base64 --decode > "$CERT_P12"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_P12" -P "${APPLE_IOS_DIST_CERT_PASSWORD:-}" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            rm -f "$CERT_P12"
+          fi
+
+          ARCHIVE_PATH="$RUNNER_TEMP/Glassgate.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/export"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+          mkdir -p "$EXPORT_DIR"
+
+          if [[ -n "${APPLE_IOS_PROVISIONING_PROFILE_BASE64:-}" ]]; then
+            # Manual App Store Distribution profile signing mode
+            PROFILES_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+            mkdir -p "$PROFILES_DIR"
+            PROFILE_TMP="$RUNNER_TEMP/ios-appstore.mobileprovision"
+            echo "$APPLE_IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_TMP"
+            PROFILE_PLIST="$RUNNER_TEMP/profile.plist"
+            security cms -D -i "$PROFILE_TMP" > "$PROFILE_PLIST"
+            PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")"
+            PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")"
+            cp "$PROFILE_TMP" "$PROFILES_DIR/${PROFILE_UUID}.mobileprovision"
+            rm -f "$PROFILE_TMP" "$PROFILE_PLIST"
+
+            xcodebuild archive \
+              -project apps/ios/Glassgate.xcodeproj \
+              -scheme Glassgate \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE_PATH" \
+              DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
+              MARKETING_VERSION="${MARKETING_VERSION}" \
+              CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="Apple Distribution" \
+              PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}"
+
+            python3 - "$EXPORT_PLIST" "$PROFILE_NAME" "$APPLE_TEAM_ID" <<'PY'
+          import plistlib, sys
+          plist_path, profile_name, team_id = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = {
+              "destination": "upload",
+              "method": "app-store-connect",
+              "signingStyle": "manual",
+              "signingCertificate": "Apple Distribution",
+              "provisioningProfiles": {"com.glassgate.companion": profile_name},
+              "teamID": team_id,
+              "uploadSymbols": True,
+          }
+          with open(plist_path, "wb") as f:
+              plistlib.dump(data, f)
+          PY
+          else
+            # Automatic App Store Connect API cloud signing mode
+            xcodebuild archive \
+              -project apps/ios/Glassgate.xcodeproj \
+              -scheme Glassgate \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE_PATH" \
+              DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
+              MARKETING_VERSION="${MARKETING_VERSION}" \
+              CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" \
+              -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+              -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+            python3 - "$EXPORT_PLIST" "$APPLE_TEAM_ID" <<'PY'
+          import plistlib, sys
+          plist_path, team_id = sys.argv[1], sys.argv[2]
+          data = {
+              "destination": "upload",
+              "method": "app-store-connect",
+              "signingStyle": "automatic",
+              "manageAppVersionAndBuildNumber": False,
+              "teamID": team_id,
+              "uploadSymbols": True,
+          }
+          with open(plist_path, "wb") as f:
+              plistlib.dump(data, f)
+          PY
+          fi
+
+          # Fail closed if APNs push entitlement was dropped during archiving
+          if ! codesign -d --entitlements :- "$ARCHIVE_PATH/Products/Applications/Glassgate.app" 2>/dev/null | grep -q "aps-environment"; then
+            echo "Error: Archived Glassgate.app is missing the aps-environment entitlement; aborting upload." >&2
+            exit 1
+          fi
+
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -exportPath "$EXPORT_DIR" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+      - name: Clean up temporary signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/glassgate-ios-release.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/Glassgate.xcarchive" "$RUNNER_TEMP/export"
+          rm -f "$RUNNER_TEMP"/ios-dist.p12 "$RUNNER_TEMP"/ios-appstore.mobileprovision "$RUNNER_TEMP"/profile.plist "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Write release summary
+        env:
+          MARKETING_VERSION: ${{ needs.verify.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.verify.outputs.build_number }}
+          SHOULD_UPLOAD: ${{ needs.verify.outputs.should_upload }}
+        run: |
+          {
+            echo "### Glassgate iOS Companion Build"
+            echo ""
+            echo "- **Marketing Version:** \`${MARKETING_VERSION}\`"
+            echo "- **Build Number:** \`${BUILD_NUMBER}\`"
+            echo "- **Uploaded to App Store Connect / TestFlight:** \`${SHOULD_UPLOAD}\`"
+            if [[ "${SHOULD_UPLOAD}" == "true" ]]; then
+              echo ""
+              echo "Next step: Open [App Store Connect](https://appstoreconnect.apple.com) once Apple finishes processing build \`${BUILD_NUMBER}\` to distribute via TestFlight or submit for App Store Review."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

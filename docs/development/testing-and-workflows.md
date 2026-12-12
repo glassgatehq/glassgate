@@ -32,7 +32,7 @@ APPLE_NOTARY_ISSUER_ID=<issuer-uuid> \
 bash apps/macos/bundle.sh --universal --dmg --zip --notarize
 ```
 
-> **macOS Distribution & GitHub Releases:** The macOS companion is distributed directly outside the Mac App Store as a universal (`arm64` + `x86_64`) hardened-runtime `.dmg` and `.zip` via `apps/macos/bundle.sh` and `.github/workflows/release.yml` (configure `APPLE_DEVELOPER_ID_CERT_P12_BASE64`, `APPLE_DEVELOPER_ID_CERT_PASSWORD`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID` repository secrets for signed, notarized tag releases).
+> **Native Companion Distribution (Independent Tracks):** The macOS companion (`apps/macos`) is released independently on `macos-v*` tags as a signed, notarized universal (`arm64` + `x86_64`) `.dmg` and `.zip` via `apps/macos/bundle.sh` and `.github/workflows/release-macos.yml` (protected `macos-release` GitHub Environment). The iOS companion (`apps/ios`) is archived, tested, signed, and uploaded directly to App Store Connect / TestFlight via `.github/workflows/release-ios.yml` on `ios-v*` tags or manual `workflow_dispatch` (protected `ios-release` GitHub Environment). See [`docs/development/releasing.md`](./releasing.md) for the complete secret and environment setup.
 
 ## Database Setup for Tests
 
@@ -56,7 +56,7 @@ pnpm test:integration
 
 See [`docs/development/releasing.md`](./releasing.md) for the complete release strategy (GHCR multi-arch container publishing, macOS universal `.dmg`/`.zip` signing/notarization, built-in macOS updater verification, and release checklist).
 
-1. **Versioning:** Semantic Versioning (`v0.x.y` during alpha). Bump root and workspace versions consistently via `pnpm release:bump <semver>` and verify with `pnpm release:check`.
+1. **Versioning:** Semantic Versioning across three independent tracks (`v*` server/web, `macos-v*` macOS companion, `ios-v*` iOS companion). Bump each track cleanly via `pnpm release:bump <ver>`, `pnpm release:bump:macos <ver>`, or `pnpm release:bump:ios <ver>`, and verify all three with `pnpm release:check`.
 2. **Changelog:** Move entries from `[Unreleased]` in [`CHANGELOG.md`](../../CHANGELOG.md) to a dated release heading (`## [0.x.y] - YYYY-MM-DD`). Call out any new environment variables or schema migrations under **Upgrade Notes**.
 3. **Database migrations:** All migrations under `packages/database/migrations/` are strictly additive/forward-only and idempotent where possible. Never modify an already-released SQL migration file.
 4. **Pre-release gate:** Run `.agents/skills/prepare-release/SKILL.md` checks before tagging.

@@ -70,15 +70,17 @@ HELP
   esac
 done
 
-PKG_VERSION="0.3.0"
-if command -v node >/dev/null 2>&1 && [[ -f "$ROOT_DIR/package.json" ]]; then
-  PKG_VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('$ROOT_DIR/package.json','utf8')).version)")"
+MACOS_VERSION="0.3.0"
+if [[ -f "$MACOS_DIR/VERSION" ]]; then
+  MACOS_VERSION="$(tr -d '[:space:]' < "$MACOS_DIR/VERSION")"
 fi
-FULL_VERSION="${GLASSGATE_VERSION:-$PKG_VERSION}"
+RAW_VERSION="${GLASSGATE_VERSION:-$MACOS_VERSION}"
+FULL_VERSION="${RAW_VERSION#macos-v}"
+FULL_VERSION="${FULL_VERSION#v}"
 if [[ "${FULL_VERSION%%-*}" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
   SHORT_VERSION="${FULL_VERSION%%-*}"
 else
-  SHORT_VERSION="${PKG_VERSION%%-*}"
+  SHORT_VERSION="${MACOS_VERSION%%-*}"
 fi
 BUNDLE_VERSION="${GLASSGATE_BUILD_NUMBER:-1}"
 

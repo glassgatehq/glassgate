@@ -2,12 +2,12 @@ name: Nightly Build
 
 on:
   schedule:
-    # Daily at 03:00 UTC; skips automatically if main has no new commits since the last nightly tag
+    # Daily at 03:00 UTC; skips automatically if main has no relevant commits since the last nightly tag
     - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: "Force a nightly build even if main has not changed"
+        description: "Force a full nightly build (server + macOS) even if main has not changed"
         required: false
         type: boolean
         default: false
@@ -26,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.diff.outputs.should_run }}
+      server_changed: ${{ steps.diff.outputs.server_changed }}
+      macos_changed: ${{ steps.diff.outputs.macos_changed }}
       date_stamp: ${{ steps.diff.outputs.date_stamp }}
       short_sha: ${{ steps.diff.outputs.short_sha }}
       full_sha: ${{ steps.diff.outputs.full_sha }}
@@ -39,6 +41,7 @@ jobs:
       - name: Compare main HEAD against existing nightly tag
         id: diff
         run: |
+          set -euo pipefail
           HEAD_SHA="$(git rev-parse HEAD)"
           NIGHTLY_SHA="$(git ls-remote origin refs/tags/nightly | awk '{print $1}' || true)"
           DATE_STAMP="$(date -u +%Y%m%d)"
@@ -47,19 +50,48 @@ jobs:
           echo "full_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
 
           if [[ "${{ inputs.force }}" == "true" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "Forced / manual nightly run: building both server images and macOS app."
+            echo "server_changed=true" >> "$GITHUB_OUTPUT"
+            echo "macos_changed=true" >> "$GITHUB_OUTPUT"
             echo "should_run=true" >> "$GITHUB_OUTPUT"
-          elif [[ "${HEAD_SHA}" == "${NIGHTLY_SHA}" ]]; then
-            echo "No new commits on main since last nightly (${HEAD_SHA::7}); skipping."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "New commits detected (${NIGHTLY_SHA:-none} -> ${HEAD_SHA::7}); running nightly build."
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          if [[ -n "${NIGHTLY_SHA}" && "${HEAD_SHA}" == "${NIGHTLY_SHA}" ]]; then
+            echo "No new commits on main since last nightly (${HEAD_SHA::7}); skipping."
+            echo "server_changed=false" >> "$GITHUB_OUTPUT"
+            echo "macos_changed=false" >> "$GITHUB_OUTPUT"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "${NIGHTLY_SHA}" ]] || ! git cat-file -e "${NIGHTLY_SHA}^{commit}" 2>/dev/null; then
+            echo "No prior nightly baseline commit; building both server images and macOS app."
+            echo "server_changed=true" >> "$GITHUB_OUTPUT"
+            echo "macos_changed=true" >> "$GITHUB_OUTPUT"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "${NIGHTLY_SHA}..${HEAD_SHA}")"
+          CHANGED_FILES="${CHANGED}" node -e '
+            const fs = require("fs");
+            const out = process.env.GITHUB_OUTPUT;
+            const files = (process.env.CHANGED_FILES || "").split(/\r?\n/).filter(Boolean);
+            const ignoredForServer = /^(apps\/(macos|ios)\/|docs\/|\.agents\/|.*\.md$|CITATION\.cff$|LICENSE$|NOTICE$|\.github\/workflows\/(release-macos|release-ios|prepare-release)\.yml$)/;
+            const serverChanged = files.some((f) => !ignoredForServer.test(f));
+            const macosChanged = files.some((f) => /^apps\/macos\//.test(f));
+            const shouldRun = serverChanged || macosChanged;
+            console.log({ filesCount: files.length, serverChanged, macosChanged, shouldRun });
+            fs.appendFileSync(out, `server_changed=${serverChanged}\n`);
+            fs.appendFileSync(out, `macos_changed=${macosChanged}\n`);
+            fs.appendFileSync(out, `should_run=${shouldRun}\n`);
+          '
 
   build-images:
     name: Nightly Image (${{ matrix.service_cfg.service }} · ${{ matrix.arch_cfg.arch }})
     needs: check-changes
-    if: needs.check-changes.outputs.should_run == 'true'
+    if: needs.check-changes.outputs.server_changed == 'true'
     runs-on: ${{ matrix.arch_cfg.runner }}
     strategy:
       fail-fast: false
@@ -169,7 +201,7 @@ jobs:
   publish-nightly-manifests:
     name: Publish Nightly Multi-Arch Manifests (Atomic)
     needs: [check-changes, build-images]
-    if: needs.check-changes.outputs.should_run == 'true'
+    if: needs.check-changes.outputs.server_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download all nightly platform digests
@@ -234,7 +266,7 @@ jobs:
   build-macos-nightly:
     name: Nightly macOS App (Universal DMG + ZIP)
     needs: check-changes
-    if: needs.check-changes.outputs.should_run == 'true'
+    if: needs.check-changes.outputs.macos_changed == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -244,7 +276,7 @@ jobs:
       - name: Run macOS Swift tests
         run: cd apps/macos && swift test
 
-      - name: Package universal nightly macOS app (ad-hoc signed; formal signing stays isolated to v* releases)
+      - name: Package universal nightly macOS app (ad-hoc signed; formal signing stays isolated to macos-v* releases)
         env:
           GLASSGATE_VERSION: nightly-${{ needs.check-changes.outputs.date_stamp }}
           GLASSGATE_BUILD_NUMBER: ${{ github.run_number }}
@@ -262,14 +294,22 @@ jobs:
   publish-nightly:
     name: Update Rolling Nightly Release
     needs: [check-changes, publish-nightly-manifests, build-macos-nightly]
-    if: needs.check-changes.outputs.should_run == 'true'
+    if: >-
+      always() &&
+      needs.check-changes.outputs.should_run == 'true' &&
+      needs.publish-nightly-manifests.result != 'failure' &&
+      needs.publish-nightly-manifests.result != 'cancelled' &&
+      needs.build-macos-nightly.result != 'failure' &&
+      needs.build-macos-nightly.result != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
 
-      - uses: actions/download-artifact@v8
+      - name: Download macOS nightly artifacts
+        if: needs.check-changes.outputs.macos_changed == 'true'
+        uses: actions/download-artifact@v8
         with:
           name: macos-nightly
           path: dist-nightly
@@ -279,10 +319,14 @@ jobs:
           DATE_STAMP: ${{ needs.check-changes.outputs.date_stamp }}
           SHORT_SHA: ${{ needs.check-changes.outputs.short_sha }}
           RELEASE_OWNER: ${{ github.repository_owner }}
-          RELEASE_REPO: ${{ github.repository }}
+          MACOS_CHANGED: ${{ needs.check-changes.outputs.macos_changed }}
         run: |
-          ls -la dist-nightly/Glassgate-*
-          (cd dist-nightly && sha256sum Glassgate-* > SHA256SUMS.txt)
+          set -euo pipefail
+          mkdir -p dist-nightly
+          if [[ "${MACOS_CHANGED}" == "true" ]]; then
+            ls -la dist-nightly/Glassgate-*
+            (cd dist-nightly && sha256sum Glassgate-* > SHA256SUMS.txt)
+          fi
           cat > dist-nightly/RELEASE_NOTES.md <<EOF
           Rolling nightly build from \`main\` (\`${SHORT_SHA}\`, ${DATE_STAMP}).
 
@@ -298,7 +342,7 @@ jobs:
 
           ### macOS Menu Bar Companion (Nightly)
 
-          Verify checksums before opening:
+          macOS nightly archives are rebuilt only when \`apps/macos/**\` changes. Verify checksums before opening:
 
           \`\`\`bash
           shasum -a 256 -c SHA256SUMS.txt
@@ -312,7 +356,8 @@ jobs:
           git tag -f nightly HEAD
           git push -f origin refs/tags/nightly
 
-      - name: Publish rolling nightly GitHub Pre-release
+      - name: Publish rolling nightly GitHub Pre-release (with macOS binaries)
+        if: needs.check-changes.outputs.macos_changed == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: nightly
@@ -323,3 +368,13 @@ jobs:
           files: |
             dist-nightly/Glassgate-*
             dist-nightly/SHA256SUMS.txt
+
+      - name: Publish rolling nightly GitHub Pre-release (server-only update)
+        if: needs.check-changes.outputs.macos_changed != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: "Glassgate Nightly (${{ needs.check-changes.outputs.date_stamp }} · ${{ needs.check-changes.outputs.short_sha }})"
+          body_path: dist-nightly/RELEASE_NOTES.md
+          prerelease: true
+          make_latest: false

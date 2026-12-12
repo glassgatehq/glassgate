@@ -3,8 +3,17 @@ name: Prepare Release PR
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: "Release track to bump"
+        required: true
+        type: choice
+        default: server
+        options:
+          - server
+          - macos
+          - ios
       version:
-        description: "Target SemVer version without leading 'v' (e.g. 0.1.0, 0.1.0-alpha.1, 0.2.0-rc.1)"
+        description: "Target SemVer version without prefix (e.g. 0.3.1, 0.4.0-rc.1; strict X.Y.Z for ios)"
         required: true
         type: string
 
@@ -14,7 +23,7 @@ permissions:
 
 jobs:
   prepare-release:
-    name: Prepare release/v${{ inputs.version }} PR
+    name: Prepare ${{ inputs.target }} release (${{ inputs.version }}) PR
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main
@@ -30,23 +39,52 @@ jobs:
 
       - name: Validate version and ensure tag does not already exist
         env:
+          TARGET_TRACK: ${{ inputs.target }}
           TARGET_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          CLEAN_VERSION="${TARGET_VERSION#v}"
-          if [[ ! "${CLEAN_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "Error: Invalid SemVer version '${TARGET_VERSION}'." >&2
-            exit 1
-          fi
-          if git rev-parse "refs/tags/v${CLEAN_VERSION}" >/dev/null 2>&1; then
-            echo "Error: Tag v${CLEAN_VERSION} already exists." >&2
-            exit 1
-          fi
-          echo "CLEAN_VERSION=${CLEAN_VERSION}" >> "$GITHUB_ENV"
+          CLEAN_VERSION="${TARGET_VERSION#macos-v}"
+          CLEAN_VERSION="${CLEAN_VERSION#ios-v}"
+          CLEAN_VERSION="${CLEAN_VERSION#v}"
 
-      - name: Bump all version targets and scaffold CHANGELOG.md heading
+          if [[ "${TARGET_TRACK}" == "ios" ]]; then
+            if [[ ! "${CLEAN_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Error: iOS MARKETING_VERSION requires strict MAJOR.MINOR.PATCH (got '${TARGET_VERSION}')." >&2
+              exit 1
+            fi
+            TAG_NAME="ios-v${CLEAN_VERSION}"
+            BRANCH_NAME="release/ios-v${CLEAN_VERSION}"
+          elif [[ "${TARGET_TRACK}" == "macos" ]]; then
+            if [[ ! "${CLEAN_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "Error: Invalid SemVer version '${TARGET_VERSION}'." >&2
+              exit 1
+            fi
+            TAG_NAME="macos-v${CLEAN_VERSION}"
+            BRANCH_NAME="release/macos-v${CLEAN_VERSION}"
+          else
+            if [[ ! "${CLEAN_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "Error: Invalid SemVer version '${TARGET_VERSION}'." >&2
+              exit 1
+            fi
+            TAG_NAME="v${CLEAN_VERSION}"
+            BRANCH_NAME="release/v${CLEAN_VERSION}"
+          fi
+
+          if git rev-parse "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Error: Tag ${TAG_NAME} already exists." >&2
+            exit 1
+          fi
+
+          echo "CLEAN_VERSION=${CLEAN_VERSION}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "BRANCH_NAME=${BRANCH_NAME}" >> "$GITHUB_ENV"
+
+      - name: Bump target track version and scaffold CHANGELOG.md heading
+        env:
+          TARGET_TRACK: ${{ inputs.target }}
         run: |
-          node scripts/bump-version.mjs "${CLEAN_VERSION}"
+          set -euo pipefail
+          node scripts/bump-version.mjs --track "${TARGET_TRACK}" "${CLEAN_VERSION}"
           node scripts/bump-version.mjs --check
           node scripts/check-docs-links.mjs
           node scripts/check-repo-hygiene.mjs
@@ -54,40 +92,48 @@ jobs:
       - name: Push release branch and open Pull Request
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TRACK: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          BRANCH="release/v${CLEAN_VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "${BRANCH}"
+          git checkout -b "${BRANCH_NAME}"
           git add -A
-          git commit -m "chore(release): v${CLEAN_VERSION}"
-          git push -u origin "${BRANCH}" --force-with-lease
+          git commit -m "chore(release): ${TAG_NAME}"
+          git push -u origin "${BRANCH_NAME}" --force-with-lease
+
+          if [[ "${TARGET_TRACK}" == "macos" ]]; then
+            PUBLISH_DESC="signed & notarized Universal macOS \`.dmg\`/\`.zip\` + GitHub Release (\`make_latest: false\`)"
+          elif [[ "${TARGET_TRACK}" == "ios" ]]; then
+            PUBLISH_DESC="cloud Xcode archive + automatic App Store Connect / TestFlight upload"
+          else
+            PUBLISH_DESC="multi-arch GHCR container images + GitHub Latest Release"
+          fi
 
           PR_BODY="$(cat <<EOF
-          ## Release Preparation: \`v${CLEAN_VERSION}\`
+          ## Release Preparation: \`${TAG_NAME}\` (track: \`${TARGET_TRACK}\`)
 
-          This PR bumps all Glassgate version manifests to \`${CLEAN_VERSION}\` via \`pnpm release:bump ${CLEAN_VERSION}\` and scaffolds the dated \`CHANGELOG.md\` section.
+          This PR bumps the **${TARGET_TRACK}** release track to \`${CLEAN_VERSION}\` via \`node scripts/bump-version.mjs --track ${TARGET_TRACK} ${CLEAN_VERSION}\` and scaffolds the dated \`CHANGELOG.md\` section.
 
           ### Maintainer Release Checklist
           - [ ] Review and polish \`CHANGELOG.md\` highlights and any **Upgrade / Migration Notes**
-          - [ ] Confirm all required CI checks pass (\`docs-and-hygiene\`, \`typescript\`, \`firewall-python\`, \`macos-swift\`)
+          - [ ] Confirm all required CI checks pass
           - [ ] Squash & Merge this PR into \`main\`
-          - [ ] Cut and push the release tag from \`main\` to trigger GHCR image publishing + GitHub Release + macOS build:
+          - [ ] Cut and push the release tag from \`main\` to trigger ${PUBLISH_DESC}:
             \`\`\`bash
             git checkout main && git pull
-            git tag -s v${CLEAN_VERSION} -m "Glassgate v${CLEAN_VERSION}"
-            git push origin v${CLEAN_VERSION}
+            git tag -s ${TAG_NAME} -m "Glassgate ${TAG_NAME}"
+            git push origin ${TAG_NAME}
             \`\`\`
           EOF
           )"
 
-          if gh pr view "${BRANCH}" >/dev/null 2>&1; then
-            gh pr edit "${BRANCH}" --title "chore(release): v${CLEAN_VERSION}" --body "${PR_BODY}"
+          if gh pr view "${BRANCH_NAME}" >/dev/null 2>&1; then
+            gh pr edit "${BRANCH_NAME}" --title "chore(release): ${TAG_NAME}" --body "${PR_BODY}"
           else
             gh pr create \
               --base main \
-              --head "${BRANCH}" \
-              --title "chore(release): v${CLEAN_VERSION}" \
+              --head "${BRANCH_NAME}" \
+              --title "chore(release): ${TAG_NAME}" \
               --body "${PR_BODY}"
           fi

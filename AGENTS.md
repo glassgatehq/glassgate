@@ -49,23 +49,27 @@ pnpm test:integration            # Run full API/MCP/OAuth/firewall integration s
 pnpm dev:firewall                # Start optional Python ONNX firewall sidecar on 127.0.0.1:8090
 pnpm check:docs                  # Verify local Markdown links across root docs and docs/
 pnpm check:hygiene               # Verify SPDX license metadata and scan for accidental secrets/local paths
-pnpm release:check               # Verify version consistency across all 17 manifests & clients
-pnpm release:bump <semver>       # Bump version across all targets and scaffold CHANGELOG.md heading
+pnpm release:check               # Verify version consistency across server, macOS, and iOS tracks
+pnpm release:bump <semver>       # Bump Server & Web version (tag v<semver>) and scaffold CHANGELOG.md
+pnpm release:bump:macos <semver> # Bump macOS Companion version (tag macos-v<semver>)
+pnpm release:bump:ios <semver>   # Bump iOS Companion marketing/build version (tag ios-v<semver>)
 ```
 
 ## Branching, PRs & Release Management
 
 Follow [`docs/development/releasing.md`](./docs/development/releasing.md) for all branching, changelog, and release work:
 
-1. **Trunk-based development (`main`):** `main` is the single long-lived branch and must stay green and releasable. Always branch from `main` using short-lived branches (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `chore/<slug>`, `release/v<semver>`) and land changes via **Squash & Merge** PRs. Never create a permanent `develop` branch, never push directly to `main`, and never force-push shared branches.
+1. **Trunk-based development (`main`):** `main` is the single long-lived branch and must stay green and releasable. Always branch from `main` using short-lived branches (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `chore/<slug>`, `release/v<semver>`, `release/macos-v<semver>`, `release/ios-v<semver>`) and land changes via **Squash & Merge** PRs. Never create a permanent `develop` branch, never push directly to `main`, and never force-push shared branches.
 2. **Conventional Commits & release notes:** Use Conventional Commit PR titles (`feat(scope): ...`, `fix(scope): ...`, `security(scope): ...`, `docs: ...`, `chore: ...`) and apply the labels defined in `.github/release.yml` so GitHub auto-categorizes release notes. Add notable user-facing changes under `## [Unreleased]` in `CHANGELOG.md` in the same PR.
 3. **Keep `main` shippable:** Keep unfinished multi-PR features in Draft PRs or behind feature flags. PostgreSQL migrations under `packages/database/migrations/` are strictly **additive and forward-only**—never edit an already-released migration file or break compatibility with the previous release image.
-4. **Release channels (strict separation):**
-   - `main` merges → GHCR `:edge` + `:sha-<7>` (and daily `:nightly` + rolling `nightly` macOS pre-release when `main` changed).
-   - Pre-release tags (`vX.Y.Z-alpha.N`, `-beta.N`, `-rc.N`) → GHCR `:<semver>` + `:next` + GitHub Pre-release.
-   - Stable tags (`vX.Y.Z`) → GHCR `:<semver>`, `:<major>.<minor>`, `:latest` + GitHub Latest Release + macOS stable updater.
-   - **Never** let `main` or pre-release builds overwrite `:latest` automatically.
-5. **Release preparation vs. publication:** Agents may prepare a `release/v<semver>` branch/PR using `pnpm release:bump <semver>` (or `.github/workflows/prepare-release.yml`) and run verification gates, but **must never create/push Git tags, publish GitHub Releases, promote `:latest`, or merge PRs without explicit owner authorization**. On-demand hotfix branches (`release/vX.Y`) are branched from an existing tag only when backporting a fix to an already-shipped minor release.
+4. **Independent release tracks & channels (strict separation):**
+   - `main` merges touching server/docker files → GHCR `:edge` + `:sha-<7>` (and daily `:nightly` + rolling `nightly` macOS pre-release when `apps/macos/**` changed).
+   - Server pre-release tags (`vX.Y.Z-alpha.N`, `-beta.N`, `-rc.N`) → GHCR `:<semver>` + `:next` + GitHub Pre-release (`make_latest: false`).
+   - Server stable tags (`vX.Y.Z`) → GHCR `:<semver>`, `:<major>.<minor>`, `:latest` + GitHub Latest Release (`make_latest: true`).
+   - macOS companion tags (`macos-vX.Y.Z` / `macos-vX.Y.Z-<pre>`) → signed & notarized Universal `.dmg`/`.zip` + `SHA256SUMS.txt` on GitHub Releases (`make_latest: false`) + macOS built-in updater.
+   - iOS companion tags (`ios-vX.Y.Z` or `release-ios.yml` dispatch) → cloud Xcode tests, signed archive, and TestFlight / App Store Connect upload.
+   - **Never** let `main`, pre-release, or companion builds overwrite `:latest` or hijack GitHub's `Latest` server release.
+5. **Release preparation vs. publication:** Agents may prepare a `release/<tag>` branch/PR using `pnpm release:bump*` (or `.github/workflows/prepare-release.yml`) and run verification gates, but **must never create/push Git tags, publish GitHub Releases, promote `:latest`, upload App Store builds, or merge PRs without explicit owner authorization**. On-demand hotfix branches (`release/vX.Y`) are branched from an existing tag only when backporting a fix to an already-shipped minor release.
 
 ## Security Invariants (Non-Negotiable)
 

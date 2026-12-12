@@ -249,6 +249,21 @@ public enum GitHubReleaseSelector {
         return host.hasSuffix(".githubusercontent.com") || host.hasSuffix(".github.com")
     }
 
+    /// Parses both independent macOS release tags (`macos-vX.Y.Z`) and legacy
+    /// monorepo release tags (`vX.Y.Z`), while ignoring non-macOS tags (`ios-v*`, `nightly`, etc.).
+    public static func parseMacReleaseVersion(tagName: String) -> GlassgateSemVer? {
+        let trimmed = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("macos-v") {
+            let suffix = String(trimmed.dropFirst("macos-v".count))
+            return GlassgateSemVer(suffix)
+        }
+        if lower.hasPrefix("v") || trimmed.first?.isNumber == true {
+            return GlassgateSemVer(trimmed)
+        }
+        return nil
+    }
+
     public static func selectLatestUpdate(
         from releases: [GitHubReleaseDTO],
         currentVersion: GlassgateSemVer,
@@ -259,7 +274,7 @@ public enum GitHubReleaseSelector {
 
         for rel in releases {
             guard !rel.draft else { continue }
-            guard let ver = GlassgateSemVer(rel.tag_name) else { continue }
+            guard let ver = parseMacReleaseVersion(tagName: rel.tag_name) else { continue }
             let isPre = rel.prerelease || ver.isPrerelease
             if isPre && !includePrereleases { continue }
             guard ver > currentVersion else { continue }
@@ -579,7 +594,7 @@ private final class MacUpdateDownloadDelegate: NSObject, URLSessionDownloadDeleg
 
 @MainActor
 public final class MacAppUpdater: ObservableObject {
-    public static let defaultFeedURLString = "https://api.github.com/repos/glassgatehq/glassgate/releases?per_page=10"
+    public static let defaultFeedURLString = "https://api.github.com/repos/glassgatehq/glassgate/releases?per_page=30"
     private static let autoCheckKey = "com.glassgate.macos.updater.autoCheck"
     private static let includePreKey = "com.glassgate.macos.updater.includePrereleases"
     private static let lastCheckKey = "com.glassgate.macos.updater.lastCheckTimestamp"
@@ -625,7 +640,9 @@ public final class MacAppUpdater: ObservableObject {
         feedURLString: String? = nil
     ) {
         self.currentVersionString = currentVersionString
-        self.currentVersion = GlassgateSemVer(currentVersionString) ?? GlassgateSemVer("0.3.0")!
+        self.currentVersion = GlassgateSemVer(currentVersionString)
+            ?? GlassgateSemVer(glassgateVersion)
+            ?? GlassgateSemVer("0.0.0")!
 
         let envFeed = ProcessInfo.processInfo.environment["GLASSGATE_UPDATE_FEED_URL"]
         let resolvedFeedStr = (feedURLString ?? envFeed ?? Self.defaultFeedURLString).trimmingCharacters(in: .whitespacesAndNewlines)
