@@ -10,7 +10,7 @@ import type {
 } from '../components/types';
 
 export type SafetyCeiling = 'none' | 'ask_writes' | 'read_only';
-export type EffectiveVaultAccess = 'off' | 'read' | 'propose' | 'write';
+export type EffectiveVaultAccess = 'off' | 'ask_read' | 'read' | 'propose' | 'write';
 
 export const NO_ACCESS_MEMORY_ROUTING: MemoryRoutingRule = {
   mode: 'none',
@@ -421,6 +421,8 @@ export function vaultAccessLabel(access: EffectiveVaultAccess): string {
       return 'Suggests';
     case 'read':
       return 'Read only';
+    case 'ask_read':
+      return 'Ask to read';
     default:
       return 'Off';
   }

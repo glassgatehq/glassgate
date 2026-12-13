@@ -4,6 +4,11 @@
 #   # or: make docker-build
 
 services:
+  postgres:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.postgres
+
   migrate:
     build:
       context: .
@@ -38,3 +43,7 @@ services:
   firewall:
     build:
       context: ./apps/firewall
+
+  memory-inference:
+    build:
+      context: ./apps/memory-inference

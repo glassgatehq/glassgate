@@ -61,6 +61,7 @@ flowchart TB
 | `apps/worker` | Node 22, `pg`, `jose` | Sweeps expired approvals and read leases, purges retention-expired `access_receipts`, processes transactional `jobs` (`FOR UPDATE SKIP LOCKED`), dispatches opaque APNs pushes | Connects via `glassgate_worker`; sends only opaque `approvalId` handles to APNs |
 | `apps/web` | Next.js 16, React 19, Tailwind CSS | One-pane cockpit UI for Overview, Approvals, Activity Log, Agents, Connected Apps, Memory Vaults, Skills, Rules, Firewall, Devices, People & Settings | Resolves API URL and AGPL `sourceUrl` at runtime via `/api/runtime-config`; never handles raw credentials |
 | `apps/firewall` | Python 3, FastAPI, ONNX Runtime | Optional zero-GPU CPU sidecar running `Horizon-Labs/prompt-injection-guard-small` (`onnx/model_quantized.onnx`) for tool-output prompt-injection scoring | Internal network only (`internal_mesh`); optional—core deterministic & heuristic firewall works without it |
+| `apps/memory-inference` | Python 3, FastAPI, ONNX Runtime | Dedicated zero-GPU CPU sidecar for Memory Vaults v2 embeddings (`Snowflake/snowflake-arctic-embed-m-v2.0` INT8 ONNX) and cross-encoder reranking (`hindsight-ai/hs-rerank-1` INT8 ONNX) | Internal network only (`internal_mesh`); zero DB creds or internet egress; completely isolated from `apps/firewall` |
 | `apps/ios` | SwiftUI, CryptoKit, `LocalAuthentication` | Native approval companion with Face ID / Touch ID gated P-256 keys, QR pairing, live approvals, and emergency lockdown | Private key remains in device Keychain / Secure Enclave |
 | `apps/macos` | SwiftUI (`SwiftPM`), CryptoKit, `LocalAuthentication` | Lightweight macOS menu bar approval companion with Touch ID gated P-256 keys, live SSE popups, and emergency lockdown | Private key remains in device Keychain / Secure Enclave |
 
@@ -76,7 +77,7 @@ flowchart TB
 | `@glassgate/credentials` | Non-serializable `SecretHandle` with host/header pinning, AES-256-GCM envelope encryption with AAD, pluggable credential providers |
 | `@glassgate/firewall` | Layer 0 Unicode/ANSI normalizer, HTML hidden-content sanitizer, deterministic DLP/PII scanner, metadata-only session taint ledger, ONNX/System One adapters |
 | `@glassgate/integrations` | Connector catalog, SSRF/redirect guards (`ssrf.ts`), federated MCP client, built-in REST-to-MCP virtualizer, output redaction |
-| `@glassgate/memory` | Scoped memory bank, SQL pre-filtered retrieval, BM25/entity scoring (adapted from Mem0 OSS), secret warning checks, JSON/Markdown export |
+| `@glassgate/memory` | Memory Vaults v2: typed memories (`working`, `core`, `semantic`, `episodic`), PostgreSQL GIN FTS + `pgvector` (`halfvec` HNSW + `iterative_scan`) + recursive CTE Knowledge Graph, cross-encoder reranking, lossless verbatim source spans, bi-temporal supersession & Type II cascade detection, Living Briefings, Recall X-Ray, universal importers & YAML-frontmatter Markdown export |
 | `@glassgate/skills` | Inert `SKILL.md` storage & validation rejecting path traversal and executable scripts |
 | `@glassgate/telemetry` | Privacy-preserving, metadata-only anonymous telemetry with strict sanitization and opt-out |
 | `@glassgate/sdk` | Untrusted TypeScript client library (draft; ergonomic code-first wrapper for `/mcp`) |

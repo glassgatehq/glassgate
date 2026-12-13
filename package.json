@@ -18,6 +18,7 @@
     "build": "turbo run build",
     "dev": "turbo run dev",
     "dev:firewall": "python3 -m uvicorn server:app --app-dir apps/firewall --host 127.0.0.1 --port 8090",
+    "dev:memory-inference": "python3 -m uvicorn server:app --app-dir apps/memory-inference --host 127.0.0.1 --port 8091",
     "test": "turbo run test",
     "test:security": "vitest run --fileParallelism=false tests/security",
     "test:integration": "vitest run --fileParallelism=false tests/integration",

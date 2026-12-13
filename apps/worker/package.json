@@ -16,6 +16,7 @@
   "dependencies": {
     "@glassgate/database": "workspace:*",
     "@glassgate/integrations": "workspace:*",
+    "@glassgate/memory": "workspace:*",
     "@glassgate/telemetry": "workspace:*",
     "jose": "6.3.0",
     "pg": "8.23.1",

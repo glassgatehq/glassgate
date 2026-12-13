@@ -2669,10 +2669,12 @@ export function Cockpit({
                           vaultId: input.vaultId,
                           scope: input.scope,
                           category: input.category ?? 'fact',
+                          memoryType: input.memoryType ?? (input.pinned ? 'core' : 'semantic'),
+                          blockKey: input.blockKey || undefined,
                           classification: input.classification,
                           title: input.title,
                           content: input.content,
-                          pinned: input.pinned ?? false,
+                          pinned: input.pinned ?? input.memoryType === 'core',
                           sourceOrigin: 'user',
                         }),
                       });
@@ -2707,15 +2709,29 @@ export function Cockpit({
                           content: string;
                           excerpt: string;
                           score: number;
+                          memoryType?: string;
+                          trustTier?: string;
+                          hasVerbatimSource?: boolean;
+                          sourceChunkId?: string | null;
                           matchedEntities: string[];
                           estimatedTokens: number;
                           fullTokens: number;
+                          explain?: import('./types').RecallExplainView;
+                        }>;
+                        supersededWarnings?: Array<{
+                          matchedSupersededId: string;
+                          matchedTitle: string;
+                          supersededAt: string;
+                          replacedById: string | null;
+                          replacedByTitle: string | null;
+                          notice: string;
                         }>;
                         meta: {
                           totalMatched: number;
                           estimatedTokens: number;
                           savedTokens: number;
                           signalsUsed: string[];
+                          rerankerModel?: string | null;
                         };
                       }>('/v1/memory/search', {
                         method: 'POST',
@@ -2725,6 +2741,7 @@ export function Cockpit({
                           vaultId: input.vaultId,
                           query: input.query,
                           entity: input.entity,
+                          includeExplain: true,
                           mode: 'compact',
                           tokenBudget: 1800,
                           limit: 15,
@@ -2783,20 +2800,147 @@ export function Cockpit({
                         token,
                       });
                       const text = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
-                      setBanner(`Exported ${text.length} bytes of ${format === 'markdown' ? 'Markdown' : 'JSON'} memory.`);
+                      const isMd = format === 'markdown' || format === 'frontmatter_markdown';
+                      setBanner(`Exported ${text.length} bytes of ${isMd ? 'Markdown' : 'JSON'} memory.`);
                       try {
                         const blob = new Blob([text], {
-                          type: format === 'markdown' ? 'text/markdown' : 'application/json',
+                          type: isMd ? 'text/markdown' : 'application/json',
                         });
                         const url = URL.createObjectURL(blob);
                         const a = document.createElement('a');
                         a.href = url;
-                        a.download = `glassgate-memory.${format === 'markdown' ? 'md' : 'json'}`;
+                        a.download = `glassgate-memory${format === 'frontmatter_markdown' ? '-yaml' : ''}.${isMd ? 'md' : 'json'}`;
                         a.click();
                         URL.revokeObjectURL(url);
                       } catch {
                         // ignore
                       }
+                    }}
+                    onLoadConflicts={async (vaultId) => {
+                      const params = new URLSearchParams({ workspaceId });
+                      if (vaultId) params.set('vaultId', vaultId);
+                      const res = await apiFetch<{ conflicts: import('./types').MemoryConflictItem[] }>(
+                        `/v1/memory/conflicts?${params.toString()}`,
+                        { token },
+                      );
+                      return res.conflicts;
+                    }}
+                    onResolveConflict={async (conflictId, resolution) => {
+                      const res = await apiFetch<{ resolved: boolean; cascadedCount: number }>(
+                        `/v1/memory/conflicts/${conflictId}/resolve`,
+                        {
+                          method: 'POST',
+                          token,
+                          body: JSON.stringify({ workspaceId, resolution }),
+                        },
+                      );
+                      await refreshAll(token, workspaceId);
+                      setBanner(
+                        resolution === 'supersede' && res.cascadedCount > 0
+                          ? `Superseded old fact and flagged ${res.cascadedCount} dependent fact(s) for review.`
+                          : `Conflict resolved (${resolution}).`,
+                      );
+                    }}
+                    onLoadGraph={async (vaultId) => {
+                      const params = new URLSearchParams({ workspaceId, action: 'overview' });
+                      if (vaultId) params.set('vaultId', vaultId);
+                      return apiFetch<import('./types').MemoryGraphData>(`/v1/memory/graph?${params.toString()}`, {
+                        token,
+                      });
+                    }}
+                    onMergeEntity={async (sourceEntityId, targetEntityId) => {
+                      await apiFetch(`/v1/memory/entities/${sourceEntityId}/merge`, {
+                        method: 'POST',
+                        token,
+                        body: JSON.stringify({ workspaceId, targetEntityId }),
+                      });
+                      await refreshAll(token, workspaceId);
+                      setBanner('Merged duplicate graph entities.');
+                    }}
+                    onArchiveEntity={async (entityId) => {
+                      await apiFetch(`/v1/memory/entities/${entityId}/archive`, {
+                        method: 'POST',
+                        token,
+                        body: JSON.stringify({ workspaceId }),
+                      });
+                      setBanner('Archived graph entity.');
+                    }}
+                    onLoadBriefings={async (vaultId) => {
+                      const params = new URLSearchParams({ workspaceId });
+                      if (vaultId) params.set('vaultId', vaultId);
+                      const res = await apiFetch<{ briefings: import('./types').MemoryBriefingItem[] }>(
+                        `/v1/memory/briefings?${params.toString()}`,
+                        { token },
+                      );
+                      return res.briefings;
+                    }}
+                    onRefreshBriefing={async (vaultId) => {
+                      const res = await apiFetch<{ briefing: import('./types').MemoryBriefingItem }>(
+                        '/v1/memory/briefings/refresh',
+                        {
+                          method: 'POST',
+                          token,
+                          body: JSON.stringify({ workspaceId, vaultId }),
+                        },
+                      );
+                      setBanner('Compiled updated Living Vault Briefing.');
+                      return res.briefing;
+                    }}
+                    onFeedback={async (memoryId, signal) => {
+                      await apiFetch(`/v1/memory/${memoryId}/feedback`, {
+                        method: 'POST',
+                        token,
+                        body: JSON.stringify({ workspaceId, signal }),
+                      });
+                      await refreshAll(token, workspaceId);
+                      setBanner(signal === 'helpful' ? 'Marked memory helpful.' : `Flagged memory as ${signal}.`);
+                    }}
+                    onCorrect={async (memoryId, input) => {
+                      const res = await apiFetch<{ status: string; cascadedConflicts?: number }>(
+                        `/v1/memory/${memoryId}/correct`,
+                        {
+                          method: 'POST',
+                          token,
+                          body: JSON.stringify({ workspaceId, ...input }),
+                        },
+                      );
+                      await refreshAll(token, workspaceId);
+                      setBanner(
+                        res.cascadedConflicts
+                          ? `Superseded memory and flagged ${res.cascadedConflicts} dependent fact(s) for review.`
+                          : 'Updated memory truth cleanly.',
+                      );
+                    }}
+                    onExpandChunk={async (chunkId) => {
+                      return apiFetch<{ rawContent: string; createdAt: string; sourceOrigin: string }>(
+                        `/v1/memory/chunks/${chunkId}?workspaceId=${workspaceId}`,
+                        { token },
+                      );
+                    }}
+                    onImportUniversal={async (input) => {
+                      const res = await apiFetch<{ importedCount: number }>('/v1/memory/import', {
+                        method: 'POST',
+                        token,
+                        body: JSON.stringify({ workspaceId, ...input }),
+                      });
+                      await refreshAll(token, workspaceId);
+                      setBanner(`Imported ${res.importedCount} memory item(s) cleanly.`);
+                      return res;
+                    }}
+                    onLoadInferenceStatus={async () => {
+                      return apiFetch<import('./types').MemoryInferenceStatus>(
+                        `/v1/memory/inference/status?workspaceId=${workspaceId}`,
+                        { token },
+                      );
+                    }}
+                    onReindexEmbeddings={async () => {
+                      const res = await apiFetch<{ embeddedCount: number }>('/v1/memory/embeddings/reindex', {
+                        method: 'POST',
+                        token,
+                        body: JSON.stringify({ workspaceId, batchSize: 32 }),
+                      });
+                      setBanner(`Embedded ${res.embeddedCount} memory item(s) into pgvector.`);
+                      return res;
                     }}
                   />
             )}

@@ -15,6 +15,14 @@ import {
   type RelayHttpRequester,
   type ResolvedPushConfig,
 } from '@glassgate/integrations';
+import {
+  backfillMissingEmbeddingsBatch,
+  compileVaultBriefing,
+  distillWorkspaceEpisodes,
+  scanWorkspaceContradictions,
+  sweepExpiredWorkspaceMemories,
+  syncUnindexedMemoryGraphsBatch,
+} from '@glassgate/memory';
 import { TelemetryClient, createNoopTelemetryClient, resolveTelemetryConfig } from '@glassgate/telemetry';
 
 const logger = pino({
@@ -481,7 +489,7 @@ export async function runWorkerSweep(
     workspace_id: string;
     job_type: string;
     attempts: number;
-    payload: { approvalId?: string; memoryId?: string; count?: number };
+    payload: { approvalId?: string; memoryId?: string; vaultId?: string; count?: number; batchSize?: number };
   }>(
     `UPDATE jobs SET status = 'running', locked_at = now(), attempts = attempts + 1
      WHERE id IN (
@@ -776,6 +784,22 @@ export async function runWorkerSweep(
             sandbox: apnsConfig.useSandbox !== false,
           });
         }
+      } else if (job.job_type === 'memory.backfill_embeddings') {
+        await backfillMissingEmbeddingsBatch(pool, job.workspace_id, job.payload.batchSize ?? 32);
+      } else if (job.job_type === 'memory.sync_graph') {
+        await syncUnindexedMemoryGraphsBatch(pool, job.workspace_id, job.payload.batchSize ?? 25);
+      } else if (job.job_type === 'memory.scan_contradictions') {
+        await scanWorkspaceContradictions(pool, job.workspace_id);
+      } else if (job.job_type === 'memory.compile_briefings' && job.payload.vaultId) {
+        await compileVaultBriefing(pool, {
+          workspaceId: job.workspace_id,
+          vaultId: job.payload.vaultId,
+          role: 'glassgate_worker',
+        });
+      } else if (job.job_type === 'memory.distill_episodes') {
+        await distillWorkspaceEpisodes(pool, job.workspace_id);
+      } else if (job.job_type === 'memory.sweep_expired') {
+        await sweepExpiredWorkspaceMemories(pool, job.workspace_id);
       }
       await pool.query("UPDATE jobs SET status = 'completed', last_error = NULL, updated_at = now() WHERE id = $1", [
         job.id,
@@ -806,6 +830,34 @@ export async function runWorkerSweep(
   }
 
   return result;
+}
+
+export async function runMemoryMaintenanceSweep(pool: Pool) {
+  const wsRes = await pool.query<{ id: string }>('SELECT id FROM workspaces ORDER BY created_at ASC LIMIT 200');
+  let expiredMemories = 0;
+  let embeddedCount = 0;
+  let syncedGraphs = 0;
+  let conflictsOpened = 0;
+  let skillPromotions = 0;
+
+  for (const ws of wsRes.rows) {
+    try {
+      const swept = await sweepExpiredWorkspaceMemories(pool, ws.id);
+      expiredMemories += swept.expiredMemories;
+      const emb = await backfillMissingEmbeddingsBatch(pool, ws.id, 16);
+      embeddedCount += emb.embeddedCount;
+      const graph = await syncUnindexedMemoryGraphsBatch(pool, ws.id, 16);
+      syncedGraphs += graph.syncedMemories;
+      const contradictions = await scanWorkspaceContradictions(pool, ws.id);
+      conflictsOpened += contradictions.conflictsOpened;
+      const distilled = await distillWorkspaceEpisodes(pool, ws.id);
+      skillPromotions += distilled.skillPromotionsQueued;
+    } catch (err) {
+      logger.warn({ workspaceId: ws.id, err }, 'Memory maintenance sweep failed for workspace');
+    }
+  }
+
+  return { expiredMemories, embeddedCount, syncedGraphs, conflictsOpened, skillPromotions };
 }
 
 const isEntrypoint = (() => {
@@ -862,8 +914,13 @@ if (isEntrypoint) {
     runWorkerSweep(pool, apnsConfig, telemetry).catch((err) => logger.error({ err }, 'Worker sweep failed'));
   }, 3000);
 
+  const memoryTimer = setInterval(() => {
+    runMemoryMaintenanceSweep(pool).catch((err) => logger.error({ err }, 'Memory maintenance sweep failed'));
+  }, 5 * 60_000);
+
   const shutdown = async () => {
     clearInterval(timer);
+    clearInterval(memoryTimer);
     await telemetry.shutdown();
     await pool.end();
     process.exit(0);

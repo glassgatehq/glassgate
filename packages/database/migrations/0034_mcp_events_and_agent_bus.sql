@@ -1,4 +1,4 @@
--- 0033: MCP Events (SEP-3415 / OpenAI ChatGPT Webhooks, Poll, Stream) & Cross-Vendor Agent Bus
+-- 0034: MCP Events (SEP-3415 / OpenAI ChatGPT Webhooks, Poll, Stream) & Cross-Vendor Agent Bus
 -- Enforces compound workspace foreign keys, FORCE ROW LEVEL SECURITY, and strict glassgate_executor-only
 -- isolation for webhook signing secrets (whsec_ + rotation grace window) and wake target bearer tokens.
 

@@ -65,7 +65,7 @@ jobs:
                 files.some((f) =>
                   /^(apps\/(api|executor|worker|web)\/|packages\/|tests\/|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|tsconfig.*\.json$|turbo\.json$|vitest\.config\.)/.test(f),
                 ),
-              firewall: runAll || ciChanged || files.some((f) => /^apps\/firewall\//.test(f)),
+              firewall: runAll || ciChanged || files.some((f) => /^apps\/(firewall|memory-inference)\//.test(f)),
               macos: runAll || ciChanged || files.some((f) => /^apps\/macos\//.test(f)),
               ios: runAll || ciChanged || files.some((f) => /^apps\/ios\//.test(f)),
             };
@@ -108,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17.4-alpine
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -152,7 +152,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python3 -m py_compile apps/firewall/server.py
+      - run: |
+          python3 -m py_compile apps/firewall/server.py
+          python3 -m py_compile apps/memory-inference/server.py
 
   macos-swift:
     name: macOS Companion Swift Tests

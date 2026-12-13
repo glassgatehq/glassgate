@@ -103,7 +103,25 @@ export interface SecurityState {
   reason: string | null;
 }
 
-export type MemoryVaultAccess = 'read' | 'propose' | 'write';
+export type MemoryVaultAccess = 'ask_read' | 'read' | 'propose' | 'write';
+export type MemoryType = 'working' | 'core' | 'semantic' | 'episodic';
+export type MemoryVaultArchetype = 'general' | 'personal' | 'project' | 'scratchpad' | 'reference';
+export type MemoryVaultVisibility = 'workspace_shared' | 'personal_private' | 'agent_private';
+
+export interface MemoryVaultPolicyConfig {
+  enabledTypes: Array<'working' | 'core' | 'semantic' | 'episodic' | 'graph'>;
+  defaultTtlDays: {
+    working: number | null;
+    episodic: number | null;
+    semantic: number | null;
+    core: number | null;
+    sourceChunks: number | null;
+  };
+  consolidationMode: 'off' | 'heuristic' | 'llm_assisted';
+  taintedWritePolicy: 'quarantine_working' | 'propose_flagged' | 'block';
+  autoCompileBriefings: boolean;
+  coreTokenCap: number;
+}
 
 export interface MemoryVaultRoute {
   vaultId: string;
@@ -124,10 +142,114 @@ export interface MemoryVaultItem {
   description: string;
   stateless: boolean;
   is_default: boolean;
+  visibility_scope?: MemoryVaultVisibility;
+  archetype?: MemoryVaultArchetype;
+  policy_config?: MemoryVaultPolicyConfig;
   memory_count: number;
   pending_count: number;
+  open_conflicts_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface MemoryConflictItem {
+  id: string;
+  vaultId: string;
+  conflictKind: 'contradiction' | 'stale_cascade' | 'near_duplicate' | 'low_utility_prune' | 'skill_promotion';
+  existingMemoryId: string;
+  existingTitle: string;
+  existingContent: string;
+  existingUpdatedAt: string;
+  candidateMemoryId: string | null;
+  candidateTitle: string | null;
+  candidateContent: string | null;
+  candidateUpdatedAt: string | null;
+  similarityScore: number;
+  explanation: string;
+  suggestedAction: 'supersede' | 'merge' | 'coexist' | 'archive' | 'promote_skill';
+  status: string;
+  createdAt: string;
+}
+
+export interface MemoryGraphData {
+  entities: Array<{
+    id: string;
+    vaultId: string;
+    canonicalName: string;
+    entityType: string;
+    aliases: string[];
+    mentionCount: number;
+  }>;
+  relations: Array<{
+    id: string;
+    sourceEntityId: string;
+    sourceName: string;
+    targetEntityId: string;
+    targetName: string;
+    relationType: string;
+    factSummary: string;
+    confidence: number;
+    validFrom: string;
+    validUntil: string | null;
+  }>;
+}
+
+export interface MemoryBriefingItem {
+  id: string;
+  vaultId: string;
+  briefingKind: string;
+  subjectKey: string;
+  title: string;
+  contentMarkdown: string;
+  citedMemoryIds: string[];
+  tokenCount: number;
+  revision: number;
+  compiledAt: string;
+}
+
+export interface MemoryInferenceStatus {
+  health: {
+    embeddings: { configured: boolean; disabled: boolean; model: string | null; healthy: boolean; dimensions: number | null };
+    reranker: { configured: boolean; disabled: boolean; model: string | null; healthy: boolean };
+  };
+  stats: {
+    total_confirmed: number;
+    embedded_count: number;
+    graph_entities: number;
+    graph_relations: number;
+  };
+}
+
+export interface RecallExplainView {
+  matchedTiers: string[];
+  signals: {
+    rrfScore: number;
+    ftsRank: number | null;
+    bm25Score: number;
+    vectorSimilarity: number | null;
+    rerankScore: number | null;
+    graphHops: number | null;
+    entityMatches: string[];
+    freshnessStrength: number;
+    temporalFit: number;
+    utilityMultiplier: number;
+    confidence: number;
+  };
+  graphPath?: Array<{ from: string; relation: string; to: string }>;
+  validity: {
+    validFrom: string;
+    validUntil: string | null;
+    isCurrent: boolean;
+    supersededById: string | null;
+  };
+  provenance: {
+    sourceOrigin: string;
+    sourceRef: string | null;
+    commitSha?: string;
+    prUrl?: string;
+    sessionId?: string;
+    agentId?: string;
+  };
 }
 
 export type GrantMode =
@@ -374,6 +496,10 @@ export interface MemoryItem {
   vault_id?: string | null;
   vault_name?: string | null;
   scope: string;
+  memory_type?: MemoryType;
+  block_key?: string | null;
+  session_key?: string | null;
+  source_chunk_id?: string | null;
   category: string;
   classification: string;
   trust_status: string;
@@ -384,9 +510,18 @@ export interface MemoryItem {
   entities?: string[];
   pinned?: boolean;
   recall_count?: number;
+  helpful_count?: number;
+  unhelpful_count?: number;
+  confidence?: number;
   last_recalled_at?: string | null;
   supersedes_id?: string | null;
+  superseded_by_id?: string | null;
+  valid_from?: string | null;
+  valid_until?: string | null;
   event_date?: string | null;
+  taint_flags?: string[];
+  provenance?: Record<string, unknown>;
+  expires_at?: string | null;
   revision: number;
   contains_secret_warning: boolean;
   created_at?: string;

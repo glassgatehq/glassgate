@@ -50,9 +50,9 @@ fi
 echo "==> Pulling latest images (edge mode: ${EDGE_MODE})..."
 docker compose "${COMPOSE_FILES[@]}" pull
 
-echo "==> Ensuring stateful/edge services (${EDGE_SERVICES[*]}, firewall) are running..."
+echo "==> Ensuring stateful/edge services (${EDGE_SERVICES[*]}, firewall, memory-inference) are running..."
 docker compose "${COMPOSE_FILES[@]}" up -d --no-recreate "${EDGE_SERVICES[@]}"
-docker compose "${COMPOSE_FILES[@]}" up -d --no-deps firewall
+docker compose "${COMPOSE_FILES[@]}" up -d --no-deps firewall memory-inference
 
 echo "==> Waiting for postgres health..."
 until docker compose "${COMPOSE_FILES[@]}" exec -T postgres pg_isready -U "${POSTGRES_USER:-glassgate_owner}" -d "${POSTGRES_DB:-glassgate}" </dev/null >/dev/null 2>&1; do
@@ -61,6 +61,12 @@ done
 
 echo "==> Running forward-only database migrations..."
 docker compose "${COMPOSE_FILES[@]}" run --rm --no-deps migrate
+
+if ! docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql -U "${POSTGRES_USER:-glassgate_owner}" -d "${POSTGRES_DB:-glassgate}" -tAc "SELECT 1 FROM pg_extension WHERE extname = 'vector';" </dev/null 2>/dev/null | grep -q 1; then
+  echo "Notice: pgvector is not yet active on the running postgres container (FTS + Graph + JSONB fallback active)."
+  echo "To enable native pgvector halfvec HNSW with zero collation mismatch (same Alpine/musl base), run during a brief maintenance window:"
+  echo "  docker compose ${COMPOSE_FILES[*]} up -d --no-deps postgres && docker compose ${COMPOSE_FILES[*]} run --rm --no-deps migrate"
+fi
 
 echo "==> Updating internal executor and worker..."
 docker compose "${COMPOSE_FILES[@]}" up -d --no-deps executor worker

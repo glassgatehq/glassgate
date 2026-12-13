@@ -29,7 +29,10 @@ export async function withWorkspaceTransaction<T>(
   pool: Pool,
   workspaceId: string,
   fn: (client: PoolClient) => Promise<T>,
-  options?: { role?: 'glassgate_app' | 'glassgate_worker' | 'glassgate_executor' | null },
+  options?: {
+    role?: 'glassgate_app' | 'glassgate_worker' | 'glassgate_executor' | null;
+    userId?: string | null;
+  },
 ): Promise<T> {
   const client = await pool.connect();
   try {
@@ -52,6 +55,11 @@ export async function withWorkspaceTransaction<T>(
       `);
     }
     await client.query("SELECT set_config('app.workspace_id', $1, true)", [workspaceId]);
+    if (options?.userId) {
+      await client.query("SELECT set_config('app.user_id', $1, true)", [options.userId]);
+    } else {
+      await client.query("SELECT set_config('app.user_id', '', true)");
+    }
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
