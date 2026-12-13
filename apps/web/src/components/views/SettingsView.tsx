@@ -99,6 +99,16 @@ const OSS_NOTICES: Array<{ name: string; license: string; note: string }> = [
     license: 'MIT / Apache-2.0',
     note: 'Optional local CPU Semantic Tool Firewall sidecar (apps/firewall).',
   },
+  {
+    name: 'Snowflake/snowflake-arctic-embed-m-v2.0 & hindsight-ai/hs-rerank-1',
+    license: 'Apache-2.0 / MIT',
+    note: 'Local CPU ONNX embeddings and reranking sidecar for Memory Vaults v2 (apps/memory-inference).',
+  },
+  {
+    name: 'pgvector',
+    license: 'PostgreSQL',
+    note: 'Vector similarity search extension compiled on PostgreSQL 17.4 Alpine (infra/docker/Dockerfile.postgres).',
+  },
 ];
 
 type SafetyCeiling = 'none' | 'ask_writes' | 'read_only';
