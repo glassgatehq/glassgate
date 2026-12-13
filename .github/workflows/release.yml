@@ -97,7 +97,7 @@ jobs:
               "",
               "Or upgrade an existing Compose folder by setting `GLASSGATE_IMAGE_TAG=" + v + "` in `.env` and running `docker compose pull && docker compose up -d`.",
               "",
-              "Published images: `glassgate-api`, `glassgate-executor`, `glassgate-worker`, `glassgate-web`, `glassgate-migrate`, `glassgate-firewall`.",
+              "Published images: `glassgate-api`, `glassgate-executor`, `glassgate-worker`, `glassgate-web`, `glassgate-migrate`, `glassgate-firewall`, `glassgate-memory-inference`, `glassgate-postgres`.",
               "",
               "### Native Companion Apps",
               "",

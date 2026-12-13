@@ -102,6 +102,16 @@ jobs:
             dockerfile: apps/firewall/Dockerfile
             target: ""
             cache_scope: firewall
+          - service: memory-inference
+            context: ./apps/memory-inference
+            dockerfile: apps/memory-inference/Dockerfile
+            target: ""
+            cache_scope: memory-inference
+          - service: postgres
+            context: .
+            dockerfile: infra/docker/Dockerfile.postgres
+            target: ""
+            cache_scope: postgres
         arch_cfg:
           - arch: amd64
             platform: linux/amd64
@@ -217,7 +227,7 @@ jobs:
           PROMOTE_LATEST: ${{ inputs.promote_latest || false }}
         run: |
           set -euo pipefail
-          SERVICES=(migrate executor api worker web firewall)
+          SERVICES=(migrate executor api worker web firewall memory-inference postgres)
 
           # Fail closed if any service/architecture digest is missing before publishing any tag
           for svc in "${SERVICES[@]}"; do

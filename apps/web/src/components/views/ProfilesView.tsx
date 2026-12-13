@@ -341,7 +341,7 @@ export function ProfilesView({
     });
   }
 
-  function setVaultRouteAccess(vaultId: string, access: 'off' | 'read' | 'propose' | 'write') {
+  function setVaultRouteAccess(vaultId: string, access: 'off' | 'ask_read' | 'read' | 'propose' | 'write') {
     setBasePreset((prev) => (prev === 'read-only' && (access === 'propose' || access === 'write') ? 'custom' : prev));
     setMemoryRouting((prev) => {
       const rest = (prev.vaults ?? []).filter((v) => v.vaultId !== vaultId);
@@ -1060,13 +1060,14 @@ export function ProfilesView({
                 <div className="rounded-xl border border-border divide-y divide-border">
                   {memoryVaults.map((v) => {
                     const route = memoryRouting.vaults.find((r) => r.vaultId === v.id);
-                    const vAccess: 'off' | 'read' | 'propose' | 'write' = route?.access ?? 'off';
+                    const vAccess: 'off' | 'ask_read' | 'read' | 'propose' | 'write' = route?.access ?? 'off';
                     return (
                       <div key={v.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <span className="text-xs font-medium">{v.name}</span>
                             {v.stateless && <RowTag tone="warning">Stateless</RowTag>}
+                            {v.visibility_scope === 'personal_private' && <RowTag tone="accent">Private</RowTag>}
                           </div>
                           <div className="text-[11px] text-muted-foreground">
                             {v.memory_count} {v.memory_count === 1 ? 'note' : 'notes'}
@@ -1077,6 +1078,7 @@ export function ProfilesView({
                           {(
                             [
                               ['off', 'Off'],
+                              ['ask_read', 'Ask read'],
                               ['read', 'Read'],
                               ['propose', 'Propose'],
                               ['write', 'Write'],

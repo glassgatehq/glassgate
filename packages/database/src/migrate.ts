@@ -77,7 +77,85 @@ export async function runMigrations(pool: Pool): Promise<string[]> {
       client.release();
     }
   }
+
+  // Idempotent post-migration hook: if an existing instance ran 0033 before swapping
+  // postgres:17.4-alpine -> glassgate-postgres (pgvector), re-running `migrate` after
+  // the Postgres container swap automatically enables vector, converts any existing
+  // JSONB embeddings into halfvec in SQL, and creates the partial HNSW indexes.
+  await ensurePgvectorSchemaIfAvailable(pool);
+
   return applied;
+}
+
+export async function ensurePgvectorSchemaIfAvailable(pool: Pool): Promise<boolean> {
+  const avail = await pool
+    .query<{ ok: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') AS ok`,
+    )
+    .catch(() => ({ rows: [{ ok: false }] }));
+  if (!avail.rows[0]?.ok) return false;
+
+  const hasTable = await pool
+    .query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_name = 'memory_embeddings'
+       ) AS ok`,
+    )
+    .catch(() => ({ rows: [{ ok: false }] }));
+  if (!hasTable.rows[0]?.ok) return false;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('CREATE EXTENSION IF NOT EXISTS vector');
+    await client.query('ALTER TABLE memory_embeddings ADD COLUMN IF NOT EXISTS embedding_halfvec halfvec');
+
+    // Convert any pre-existing JSONB embeddings directly into halfvec inside per-workspace RLS context
+    await client.query(`
+      DO $$
+      DECLARE
+        ws RECORD;
+      BEGIN
+        FOR ws IN SELECT id FROM workspaces LOOP
+          PERFORM set_config('app.workspace_id', ws.id::text, true);
+          UPDATE memory_embeddings
+          SET embedding_halfvec = (embedding::text)::halfvec,
+              updated_at = now()
+          WHERE workspace_id = ws.id
+            AND embedding_halfvec IS NULL
+            AND embedding IS NOT NULL
+            AND jsonb_typeof(embedding) = 'array';
+        END LOOP;
+      END $$;
+    `);
+
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_mem_emb_hnsw_768
+        ON memory_embeddings USING hnsw ((embedding_halfvec::halfvec(768)) halfvec_cosine_ops)
+        WITH (m = 16, ef_construction = 64)
+        WHERE dimensions = 768 AND embedding_halfvec IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_mem_emb_hnsw_512
+        ON memory_embeddings USING hnsw ((embedding_halfvec::halfvec(512)) halfvec_cosine_ops)
+        WITH (m = 16, ef_construction = 64)
+        WHERE dimensions = 512 AND embedding_halfvec IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_mem_emb_hnsw_1024
+        ON memory_embeddings USING hnsw ((embedding_halfvec::halfvec(1024)) halfvec_cosine_ops)
+        WITH (m = 16, ef_construction = 64)
+        WHERE dimensions = 1024 AND embedding_halfvec IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_mem_emb_hnsw_1536
+        ON memory_embeddings USING hnsw ((embedding_halfvec::halfvec(1536)) halfvec_cosine_ops)
+        WITH (m = 16, ef_construction = 64)
+        WHERE dimensions = 1536 AND embedding_halfvec IS NOT NULL;
+    `);
+    await client.query('COMMIT');
+    return true;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 const LOGIN_ROLE_SPECS = [

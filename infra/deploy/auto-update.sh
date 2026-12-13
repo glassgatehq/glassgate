@@ -54,7 +54,7 @@ TAG="${GLASSGATE_IMAGE_TAG:-latest}"
 docker compose "${COMPOSE_FILES[@]}" pull --quiet
 
 NEEDS_UPDATE=0
-for svc in executor api worker web firewall; do
+for svc in executor api worker web firewall memory-inference; do
   TARGET_IMAGE="${REGISTRY}/glassgate-${svc}:${TAG}"
   REMOTE_ID="$(docker image inspect --format '{{.Id}}' "${TARGET_IMAGE}" 2>/dev/null || true)"
   CONTAINER_ID="$(docker compose "${COMPOSE_FILES[@]}" ps -q "${svc}" 2>/dev/null | head -n1 || true)"

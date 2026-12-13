@@ -958,13 +958,17 @@ export async function dispatchApprovedInvocation(params: {
         throw new Error('MEMORY_ROUTING_DENIED');
       }
       if (routing.readableVaultIds !== null) {
-        if (routing.readableVaultIds.length === 0) {
+        // Explicit human approval unlocks ask_read vaults for this single-use execution
+        const approvedReadable = Array.from(
+          new Set([...routing.readableVaultIds, ...routing.askReadVaultIds]),
+        );
+        if (approvedReadable.length === 0) {
           throw new Error('MEMORY_ROUTING_DENIED');
         }
-        if (requestedVaultId && !routing.readableVaultIds.includes(requestedVaultId)) {
+        if (requestedVaultId && !approvedReadable.includes(requestedVaultId)) {
           throw new Error('VAULT_NOT_AUTHORIZED');
         }
-        return { vaultId: requestedVaultId, allowedVaultIds: routing.readableVaultIds };
+        return { vaultId: requestedVaultId, allowedVaultIds: approvedReadable };
       }
       return { vaultId: requestedVaultId, allowedVaultIds: undefined };
     };

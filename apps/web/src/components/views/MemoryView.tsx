@@ -11,11 +11,18 @@ import {
   Eye,
   FileText,
   FolderPlus,
+  GitBranch,
+  History,
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
+  ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Store,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Upload,
   Wand2,
@@ -36,11 +43,20 @@ import type {
   AgentItem,
   ConnectionItem,
   HarnessItem,
+  MemoryBriefingItem,
+  MemoryConflictItem,
   MemoryEntitySummary,
+  MemoryGraphData,
+  MemoryInferenceStatus,
   MemoryItem,
+  MemoryType,
+  MemoryVaultArchetype,
   MemoryVaultItem,
+  MemoryVaultPolicyConfig,
+  MemoryVaultVisibility,
   PermissionProfileItem,
   PolicyRecord,
+  RecallExplainView,
 } from '../types';
 import { BrandIcon, resolveConnectionBrand } from '../ui/BrandIcon';
 import { Button } from '../ui/button';
@@ -76,6 +92,13 @@ const CATEGORY_LABELS: Record<string, string> = {
   fact: 'Fact',
 };
 
+const MEMORY_TYPE_LABELS: Record<MemoryType, string> = {
+  core: 'Core',
+  semantic: 'Fact',
+  episodic: 'Episode',
+  working: 'Working',
+};
+
 const MIGRATION_PROMPT_CHAT = MEMORY_IMPORT_PROMPT;
 
 interface SearchResultHit {
@@ -84,9 +107,23 @@ interface SearchResultHit {
   content: string;
   excerpt: string;
   score: number;
+  memoryType?: string;
+  trustTier?: string;
+  hasVerbatimSource?: boolean;
+  sourceChunkId?: string | null;
   matchedEntities: string[];
   estimatedTokens: number;
   fullTokens: number;
+  explain?: RecallExplainView;
+}
+
+interface SupersededWarningItem {
+  matchedSupersededId: string;
+  matchedTitle: string;
+  supersededAt: string;
+  replacedById: string | null;
+  replacedByTitle: string | null;
+  notice: string;
 }
 
 const focusRing =
@@ -120,6 +157,19 @@ export function MemoryView({
   onCreateVault,
   onUpdateVault,
   onDeleteVault,
+  onLoadConflicts,
+  onResolveConflict,
+  onLoadGraph,
+  onMergeEntity,
+  onArchiveEntity,
+  onLoadBriefings,
+  onRefreshBriefing,
+  onFeedback,
+  onCorrect,
+  onExpandChunk,
+  onImportUniversal,
+  onLoadInferenceStatus,
+  onReindexEmbeddings,
 }: {
   workspaceId?: string;
   memories: MemoryItem[];
@@ -142,6 +192,8 @@ export function MemoryView({
     content: string;
     scope: string;
     category?: string;
+    memoryType?: MemoryType;
+    blockKey?: string;
     classification: 'general' | 'sensitive' | 'restricted';
     pinned?: boolean;
   }) => Promise<void>;
@@ -160,11 +212,18 @@ export function MemoryView({
   }>;
   onSearch?: (input: { query: string; vaultId?: string; entity?: string }) => Promise<{
     results: SearchResultHit[];
-    meta: { totalMatched: number; estimatedTokens: number; savedTokens: number; signalsUsed: string[] };
+    supersededWarnings?: SupersededWarningItem[];
+    meta: {
+      totalMatched: number;
+      estimatedTokens: number;
+      savedTokens: number;
+      signalsUsed: string[];
+      rerankerModel?: string | null;
+    };
   }>;
   onConfirm: (id: string, decision: 'confirmed' | 'rejected') => Promise<void>;
   onConfirmAll?: (decision: 'confirmed' | 'rejected') => Promise<void>;
-  onExport: (format: 'markdown' | 'json', vaultId?: string) => Promise<void>;
+  onExport: (format: 'markdown' | 'json' | 'frontmatter_markdown', vaultId?: string) => Promise<void>;
   onInitMemoryBank?: (vaultId?: string) => Promise<void>;
   onUpdateMemory?: (
     id: string,
@@ -174,14 +233,58 @@ export function MemoryView({
       content?: string;
       scope?: string;
       category?: string;
+      memoryType?: MemoryType;
       classification?: 'general' | 'sensitive' | 'restricted';
       pinned?: boolean;
     },
   ) => Promise<void>;
   onDeleteMemory?: (id: string) => Promise<void>;
-  onCreateVault?: (input: { name: string; description?: string; stateless?: boolean }) => Promise<MemoryVaultItem | void>;
-  onUpdateVault?: (vaultId: string, input: { name?: string; description?: string; stateless?: boolean }) => Promise<void>;
+  onCreateVault?: (input: {
+    name: string;
+    description?: string;
+    stateless?: boolean;
+    archetype?: MemoryVaultArchetype;
+    visibilityScope?: MemoryVaultVisibility;
+    policyConfig?: Partial<MemoryVaultPolicyConfig>;
+  }) => Promise<MemoryVaultItem | void>;
+  onUpdateVault?: (
+    vaultId: string,
+    input: {
+      name?: string;
+      description?: string;
+      stateless?: boolean;
+      archetype?: MemoryVaultArchetype;
+      visibilityScope?: MemoryVaultVisibility;
+      policyConfig?: Partial<MemoryVaultPolicyConfig>;
+    },
+  ) => Promise<void>;
   onDeleteVault?: (vaultId: string) => Promise<void>;
+  onLoadConflicts?: (vaultId?: string) => Promise<MemoryConflictItem[]>;
+  onResolveConflict?: (conflictId: string, resolution: 'supersede' | 'merge' | 'coexist' | 'dismiss') => Promise<void>;
+  onLoadGraph?: (vaultId?: string) => Promise<MemoryGraphData>;
+  onMergeEntity?: (sourceEntityId: string, targetEntityId: string) => Promise<void>;
+  onArchiveEntity?: (entityId: string) => Promise<void>;
+  onLoadBriefings?: (vaultId?: string) => Promise<MemoryBriefingItem[]>;
+  onRefreshBriefing?: (vaultId: string) => Promise<MemoryBriefingItem>;
+  onFeedback?: (memoryId: string, signal: 'helpful' | 'unhelpful' | 'outdated' | 'wrong') => Promise<void>;
+  onCorrect?: (
+    memoryId: string,
+    input: {
+      action: 'supersede' | 'mark_stale' | 'dispute';
+      replacementTitle?: string;
+      replacementContent?: string;
+      reason: string;
+    },
+  ) => Promise<void>;
+  onExpandChunk?: (chunkId: string) => Promise<{ rawContent: string; createdAt: string; sourceOrigin: string }>;
+  onImportUniversal?: (input: {
+    vaultId?: string;
+    format: 'auto' | 'mem0_json' | 'chatgpt_claude' | 'obsidian_markdown' | 'markdown';
+    payload: string;
+    filename?: string;
+  }) => Promise<{ importedCount: number }>;
+  onLoadInferenceStatus?: () => Promise<MemoryInferenceStatus>;
+  onReindexEmbeddings?: () => Promise<{ embeddedCount: number }>;
 }) {
   const [selectedVaultId, setSelectedVaultId] = useState<string>('all');
   const [vaultDialog, setVaultDialog] = useState<null | { mode: 'create' } | { mode: 'edit'; vault: MemoryVaultItem }>(
@@ -190,6 +293,9 @@ export function MemoryView({
   const [newVaultName, setNewVaultName] = useState('');
   const [newVaultDesc, setNewVaultDesc] = useState('');
   const [newVaultStateless, setNewVaultStateless] = useState(false);
+  const [newVaultArchetype, setNewVaultArchetype] = useState<MemoryVaultArchetype>('general');
+  const [newVaultVisibility, setNewVaultVisibility] = useState<MemoryVaultVisibility>('workspace_shared');
+  const [newVaultTaintedPolicy, setNewVaultTaintedPolicy] = useState<'quarantine_working' | 'propose_flagged' | 'block'>('quarantine_working');
   const [savingVault, setSavingVault] = useState(false);
   const [confirmDeleteVault, setConfirmDeleteVault] = useState<MemoryVaultItem | null>(null);
 
@@ -210,6 +316,7 @@ export function MemoryView({
   const [content, setContent] = useState('');
   const [scope, setScope] = useState('default');
   const [category, setCategory] = useState('preference');
+  const [memoryType, setMemoryType] = useState<MemoryType>('semantic');
   const [classification, setClassification] = useState<'general' | 'sensitive' | 'restricted'>('general');
   const [pinOnCreate, setPinOnCreate] = useState(false);
   const [showAddOptions, setShowAddOptions] = useState(false);
@@ -221,12 +328,38 @@ export function MemoryView({
 
   const [search, setSearch] = useState('');
   const [selectedEntity, setSelectedEntity] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'pinned' | 'proposed' | 'rejected'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'pinned' | 'facts' | 'episodic' | 'working' | 'proposed' | 'conflicts' | 'graph' | 'briefing' | 'rejected'
+  >('all');
   const [searching, setSearching] = useState(false);
   const [liveSearchRes, setLiveSearchRes] = useState<{
     results: SearchResultHit[];
-    meta: { totalMatched: number; estimatedTokens: number; savedTokens: number; signalsUsed: string[] };
+    supersededWarnings?: SupersededWarningItem[];
+    meta: {
+      totalMatched: number;
+      estimatedTokens: number;
+      savedTokens: number;
+      signalsUsed: string[];
+      rerankerModel?: string | null;
+    };
   } | null>(null);
+  const [expandedXrayId, setExpandedXrayId] = useState<string | null>(null);
+
+  // Memory Vaults v2 interactive data (loaded lazily per tab)
+  const [conflicts, setConflicts] = useState<MemoryConflictItem[]>([]);
+  const [loadingConflicts, setLoadingConflicts] = useState(false);
+  const [graphData, setGraphData] = useState<MemoryGraphData | null>(null);
+  const [loadingGraph, setLoadingGraph] = useState(false);
+  const [briefings, setBriefings] = useState<MemoryBriefingItem[]>([]);
+  const [loadingBriefing, setLoadingBriefing] = useState(false);
+  const [inferenceStatus, setInferenceStatus] = useState<MemoryInferenceStatus | null>(null);
+  const [reindexing, setReindexing] = useState(false);
+  const [verbatimModal, setVerbatimModal] = useState<{ title: string; rawContent: string; sourceOrigin: string } | null>(null);
+  const [correctTarget, setCorrectTarget] = useState<MemoryItem | null>(null);
+  const [correctTitle, setCorrectTitle] = useState('');
+  const [correctContent, setCorrectContent] = useState('');
+  const [correctReason, setCorrectReason] = useState('');
+  const [savingCorrection, setSavingCorrection] = useState(false);
 
   const [extractOpen, setExtractOpen] = useState(initialOpenExtract);
   const [extractText, setExtractText] = useState('');
@@ -234,7 +367,12 @@ export function MemoryView({
   const [extracting, setExtracting] = useState(false);
 
   const [importPromptOpen, setImportPromptOpen] = useState(false);
-  const [importPromptMode, setImportPromptMode] = useState<'import' | 'intro'>('import');
+  const [importPromptMode, setImportPromptMode] = useState<'import' | 'intro' | 'direct'>('import');
+  const [directImportFormat, setDirectImportFormat] = useState<
+    'auto' | 'mem0_json' | 'chatgpt_claude' | 'obsidian_markdown' | 'markdown'
+  >('auto');
+  const [directImportPayload, setDirectImportPayload] = useState('');
+  const [directImporting, setDirectImporting] = useState(false);
 
   useEffect(() => {
     if (!initialOpenExtract) return;
@@ -273,6 +411,9 @@ export function MemoryView({
     setNewVaultName('');
     setNewVaultDesc('');
     setNewVaultStateless(false);
+    setNewVaultArchetype('general');
+    setNewVaultVisibility('workspace_shared');
+    setNewVaultTaintedPolicy('quarantine_working');
     setVaultError(null);
     setVaultDialog({ mode: 'create' });
   }
@@ -281,9 +422,47 @@ export function MemoryView({
     setNewVaultName(vault.name);
     setNewVaultDesc(vault.description ?? '');
     setNewVaultStateless(vault.stateless);
+    setNewVaultArchetype(vault.archetype ?? 'general');
+    setNewVaultVisibility(vault.visibility_scope ?? 'workspace_shared');
+    setNewVaultTaintedPolicy(vault.policy_config?.taintedWritePolicy ?? 'quarantine_working');
     setVaultError(null);
     setVaultDialog({ mode: 'edit', vault });
   }
+
+  useEffect(() => {
+    if (!onLoadInferenceStatus) return;
+    let cancelled = false;
+    void onLoadInferenceStatus()
+      .then((res) => {
+        if (!cancelled) setInferenceStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [onLoadInferenceStatus, workspaceId]);
+
+  useEffect(() => {
+    if (statusFilter === 'conflicts' && onLoadConflicts) {
+      setLoadingConflicts(true);
+      void onLoadConflicts(activeVault?.id)
+        .then(setConflicts)
+        .catch(() => setConflicts([]))
+        .finally(() => setLoadingConflicts(false));
+    } else if (statusFilter === 'graph' && onLoadGraph) {
+      setLoadingGraph(true);
+      void onLoadGraph(activeVault?.id)
+        .then(setGraphData)
+        .catch(() => setGraphData(null))
+        .finally(() => setLoadingGraph(false));
+    } else if (statusFilter === 'briefing' && onLoadBriefings) {
+      setLoadingBriefing(true);
+      void onLoadBriefings(activeVault?.id)
+        .then(setBriefings)
+        .catch(() => setBriefings([]))
+        .finally(() => setLoadingBriefing(false));
+    }
+  }, [statusFilter, activeVault?.id, onLoadConflicts, onLoadGraph, onLoadBriefings]);
 
   useEffect(() => {
     const q = search.trim();
@@ -319,8 +498,18 @@ export function MemoryView({
   }, [vaultScopedMemories]);
 
   const confirmedCount = noteMemories.filter((m) => m.trust_status === 'confirmed').length;
-  const pinnedMemories = noteMemories.filter((m) => m.trust_status === 'confirmed' && m.pinned);
+  const pinnedMemories = noteMemories.filter(
+    (m) => m.trust_status === 'confirmed' && (m.pinned || m.memory_type === 'core'),
+  );
+  const episodicMemories = noteMemories.filter(
+    (m) => m.trust_status === 'confirmed' && m.memory_type === 'episodic',
+  );
+  const workingMemories = noteMemories.filter((m) => m.memory_type === 'working');
   const pendingProposalsCount = vaultScopedMemories.filter((m) => m.trust_status === 'proposed').length;
+  const openConflictsCount = useMemo(() => {
+    if (activeVault) return activeVault.open_conflicts_count ?? conflicts.filter((c) => c.status === 'open').length;
+    return vaults.reduce((sum, v) => sum + (v.open_conflicts_count ?? 0), 0);
+  }, [activeVault, vaults, conflicts]);
   const pinnedTokens = pinnedMemories.reduce(
     (acc, m) => acc + Math.max(1, Math.ceil((m.title.length + m.content.length) / 4)),
     0,
@@ -347,7 +536,10 @@ export function MemoryView({
     const q = search.trim().toLowerCase();
     return noteMemories
       .filter((m) => {
-        if (statusFilter === 'pinned' && !(m.pinned && m.trust_status === 'confirmed')) return false;
+        if (statusFilter === 'pinned' && !((m.pinned || m.memory_type === 'core') && m.trust_status === 'confirmed')) return false;
+        if (statusFilter === 'facts' && !((m.memory_type ?? 'semantic') === 'semantic' && m.trust_status === 'confirmed')) return false;
+        if (statusFilter === 'episodic' && !(m.memory_type === 'episodic' && m.trust_status === 'confirmed')) return false;
+        if (statusFilter === 'working' && m.memory_type !== 'working') return false;
         if (statusFilter === 'proposed' && m.trust_status !== 'proposed') return false;
         if (statusFilter === 'rejected' && m.trust_status !== 'rejected') return false;
         if (selectedEntity) {
@@ -454,6 +646,29 @@ export function MemoryView({
                 {pendingProposalsCount} to review
               </span>
             )}
+            {openConflictsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setStatusFilter('conflicts')}
+                className={`inline-flex min-h-7 items-center gap-1 rounded-full bg-amber-500/15 px-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 cursor-pointer ${focusRing}`}
+              >
+                <ShieldAlert className="size-3.5" />
+                {openConflictsCount} {openConflictsCount === 1 ? 'conflict' : 'conflicts'}
+              </button>
+            )}
+            {inferenceStatus && (
+              <span
+                title="Memory retrieval engine status"
+                className="inline-flex min-h-7 items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 text-xs text-muted-foreground"
+              >
+                <Sparkles className="size-3 text-primary" />
+                {inferenceStatus.health.embeddings.healthy
+                  ? `Local Vector + Rerank (${inferenceStatus.stats.embedded_count}/${inferenceStatus.stats.total_confirmed})`
+                  : inferenceStatus.health.embeddings.configured
+                    ? `Embeddings configured (${inferenceStatus.stats.embedded_count}/${inferenceStatus.stats.total_confirmed})`
+                    : `FTS + Graph (${inferenceStatus.stats.graph_entities} entities)`}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
             Save, organize, and move facts your AI agents can recall.
@@ -500,10 +715,31 @@ export function MemoryView({
               onSelect: () => void onExport('markdown', activeVault?.id),
             },
             {
+              label: 'Export Markdown (YAML Frontmatter)',
+              icon: <Download />,
+              onSelect: () => void onExport('frontmatter_markdown', activeVault?.id),
+            },
+            {
               label: 'Export JSON',
               icon: <Download />,
               onSelect: () => void onExport('json', activeVault?.id),
             },
+            ...(onReindexEmbeddings
+              ? [
+                  {
+                    label: reindexing ? 'Re-indexing embeddings…' : 'Backfill pgvector embeddings',
+                    icon: <RefreshCw />,
+                    separatorBefore: true,
+                    onSelect: () => {
+                      if (reindexing) return;
+                      setReindexing(true);
+                      void onReindexEmbeddings()
+                        .then(() => onLoadInferenceStatus?.().then(setInferenceStatus))
+                        .finally(() => setReindexing(false));
+                    },
+                  },
+                ]
+              : []),
           ]}
         />
         </div>
@@ -571,12 +807,14 @@ export function MemoryView({
                   content: content.trim(),
                   scope: scope.trim() || 'default',
                   category,
+                  memoryType: pinOnCreate ? 'core' : memoryType,
                   classification,
-                  pinned: pinOnCreate,
+                  pinned: pinOnCreate || memoryType === 'core',
                 });
                 setTitle('');
                 setContent('');
                 setPinOnCreate(false);
+                setMemoryType('semantic');
               } catch (err) {
                 setCreateError(err instanceof Error ? err.message : 'Unable to save memory.');
               } finally {
@@ -621,7 +859,21 @@ export function MemoryView({
               </Alert>
             )}
             {showAddOptions && (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                <Select
+                  value={pinOnCreate ? 'core' : memoryType}
+                  onChange={(e) => {
+                    const next = e.target.value as MemoryType;
+                    setMemoryType(next);
+                    setPinOnCreate(next === 'core');
+                  }}
+                  aria-label="Memory type"
+                >
+                  <option value="semantic">Fact (Semantic)</option>
+                  <option value="core">Core Block</option>
+                  <option value="episodic">Episode / Lesson</option>
+                  <option value="working">Working (Expiring)</option>
+                </Select>
                 <Select value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Category">
                   <option value="preference">Preference</option>
                   <option value="decision">Decision</option>
@@ -692,29 +944,72 @@ export function MemoryView({
               />
             </label>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <TabsList aria-label="Filter memories">
+              <TabsList aria-label="Filter memories" className="flex-wrap">
                 <TabsTrigger active={statusFilter === 'all'} onClick={() => setStatusFilter('all')}>
                   All ({noteMemories.length})
                 </TabsTrigger>
                 <TabsTrigger active={statusFilter === 'pinned'} onClick={() => setStatusFilter('pinned')}>
-                  Pinned ({pinnedMemories.length})
+                  Core ({pinnedMemories.length})
                 </TabsTrigger>
+                <TabsTrigger active={statusFilter === 'facts'} onClick={() => setStatusFilter('facts')}>
+                  Facts
+                </TabsTrigger>
+                <TabsTrigger active={statusFilter === 'episodic'} onClick={() => setStatusFilter('episodic')}>
+                  Episodes ({episodicMemories.length})
+                </TabsTrigger>
+                {workingMemories.length > 0 && (
+                  <TabsTrigger active={statusFilter === 'working'} onClick={() => setStatusFilter('working')}>
+                    Working ({workingMemories.length})
+                  </TabsTrigger>
+                )}
                 <TabsTrigger active={statusFilter === 'proposed'} onClick={() => setStatusFilter('proposed')}>
                   Suggestions ({pendingProposalsCount})
                 </TabsTrigger>
+                {onLoadConflicts && (
+                  <TabsTrigger active={statusFilter === 'conflicts'} onClick={() => setStatusFilter('conflicts')}>
+                    Conflicts{openConflictsCount > 0 ? ` (${openConflictsCount})` : ''}
+                  </TabsTrigger>
+                )}
+                {onLoadGraph && (
+                  <TabsTrigger active={statusFilter === 'graph'} onClick={() => setStatusFilter('graph')}>
+                    Graph
+                  </TabsTrigger>
+                )}
+                {onLoadBriefings && (
+                  <TabsTrigger active={statusFilter === 'briefing'} onClick={() => setStatusFilter('briefing')}>
+                    Briefing
+                  </TabsTrigger>
+                )}
                 <TabsTrigger active={statusFilter === 'rejected'} onClick={() => setStatusFilter('rejected')}>
                   Declined
                 </TabsTrigger>
               </TabsList>
-              <p className="text-xs text-muted-foreground">
+              <p
+                className="shrink-0 text-xs text-muted-foreground"
+                title={liveSearchRes ? `Signals: ${liveSearchRes.meta.signalsUsed.join(', ')}` : undefined}
+              >
                 {searching
                   ? 'Searching…'
                   : liveSearchRes && statusFilter === 'all'
-                    ? `${liveSearchRes.meta.totalMatched} matches · about ${liveSearchRes.meta.estimatedTokens} tokens`
+                    ? `${liveSearchRes.meta.totalMatched} matches · ~${liveSearchRes.meta.estimatedTokens} tokens`
                     : `${displayedItems.length} shown`}
               </p>
             </div>
           </div>
+
+          {liveSearchRes && (liveSearchRes.supersededWarnings?.length ?? 0) > 0 && statusFilter === 'all' && (
+            <Alert className="flex flex-col gap-1 border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-100">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <History className="size-3.5" />
+                <span>Premise-Resistance Notice (Superseded Fact Matched)</span>
+              </div>
+              {liveSearchRes.supersededWarnings!.map((w) => (
+                <p key={w.matchedSupersededId} className="text-xs">
+                  {w.notice}
+                </p>
+              ))}
+            </Alert>
+          )}
 
           {pendingProposalsCount > 0 && onConfirmAll && (statusFilter === 'all' || statusFilter === 'proposed') && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-accent/60 px-4 py-3">
@@ -759,7 +1054,227 @@ export function MemoryView({
             </div>
           )}
 
-          {displayedItems.length === 0 ? (
+          {statusFilter === 'conflicts' ? (
+            loadingConflicts ? (
+              <p className="py-8 text-center text-sm text-muted-foreground">Loading conflicts…</p>
+            ) : conflicts.length === 0 ? (
+              <Empty
+                icon={<ShieldAlert className="size-5" />}
+                title="No open contradictions or cascades"
+                description="When a newer fact contradicts or implicitly invalidates an older dependent fact, it appears here for 1-click resolution."
+              />
+            ) : (
+              <div className="flex flex-col gap-3">
+                {conflicts.map((c) => (
+                  <Card key={c.id} className="flex flex-col gap-3 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <RowTag tone={c.conflictKind === 'stale_cascade' ? 'warning' : 'danger'}>
+                          {c.conflictKind.replace(/_/g, ' ')}
+                        </RowTag>
+                        <span className="text-xs text-muted-foreground">
+                          Similarity {Math.round(c.similarityScore * 100)}%
+                        </span>
+                      </div>
+                      <span className="text-xs text-muted-foreground">{c.createdAt.slice(0, 10)}</span>
+                    </div>
+                    <p className="text-xs text-muted-foreground">{c.explanation}</p>
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div className="rounded-lg border border-border bg-muted/30 p-3">
+                        <div className="text-[11px] font-semibold uppercase text-muted-foreground">Current fact</div>
+                        <div className="mt-1 text-sm font-medium">{c.existingTitle}</div>
+                        <p className="mt-1 text-xs text-muted-foreground whitespace-pre-wrap">{c.existingContent}</p>
+                      </div>
+                      {c.candidateTitle && (
+                        <div className="rounded-lg border border-primary/40 bg-primary/5 p-3">
+                          <div className="text-[11px] font-semibold uppercase text-primary">New candidate</div>
+                          <div className="mt-1 text-sm font-medium">{c.candidateTitle}</div>
+                          <p className="mt-1 text-xs text-foreground/90 whitespace-pre-wrap">{c.candidateContent}</p>
+                        </div>
+                      )}
+                    </div>
+                    {onResolveConflict && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {c.conflictKind === 'skill_promotion' && onOpenSkills ? (
+                          <Button
+                            size="sm"
+                            onClick={async () => {
+                              await onResolveConflict(c.id, 'coexist');
+                              setConflicts((prev) => prev.filter((item) => item.id !== c.id));
+                              onOpenSkills();
+                            }}
+                          >
+                            <Sparkles />
+                            Open in Skills
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            onClick={async () => {
+                              await onResolveConflict(c.id, 'supersede');
+                              setConflicts((prev) => prev.filter((item) => item.id !== c.id));
+                            }}
+                          >
+                            <Check />
+                            {c.candidateTitle ? 'Supersede old with new' : 'Mark stale'}
+                          </Button>
+                        )}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={async () => {
+                            await onResolveConflict(c.id, 'coexist');
+                            setConflicts((prev) => prev.filter((item) => item.id !== c.id));
+                          }}
+                        >
+                          Keep both
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={async () => {
+                            await onResolveConflict(c.id, 'dismiss');
+                            setConflicts((prev) => prev.filter((item) => item.id !== c.id));
+                          }}
+                        >
+                          <X />
+                          Dismiss
+                        </Button>
+                      </div>
+                    )}
+                  </Card>
+                ))}
+              </div>
+            )
+          ) : statusFilter === 'graph' ? (
+            loadingGraph ? (
+              <p className="py-8 text-center text-sm text-muted-foreground">Loading knowledge graph…</p>
+            ) : !graphData || (graphData.entities.length === 0 && graphData.relations.length === 0) ? (
+              <Empty
+                icon={<GitBranch className="size-5" />}
+                title="No graph entities yet"
+                description="Save facts or import Obsidian [[wikilink]] notes — Glassgate automatically builds a scoped bi-temporal entity graph."
+              />
+            ) : (
+              <div className="flex flex-col gap-4">
+                <Card className="p-4">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Canonical Entities ({graphData.entities.length})
+                  </h3>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {graphData.entities.map((ent) => (
+                      <div
+                        key={ent.id}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/40 px-3 py-1 text-xs"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStatusFilter('all');
+                            setSelectedEntity(ent.canonicalName);
+                          }}
+                          className="font-medium text-foreground hover:underline cursor-pointer"
+                        >
+                          {ent.canonicalName}
+                        </button>
+                        <span className="text-muted-foreground">
+                          {ent.entityType} · {ent.mentionCount}
+                        </span>
+                        {onArchiveEntity && (
+                          <button
+                            type="button"
+                            title={`Archive ${ent.canonicalName}`}
+                            onClick={async () => {
+                              await onArchiveEntity(ent.id);
+                              setGraphData((prev) =>
+                                prev ? { ...prev, entities: prev.entities.filter((e) => e.id !== ent.id) } : null,
+                              );
+                            }}
+                            className="text-muted-foreground hover:text-destructive cursor-pointer"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+                <Card className="p-4">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Directed Relations ({graphData.relations.length})
+                  </h3>
+                  {graphData.relations.length === 0 ? (
+                    <p className="mt-2 text-xs text-muted-foreground">No typed edges recorded yet.</p>
+                  ) : (
+                    <ul className="mt-3 divide-y divide-border">
+                      {graphData.relations.map((rel) => (
+                        <li key={rel.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-foreground">{rel.sourceName}</span>
+                            <RowTag tone="accent">{rel.relationType.replace(/_/g, ' ')}</RowTag>
+                            <span className="font-medium text-foreground">{rel.targetName}</span>
+                          </div>
+                          <span className="text-muted-foreground">
+                            {Math.round(rel.confidence * 100)}% · since {rel.validFrom.slice(0, 10)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Card>
+              </div>
+            )
+          ) : statusFilter === 'briefing' ? (
+            <Card className="flex flex-col gap-3 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold">Living Vault Briefing</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Citation-backed compact wake-up dossier served to agents via <code>memory_core</code> and{' '}
+                    <code>glassgate://vaults/{activeVault?.slug ?? defaultVault?.slug ?? 'default'}/briefing</code>.
+                  </p>
+                </div>
+                {onRefreshBriefing && targetWriteVaultId && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={loadingBriefing}
+                    onClick={async () => {
+                      setLoadingBriefing(true);
+                      try {
+                        const updated = await onRefreshBriefing(targetWriteVaultId);
+                        setBriefings([updated]);
+                      } finally {
+                        setLoadingBriefing(false);
+                      }
+                    }}
+                  >
+                    <RefreshCw className={loadingBriefing ? 'animate-spin' : ''} />
+                    {loadingBriefing ? 'Compiling…' : 'Compile briefing'}
+                  </Button>
+                )}
+              </div>
+              {briefings.length === 0 ? (
+                <p className="py-4 text-xs text-muted-foreground">
+                  No briefing compiled yet for this vault. Click <strong>Compile briefing</strong> to generate one.
+                </p>
+              ) : (
+                briefings.map((b) => (
+                  <div key={b.id} className="flex flex-col gap-2 rounded-lg border border-border bg-muted/25 p-3">
+                    <div className="flex items-center justify-between text-xs text-muted-foreground">
+                      <span>
+                        Rev {b.revision} · ~{b.tokenCount} tokens · {b.citedMemoryIds.length} cited memories
+                      </span>
+                      <span>Compiled {b.compiledAt.slice(0, 10)}</span>
+                    </div>
+                    <pre className="overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground">
+                      {b.contentMarkdown}
+                    </pre>
+                  </div>
+                ))
+              )}
+            </Card>
+          ) : displayedItems.length === 0 ? (
             <Empty
               icon={<BookOpen className="size-5" />}
               title={search || selectedEntity ? 'No matching memories' : 'No saved memories yet'}
@@ -791,6 +1306,11 @@ export function MemoryView({
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                         {m.vault_name && !activeVault && <RowTag tone="accent">{m.vault_name}</RowTag>}
+                        {m.memory_type && (
+                          <RowTag tone={m.memory_type === 'working' ? 'warning' : m.memory_type === 'core' ? 'accent' : 'neutral'}>
+                            {MEMORY_TYPE_LABELS[m.memory_type] ?? m.memory_type}
+                          </RowTag>
+                        )}
                         <RowTag tone="neutral">{CATEGORY_LABELS[m.category] ?? m.category}</RowTag>
                         {m.scope !== 'default' && <RowTag tone="neutral">{m.scope}</RowTag>}
                         {m.classification !== 'general' && (
@@ -798,8 +1318,34 @@ export function MemoryView({
                             {m.classification === 'sensitive' ? 'Private' : 'Restricted'}
                           </RowTag>
                         )}
+                        {Array.isArray(m.taint_flags) && m.taint_flags.length > 0 && (
+                          <RowTag tone="danger">Tainted session</RowTag>
+                        )}
                         {(m.recall_count ?? 0) > 0 && <span>Used {m.recall_count} times</span>}
                         {hit && <span>{Math.round(hit.score * 100)}% match</span>}
+                        {hit?.explain && (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedXrayId((cur) => (cur === m.id ? null : m.id))}
+                            className="inline-flex items-center gap-1 font-medium text-primary hover:underline cursor-pointer"
+                          >
+                            <Sparkles className="size-3" />
+                            Recall X-Ray
+                          </button>
+                        )}
+                        {m.source_chunk_id && onExpandChunk && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const chunk = await onExpandChunk(m.source_chunk_id!);
+                              setVerbatimModal({ title: m.title, ...chunk });
+                            }}
+                            className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-foreground hover:underline cursor-pointer"
+                          >
+                            <FileText className="size-3" />
+                            Verbatim
+                          </button>
+                        )}
                       </div>
                     </div>
                     {(onUpdateMemory || onDeleteMemory) && (
@@ -856,6 +1402,75 @@ export function MemoryView({
                   )}
 
                   <p className="text-sm leading-relaxed text-foreground/90 whitespace-pre-wrap break-words">{m.content}</p>
+
+                  {hit?.explain && expandedXrayId === m.id && (
+                    <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-foreground">
+                        <span>Recall X-Ray · Tiers: {hit.explain.matchedTiers.join(', ')}</span>
+                        <span>
+                          Confidence {Math.round(hit.explain.signals.confidence * 100)}% · Utility ×
+                          {hit.explain.signals.utilityMultiplier}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-3 text-muted-foreground">
+                        {hit.explain.signals.ftsRank !== null && <span>FTS {hit.explain.signals.ftsRank}</span>}
+                        {hit.explain.signals.vectorSimilarity !== null && (
+                          <span>Vector {Math.round(hit.explain.signals.vectorSimilarity * 100)}%</span>
+                        )}
+                        {hit.explain.signals.rerankScore !== null && (
+                          <span>Cross-Encoder {Math.round(hit.explain.signals.rerankScore * 100)}%</span>
+                        )}
+                        {hit.explain.signals.graphHops !== null && <span>Graph {hit.explain.signals.graphHops}-hop</span>}
+                        <span>Freshness {Math.round(hit.explain.signals.freshnessStrength * 100)}%</span>
+                        <span>Valid since {hit.explain.validity.validFrom.slice(0, 10)}</span>
+                      </div>
+                      {hit.explain.graphPath && hit.explain.graphPath.length > 0 && (
+                        <div className="mt-1.5 font-mono text-[11px] text-foreground/80">
+                          Path: {hit.explain.graphPath.map((s) => `${s.from} -[${s.relation}]-> ${s.to}`).join(' → ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {m.trust_status === 'confirmed' && (onFeedback || onCorrect) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onFeedback && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void onFeedback(m.id, 'helpful')}
+                            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            <ThumbsUp className="size-3" />
+                            Helpful{(m.helpful_count ?? 0) > 0 ? ` (${m.helpful_count})` : ''}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onFeedback(m.id, 'outdated')}
+                            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            <ThumbsDown className="size-3" />
+                            Outdated
+                          </button>
+                        </>
+                      )}
+                      {onCorrect && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCorrectTarget(m);
+                            setCorrectTitle(m.title);
+                            setCorrectContent(m.content);
+                            setCorrectReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          <History className="size-3" />
+                          Supersede / Correct
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {Array.isArray(m.entities) && m.entities.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
@@ -1290,20 +1905,71 @@ export function MemoryView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <TabsList>
               <TabsTrigger active={importPromptMode === 'import'} onClick={() => setImportPromptMode('import')}>
-                Import memory
+                Prompt export
               </TabsTrigger>
+              {onImportUniversal && (
+                <TabsTrigger active={importPromptMode === 'direct'} onClick={() => setImportPromptMode('direct')}>
+                  Direct JSON / Obsidian
+                </TabsTrigger>
+              )}
               <TabsTrigger active={importPromptMode === 'intro'} onClick={() => setImportPromptMode('intro')}>
                 Let agent know
               </TabsTrigger>
             </TabsList>
-            <CopyButton
-              value={importPromptMode === 'import' ? MIGRATION_PROMPT_CHAT : AGENT_MEMORY_INTRO_PROMPT}
-              label="Copy prompt"
-            />
+            {importPromptMode !== 'direct' && (
+              <CopyButton
+                value={importPromptMode === 'import' ? MIGRATION_PROMPT_CHAT : AGENT_MEMORY_INTRO_PROMPT}
+                label="Copy prompt"
+              />
+            )}
           </div>
-          <pre className="overflow-auto rounded-lg border border-border bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap">
-            {importPromptMode === 'import' ? MIGRATION_PROMPT_CHAT : AGENT_MEMORY_INTRO_PROMPT}
-          </pre>
+          {importPromptMode === 'direct' && onImportUniversal ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!directImportPayload.trim()) return;
+                setDirectImporting(true);
+                try {
+                  await onImportUniversal({
+                    vaultId: targetWriteVaultId,
+                    format: directImportFormat,
+                    payload: directImportPayload.trim(),
+                  });
+                  setDirectImportPayload('');
+                  setImportPromptOpen(false);
+                } finally {
+                  setDirectImporting(false);
+                }
+              }}
+              className="flex flex-col gap-3"
+            >
+              <Select
+                value={directImportFormat}
+                onChange={(e) => setDirectImportFormat(e.target.value as typeof directImportFormat)}
+                aria-label="Import format"
+              >
+                <option value="auto">Auto-detect (ChatGPT, Claude, Mem0, Obsidian)</option>
+                <option value="obsidian_markdown">Obsidian / Markdown (preserves YAML & [[wikilinks]])</option>
+                <option value="mem0_json">Mem0 JSON export</option>
+                <option value="chatgpt_claude">ChatGPT / Claude memory dump</option>
+              </Select>
+              <Textarea
+                value={directImportPayload}
+                onChange={(e) => setDirectImportPayload(e.target.value)}
+                rows={10}
+                placeholder="Paste Mem0 JSON, ChatGPT/Claude memory list, or Obsidian Markdown with [[wikilinks]]"
+                required
+              />
+              <Button type="submit" disabled={directImporting || !directImportPayload.trim()}>
+                <Upload />
+                {directImporting ? 'Importing…' : 'Import into vault'}
+              </Button>
+            </form>
+          ) : (
+            <pre className="overflow-auto rounded-lg border border-border bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap">
+              {importPromptMode === 'import' ? MIGRATION_PROMPT_CHAT : AGENT_MEMORY_INTRO_PROMPT}
+            </pre>
+          )}
         </div>
       </Sheet>
 
@@ -1358,6 +2024,9 @@ export function MemoryView({
                   name: newVaultName.trim(),
                   description: newVaultDesc.trim(),
                   stateless: newVaultStateless,
+                  archetype: newVaultArchetype,
+                  visibilityScope: newVaultVisibility,
+                  policyConfig: { taintedWritePolicy: newVaultTaintedPolicy },
                 });
                 setVaultDialog(null);
                 if (created && typeof created === 'object' && 'id' in created) {
@@ -1368,6 +2037,9 @@ export function MemoryView({
                   name: newVaultName.trim(),
                   description: newVaultDesc.trim(),
                   stateless: newVaultStateless,
+                  archetype: newVaultArchetype,
+                  visibilityScope: newVaultVisibility,
+                  policyConfig: { taintedWritePolicy: newVaultTaintedPolicy },
                 });
                 setVaultDialog(null);
               }
@@ -1407,6 +2079,51 @@ export function MemoryView({
               maxLength={240}
             />
           </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="vault-archetype">Vault preset</Label>
+              <Select
+                id="vault-archetype"
+                value={newVaultArchetype}
+                onChange={(e) => {
+                  const next = e.target.value as MemoryVaultArchetype;
+                  setNewVaultArchetype(next);
+                  if (next === 'reference') setNewVaultStateless(true);
+                }}
+              >
+                <option value="general">General</option>
+                <option value="personal">Personal Profile</option>
+                <option value="project">Engineering / Project</option>
+                <option value="scratchpad">Working Scratchpad</option>
+                <option value="reference">Read-Only Reference</option>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="vault-visibility">Visibility</Label>
+              <Select
+                id="vault-visibility"
+                value={newVaultVisibility}
+                onChange={(e) => setNewVaultVisibility(e.target.value as MemoryVaultVisibility)}
+              >
+                <option value="workspace_shared">Workspace shared</option>
+                <option value="personal_private">Personal private (RLS)</option>
+              </Select>
+            </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="vault-tainted-policy">When a session read untrusted external data</Label>
+            <Select
+              id="vault-tainted-policy"
+              value={newVaultTaintedPolicy}
+              onChange={(e) =>
+                setNewVaultTaintedPolicy(e.target.value as 'quarantine_working' | 'propose_flagged' | 'block')
+              }
+            >
+              <option value="quarantine_working">Sandbox into expiring Working Memory (Recommended)</option>
+              <option value="propose_flagged">Queue as taint-flagged Proposal for review</option>
+              <option value="block">Block all durable writes in tainted sessions</option>
+            </Select>
+          </div>
           <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
             <div>
               <div className="text-sm font-medium">Stateless mode</div>
@@ -1432,6 +2149,97 @@ export function MemoryView({
             </Button>
           </div>
         </form>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(verbatimModal)}
+        onOpenChange={(v) => {
+          if (!v) setVerbatimModal(null);
+        }}
+        className="max-w-2xl"
+      >
+        {verbatimModal && (
+          <div className="flex flex-col gap-3">
+            <DialogHeader>
+              <DialogTitle>Lossless Verbatim Source — {verbatimModal.title}</DialogTitle>
+              <DialogDescription>
+                Original unedited text preserved alongside the distilled memory ({verbatimModal.sourceOrigin}).
+              </DialogDescription>
+            </DialogHeader>
+            <pre className="max-h-96 overflow-auto rounded-lg border border-border bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap">
+              {verbatimModal.rawContent}
+            </pre>
+            <div className="flex justify-end">
+              <Button variant="outline" size="sm" onClick={() => setVerbatimModal(null)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(correctTarget)}
+        onOpenChange={(v) => {
+          if (!v && !savingCorrection) setCorrectTarget(null);
+        }}
+        className="max-w-lg"
+      >
+        {correctTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!onCorrect || !correctContent.trim()) return;
+              setSavingCorrection(true);
+              try {
+                await onCorrect(correctTarget.id, {
+                  action: 'supersede',
+                  replacementTitle: correctTitle.trim() || correctTarget.title,
+                  replacementContent: correctContent.trim(),
+                  reason: correctReason.trim() || 'Updated by owner',
+                });
+                setCorrectTarget(null);
+              } finally {
+                setSavingCorrection(false);
+              }
+            }}
+            className="flex flex-col gap-3"
+          >
+            <DialogHeader>
+              <DialogTitle>Supersede / Correct Memory</DialogTitle>
+              <DialogDescription>
+                Preserves the old belief in bi-temporal history, propagates stale-dependency checks across the graph, and serves the updated truth to all agents immediately.
+              </DialogDescription>
+            </DialogHeader>
+            <Input
+              value={correctTitle}
+              onChange={(e) => setCorrectTitle(e.target.value)}
+              placeholder="Updated title"
+              required
+            />
+            <Textarea
+              value={correctContent}
+              onChange={(e) => setCorrectContent(e.target.value)}
+              rows={4}
+              placeholder="Updated fact or decision"
+              required
+            />
+            <Input
+              value={correctReason}
+              onChange={(e) => setCorrectReason(e.target.value)}
+              placeholder="Why did this change? (e.g. Migrated from ECS to Hetzner)"
+              required
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setCorrectTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={savingCorrection}>
+                {savingCorrection ? 'Updating…' : 'Supersede with new truth'}
+              </Button>
+            </div>
+          </form>
+        )}
       </Dialog>
 
       <ConfirmDialog

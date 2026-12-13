@@ -20,7 +20,13 @@ import {
   EvaluatePolicyRequestSchema,
   IsoTimestampSchema,
   LockdownRequestSchema,
+  MemoryConflictResolutionSchema,
+  MemoryFeedbackSignalSchema,
   MemoryRoutingRuleSchema,
+  MemoryTypeSchema,
+  MemoryVaultArchetypeSchema,
+  MemoryVaultPolicyConfigSchema,
+  MemoryVaultVisibilitySchema,
   PairDeviceRequestSchema,
   PolicyRuleSchema,
   PreviewProfileImpactSchema,
@@ -69,18 +75,33 @@ import {
 } from '@glassgate/approvals';
 import { generateOpaqueToken, hashToken, publicKeyFingerprint } from '@glassgate/auth';
 import {
+  archiveMemoryEntity,
+  backfillMissingEmbeddingsBatch,
+  compileVaultBriefing,
   confirmAllMemoryProposals,
   confirmMemoryProposal,
+  correctMemory,
   createMemoryVault,
   createOrProposeMemory,
   deleteMemory,
   deleteMemoryVault,
   ensureDefaultMemoryVaultInTx,
+  expandSourceChunkOrSummary,
   exportWorkspaceMemories,
+  getMemoryTimeline,
+  importUniversalMemories,
   ingestTextAsMemories,
   initMemoryBank,
+  listMemoryConflicts,
   listMemoryVaults,
+  listVaultBriefings,
   listWorkspaceEntities,
+  mergeMemoryEntities,
+  probeMemoryInferenceHealth,
+  quarantineMemoriesByProvenance,
+  queryMemoryGraph,
+  recordMemoryFeedback,
+  resolveMemoryConflict,
   searchAuthorizedMemoriesDetailed,
   updateMemory,
   updateMemoryVault,
@@ -4924,7 +4945,7 @@ export function registerCoreRoutes(
     );
     if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
 
-    const vaults = await listMemoryVaults(pool, workspaceId);
+    const vaults = await listMemoryVaults(pool, workspaceId, { userId: human.userId });
     return { vaults };
   });
 
@@ -4934,7 +4955,7 @@ export function registerCoreRoutes(
     const body = CreateMemoryVaultSchema.parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
-    const vault = await createMemoryVault(pool, body);
+    const vault = await createMemoryVault(pool, { ...body, ownerUserId: human.userId, userId: human.userId });
     return reply.code(201).send({ vault });
   });
 
@@ -4948,11 +4969,14 @@ export function registerCoreRoutes(
         name: z.string().min(1).max(80).optional(),
         description: z.string().max(240).optional(),
         stateless: z.boolean().optional(),
+        archetype: MemoryVaultArchetypeSchema.optional(),
+        visibilityScope: MemoryVaultVisibilitySchema.optional(),
+        policyConfig: MemoryVaultPolicyConfigSchema.partial().optional(),
       })
       .parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
-    const vault = await updateMemoryVault(pool, { ...body, vaultId });
+    const vault = await updateMemoryVault(pool, { ...body, vaultId, userId: human.userId });
     if (!vault) {
       return reply.code(404).send({ code: 'NOT_FOUND', message: 'Memory vault not found', requestId: req.id });
     }
@@ -4968,7 +4992,7 @@ export function registerCoreRoutes(
     );
     if (!(await requireWorkspaceRole(pool, human.userId, workspaceId, ['owner'], reply, req.id))) return;
 
-    const res = await deleteMemoryVault(pool, workspaceId, vaultId);
+    const res = await deleteMemoryVault(pool, workspaceId, vaultId, human.userId);
     if (!res.deleted) {
       if (res.reason === 'CANNOT_DELETE_DEFAULT') {
         return reply.code(400).send({
@@ -4990,11 +5014,17 @@ export function registerCoreRoutes(
 
     const searchRes = await searchAuthorizedMemoriesDetailed(pool, {
       ...input,
+      includeExplain: input.includeExplain ?? true,
       maxClassification: 'restricted',
       recordRecall: false,
+      userId: human.userId,
     });
     telemetry.capture('memory_searched', { count: searchRes.memories.length });
-    return { results: searchRes.memories, meta: searchRes.meta };
+    return {
+      results: searchRes.memories,
+      supersededWarnings: searchRes.supersededWarnings,
+      meta: searchRes.meta,
+    };
   });
 
   app.get('/v1/memory/entities', async (req, reply) => {
@@ -5116,26 +5146,35 @@ export function registerCoreRoutes(
 
     const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
     const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : null;
+    const rawMemoryType = (req.query as { memoryType?: string }).memoryType;
+    const memoryType = rawMemoryType ? MemoryTypeSchema.parse(rawMemoryType) : null;
+    const includeSuperseded = (req.query as { includeSuperseded?: string }).includeSuperseded === 'true';
     if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
 
     const memories = await withWorkspaceTransaction(pool, workspaceId, async (client) => {
       const res = await client.query(
-        `SELECT m.id, m.workspace_id, m.vault_id, v.name AS vault_name, m.scope, m.category, m.classification,
+        `SELECT m.id, m.workspace_id, m.vault_id, v.name AS vault_name, m.scope, m.memory_type, m.block_key,
+                m.session_key, m.source_chunk_id, m.category, m.classification,
                 m.trust_status, m.source_origin, m.source_ref,
                 m.title, m.content, m.entities, m.pinned, m.recall_count, m.last_recalled_at,
-                m.supersedes_id, m.event_date,
+                m.helpful_count, m.unhelpful_count, m.confidence,
+                m.supersedes_id, m.superseded_by_id, m.valid_from, m.valid_until, m.event_date,
+                m.taint_flags, m.provenance, m.quarantined_at, m.expires_at,
                 m.revision, m.contains_secret_warning, m.created_at, m.updated_at
          FROM memories m
          LEFT JOIN memory_vaults v ON v.id = m.vault_id AND v.workspace_id = m.workspace_id
          WHERE m.workspace_id = $1
            AND m.deleted_at IS NULL
+           AND m.quarantined_at IS NULL
            AND ($2::uuid IS NULL OR m.vault_id = $2)
            AND ($3::text IS NULL OR m.trust_status = $3)
+           AND ($4::text IS NULL OR m.memory_type = $4)
+           AND ($5::boolean OR m.valid_until IS NULL)
          ORDER BY m.pinned DESC, m.updated_at DESC LIMIT 200`,
-        [workspaceId, vaultId, trustStatus],
+        [workspaceId, vaultId, trustStatus, memoryType, includeSuperseded],
       );
       return res.rows;
-    }, { role: 'glassgate_app' });
+    }, { role: 'glassgate_app', userId: human.userId });
     return { memories };
   });
 
@@ -5145,7 +5184,7 @@ export function registerCoreRoutes(
     const input = CreateMemorySchema.parse(req.body);
     if (!(await requireWorkspaceRole(pool, human.userId, input.workspaceId, ['owner'], reply, req.id))) return;
 
-    const created = await createOrProposeMemory(pool, { ...input, actorId: human.userId });
+    const created = await createOrProposeMemory(pool, { ...input, actorId: human.userId, userId: human.userId });
     telemetry.capture('memory_created', {
       classification: input.classification,
       category: input.category,
@@ -5164,7 +5203,7 @@ export function registerCoreRoutes(
       .parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
-    const result = await initMemoryBank(pool, body.workspaceId, human.userId, body.vaultId);
+    const result = await initMemoryBank(pool, body.workspaceId, human.userId, body.vaultId, human.userId);
     return reply.code(201).send(result);
   });
 
@@ -5180,13 +5219,15 @@ export function registerCoreRoutes(
         content: z.string().min(1).max(20000).optional(),
         scope: z.string().min(1).max(120).optional(),
         category: z.string().min(1).max(80).optional(),
+        memoryType: MemoryTypeSchema.optional(),
+        blockKey: z.string().min(1).max(80).nullable().optional(),
         classification: z.enum(['general', 'sensitive', 'restricted']).optional(),
         pinned: z.boolean().optional(),
       })
       .parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
-    const updated = await updateMemory(pool, { ...body, memoryId, actorId: human.userId });
+    const updated = await updateMemory(pool, { ...body, memoryId, actorId: human.userId, userId: human.userId });
     if (!updated) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Memory not found', requestId: req.id });
     return updated;
   });
@@ -5273,18 +5314,371 @@ export function registerCoreRoutes(
   app.get('/v1/memory/export', async (req, reply) => {
     const human = await requireHuman(pool, req, reply);
     if (!human) return;
-    const q = req.query as { workspaceId?: string; format?: 'json' | 'markdown'; vaultId?: string };
+    const q = req.query as {
+      workspaceId?: string;
+      format?: 'json' | 'markdown' | 'frontmatter_markdown';
+      vaultId?: string;
+    };
     const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
     const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : undefined;
     if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
 
-    const format = q.format === 'markdown' ? 'markdown' : 'json';
-    const data = await exportWorkspaceMemories(pool, workspaceId, format, vaultId);
+    const format =
+      q.format === 'markdown'
+        ? 'markdown'
+        : q.format === 'frontmatter_markdown'
+          ? 'frontmatter_markdown'
+          : 'json';
+    const data = await exportWorkspaceMemories(pool, workspaceId, format, vaultId, human.userId);
     telemetry.capture('memory_exported', { format });
-    if (format === 'markdown') {
+    if (format === 'markdown' || format === 'frontmatter_markdown') {
       return reply.type('text/markdown; charset=utf-8').send(data);
     }
     return reply.type('application/json; charset=utf-8').send(data);
+  });
+
+  // ─── Memory Vaults v2 REST Endpoints (Conflicts, Graph, Briefings, Timeline, Quarantine, Import, Inference) ───
+
+  app.get('/v1/memory/conflicts', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const q = req.query as { workspaceId?: string; vaultId?: string; status?: 'open' | 'all' };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
+    const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : undefined;
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const conflicts = await listMemoryConflicts(pool, {
+      workspaceId,
+      vaultId,
+      status: q.status === 'all' ? 'all' : 'open',
+      userId: human.userId,
+    });
+    return { conflicts };
+  });
+
+  app.post('/v1/memory/conflicts/:id/resolve', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const conflictId = UuidSchema.parse((req.params as { id: string }).id);
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        resolution: MemoryConflictResolutionSchema,
+        mergedTitle: z.string().min(1).max(200).optional(),
+        mergedContent: z.string().min(1).max(20000).optional(),
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const res = await resolveMemoryConflict(pool, {
+      workspaceId: body.workspaceId,
+      conflictId,
+      resolution: body.resolution,
+      actorId: human.userId,
+      mergedTitle: body.mergedTitle,
+      mergedContent: body.mergedContent,
+      userId: human.userId,
+    });
+    if (!res.resolved) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Conflict not found or already resolved', requestId: req.id });
+    }
+    return res;
+  });
+
+  app.get('/v1/memory/graph', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const q = req.query as {
+      workspaceId?: string;
+      vaultId?: string;
+      action?: 'neighbors' | 'path' | 'subgraph' | 'overview';
+      entity?: string;
+      targetEntity?: string;
+      relationType?: string;
+      maxHops?: string;
+      includeHistorical?: string;
+    };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
+    const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : undefined;
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const action =
+      q.action === 'neighbors' || q.action === 'path' || q.action === 'subgraph' ? q.action : 'overview';
+    const graph = await queryMemoryGraph(pool, {
+      workspaceId,
+      vaultId,
+      action,
+      entity: q.entity,
+      targetEntity: q.targetEntity,
+      relationType: q.relationType,
+      maxHops: q.maxHops ? Number(q.maxHops) : 2,
+      includeHistorical: q.includeHistorical === 'true',
+      userId: human.userId,
+    });
+    return graph;
+  });
+
+  app.post('/v1/memory/entities/:id/merge', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const sourceEntityId = UuidSchema.parse((req.params as { id: string }).id);
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        targetEntityId: UuidSchema,
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const res = await mergeMemoryEntities(pool, {
+      workspaceId: body.workspaceId,
+      sourceEntityId,
+      targetEntityId: body.targetEntityId,
+      userId: human.userId,
+    });
+    if (!res.merged) {
+      return reply.code(400).send({ code: 'MERGE_FAILED', message: 'Entities could not be merged', requestId: req.id });
+    }
+    return res;
+  });
+
+  app.post('/v1/memory/entities/:id/archive', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const entityId = UuidSchema.parse((req.params as { id: string }).id);
+    const body = z
+      .object({ workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001') })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const archived = await archiveMemoryEntity(pool, body.workspaceId, entityId, human.userId);
+    if (!archived) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Entity not found', requestId: req.id });
+    return { archived: true };
+  });
+
+  app.get('/v1/memory/briefings', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const q = req.query as { workspaceId?: string; vaultId?: string };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
+    const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : undefined;
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const briefings = await listVaultBriefings(pool, { workspaceId, vaultId, userId: human.userId });
+    return { briefings };
+  });
+
+  app.post('/v1/memory/briefings/refresh', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        vaultId: UuidSchema,
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const briefing = await compileVaultBriefing(pool, {
+      workspaceId: body.workspaceId,
+      vaultId: body.vaultId,
+      userId: human.userId,
+    });
+    if (!briefing) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Vault not found', requestId: req.id });
+    return { briefing };
+  });
+
+  app.get('/v1/memory/timeline', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const q = req.query as {
+      workspaceId?: string;
+      vaultId?: string;
+      anchorMemoryId?: string;
+      entity?: string;
+      from?: string;
+      to?: string;
+      limit?: string;
+    };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? '20000000-0000-4000-8000-000000000001');
+    const vaultId = q.vaultId ? UuidSchema.parse(q.vaultId) : undefined;
+    const anchorMemoryId = q.anchorMemoryId ? UuidSchema.parse(q.anchorMemoryId) : undefined;
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const timeline = await getMemoryTimeline(pool, {
+      workspaceId,
+      vaultId,
+      anchorMemoryId,
+      entity: q.entity,
+      fromIso: q.from,
+      toIso: q.to,
+      maxClassification: 'restricted',
+      limit: q.limit ? Number(q.limit) : 30,
+      userId: human.userId,
+    });
+    return timeline;
+  });
+
+  app.get('/v1/memory/chunks/:id', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const chunkId = UuidSchema.parse((req.params as { id: string }).id);
+    const workspaceId = UuidSchema.parse(
+      (req.query as { workspaceId?: string }).workspaceId ?? '20000000-0000-4000-8000-000000000001',
+    );
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const expanded = await expandSourceChunkOrSummary(pool, { workspaceId, chunkId, userId: human.userId });
+    if (!expanded) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Source chunk not found', requestId: req.id });
+    return expanded;
+  });
+
+  app.post('/v1/memory/:id/feedback', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const memoryId = UuidSchema.parse((req.params as { id: string }).id);
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        signal: MemoryFeedbackSignalSchema,
+        note: z.string().max(300).optional(),
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const res = await recordMemoryFeedback(pool, {
+      workspaceId: body.workspaceId,
+      memoryId,
+      signal: body.signal,
+      note: body.note,
+      actorId: human.userId,
+      userId: human.userId,
+    });
+    if (!res.updated) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Memory not found', requestId: req.id });
+    return res;
+  });
+
+  app.post('/v1/memory/:id/correct', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const targetMemoryId = UuidSchema.parse((req.params as { id: string }).id);
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        action: z.enum(['supersede', 'mark_stale', 'dispute']).default('supersede'),
+        replacementTitle: z.string().min(1).max(200).optional(),
+        replacementContent: z.string().min(1).max(20000).optional(),
+        reason: z.string().min(2).max(300),
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const res = await correctMemory(pool, {
+      workspaceId: body.workspaceId,
+      targetMemoryId,
+      action: body.action,
+      replacementTitle: body.replacementTitle,
+      replacementContent: body.replacementContent,
+      reason: body.reason,
+      actorId: human.userId,
+      sourceOrigin: 'user',
+      autoConfirm: true,
+      userId: human.userId,
+    });
+    if (!res.ok) return reply.code(404).send({ code: res.error, message: 'Memory not found', requestId: req.id });
+    return res;
+  });
+
+  app.post('/v1/memory/quarantine', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        agentId: z.string().min(1).max(160).optional(),
+        sessionId: z.string().min(1).max(160).optional(),
+        sinceIso: IsoTimestampSchema.optional(),
+        reason: z.string().min(3).max(300).default('Owner initiated agent poisoning quarantine'),
+      })
+      .parse(req.body ?? {});
+    if (!body.agentId && !body.sessionId) {
+      return reply.code(400).send({
+        code: 'QUARANTINE_FILTER_REQUIRED',
+        message: 'Provide agentId or sessionId to quarantine.',
+        requestId: req.id,
+      });
+    }
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const res = await quarantineMemoriesByProvenance(pool, { ...body, userId: human.userId });
+    return res;
+  });
+
+  app.post('/v1/memory/import', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        vaultId: UuidSchema.optional(),
+        format: z.enum(['auto', 'mem0_json', 'chatgpt_claude', 'obsidian_markdown', 'markdown']).default('auto'),
+        payload: z.string().min(1).max(200_000),
+        filename: z.string().max(200).optional(),
+        scope: z.string().min(1).max(120).optional(),
+        classification: z.enum(['general', 'sensitive', 'restricted']).default('general'),
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const result = await importUniversalMemories(pool, {
+      ...body,
+      actorId: human.userId,
+      userId: human.userId,
+    });
+    return reply.code(201).send(result);
+  });
+
+  app.get('/v1/memory/inference/status', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const workspaceId = UuidSchema.parse(
+      (req.query as { workspaceId?: string }).workspaceId ?? '20000000-0000-4000-8000-000000000001',
+    );
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const health = await probeMemoryInferenceHealth();
+    const counts = await withWorkspaceTransaction(
+      pool,
+      workspaceId,
+      async (client) => {
+        const res = await client.query<{ total_confirmed: number; embedded_count: number; graph_entities: number; graph_relations: number }>(
+          `SELECT
+             (SELECT count(*)::int FROM memories WHERE workspace_id = $1 AND deleted_at IS NULL AND quarantined_at IS NULL AND trust_status = 'confirmed') AS total_confirmed,
+             (SELECT count(*)::int FROM memory_embeddings WHERE workspace_id = $1) AS embedded_count,
+             (SELECT count(*)::int FROM memory_entities WHERE workspace_id = $1 AND archived_at IS NULL AND merged_into_id IS NULL) AS graph_entities,
+             (SELECT count(*)::int FROM memory_relations WHERE workspace_id = $1 AND trust_status = 'confirmed' AND quarantined_at IS NULL AND valid_until IS NULL) AS graph_relations`,
+          [workspaceId],
+        );
+        return res.rows[0] ?? { total_confirmed: 0, embedded_count: 0, graph_entities: 0, graph_relations: 0 };
+      },
+      { role: 'glassgate_app', userId: human.userId },
+    );
+    return { health, stats: counts };
+  });
+
+  app.post('/v1/memory/embeddings/reindex', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const body = z
+      .object({
+        workspaceId: UuidSchema.default('20000000-0000-4000-8000-000000000001'),
+        batchSize: z.number().int().min(1).max(64).default(32),
+      })
+      .parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
+
+    const result = await backfillMissingEmbeddingsBatch(pool, body.workspaceId, body.batchSize);
+    return result;
   });
 
   // Skills
