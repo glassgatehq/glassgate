@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-13
+
 ### Security
 - **Zero-Trust Default-Deny Agent Handoffs & Cross-Profile Escalation Guard (`@glassgate/contracts`, `@glassgate/database`, `apps/api`, `apps/web`):**
   - Added additive forward-only migration `0035_handoff_routing_and_permissions.sql` introducing per-profile `handoff_routing` (default `off` — fail closed), `FORCE ROW LEVEL SECURITY`-isolated `agent_handoff_routes` directed rules (`agent`/`profile` → `agent`/`profile` with `allow` | `ask` | `deny` precedence), and `agent_bus_events.approval_status` (`approved` | `pending_approval` | `rejected`).
