@@ -38,3 +38,14 @@ Key Python / ONNX Firewall Sidecar dependencies (apps/firewall/):
 - NumPy (BSD-3-Clause)
 - Default downloaded model weights: Horizon-Labs/prompt-injection-guard-small
   (Apache-2.0; downloaded at container runtime, not bundled in this repository)
+
+Key Python / ONNX Memory Inference Sidecar dependencies (apps/memory-inference/):
+- FastAPI, Uvicorn, ONNX Runtime, Pydantic (MIT)
+- Hugging Face Transformers, huggingface-hub (Apache-2.0)
+- NumPy (BSD-3-Clause)
+- Default model weights (cached in container image at build time, not bundled in Git):
+  - Snowflake/snowflake-arctic-embed-m-v2.0 (Apache-2.0)
+  - hindsight-ai/hs-rerank-1 (MIT)
+
+Database extensions (infra/docker/Dockerfile.postgres):
+- pgvector (PostgreSQL License) — vector similarity search extension built for PostgreSQL 17.4 Alpine

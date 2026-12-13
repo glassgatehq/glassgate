@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
 ### Added
 - **Memory Vaults v2 (`@glassgate/database`, `@glassgate/contracts`, `@glassgate/memory`, `apps/memory-inference`, `apps/api`, `apps/worker`, `apps/web`, `compose.yaml`):**
   - Additive forward-only migration `0033_memory_v2_foundation.sql` with `FORCE ROW LEVEL SECURITY` across all new tables (`memory_source_chunks`, `memory_summary_nodes`, `memory_briefings`, `memory_entities`, `memory_relations`, `memory_entity_mentions`, `memory_conflicts`), vault archetypes & `personal_private` user-scoped RLS isolation, bi-temporal validity (`valid_from`, `valid_until`, `superseded_by_id`), utility feedback counters, taint/provenance/quarantine fields, and conditional `pgvector` `halfvec` HNSW indexes.

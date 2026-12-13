@@ -56,5 +56,6 @@ Glassgate depends on third-party open-source software and adapts retrieval/entit
 | Ecosystem | License categories | Notes |
 | --- | --- | --- |
 | TypeScript / Node.js (`pnpm`) | MIT, Apache-2.0, ISC, BSD-2/3-Clause, 0BSD, BlueOak-1.0.0 | Plus transitive `MPL-2.0` (`lightningcss`), `LGPL-3.0-or-later` (`@img/sharp-libvips-*` optional), `CC-BY-4.0` (`caniuse-lite`) — all compatible with `AGPL-3.0-only` |
-| Python (`apps/firewall/`) | MIT, Apache-2.0, BSD-3-Clause | Default model weights (`Horizon-Labs/prompt-injection-guard-small`) are `Apache-2.0`, fetched at runtime |
+| Python (`apps/firewall/`, `apps/memory-inference/`) | MIT, Apache-2.0, BSD-3-Clause | Default model weights (`Horizon-Labs/prompt-injection-guard-small`, `Snowflake/snowflake-arctic-embed-m-v2.0`) are `Apache-2.0`, and `hindsight-ai/hs-rerank-1` is `MIT` |
+| Database (`infra/docker/Dockerfile.postgres`) | PostgreSQL License | `pgvector` 0.8.0 compiled on top of `postgres:17.4-alpine` |
 | Swift (`apps/ios`, `apps/macos`) | Apple platform SDKs (System Libraries) | No external Swift Package Manager dependencies |
