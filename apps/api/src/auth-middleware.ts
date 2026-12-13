@@ -1,9 +1,10 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { Pool } from 'pg';
-import type { MemoryRoutingRule } from '@glassgate/contracts';
+import type { HandoffRoutingRule, MemoryRoutingRule } from '@glassgate/contracts';
 import { hashToken } from '@glassgate/auth';
 import { withWorkspaceTransaction } from '@glassgate/database';
 import { clampMemoryRoutingForCeiling } from './profile-helpers.js';
+import { clampHandoffRoutingForCeiling } from './handoff-policy.js';
 
 export const STEP_UP_MAX_AGE_MS = 10 * 60_000;
 
@@ -37,6 +38,7 @@ export interface AgentAuthContext {
   profileName?: string | null;
   scopes: string[];
   memoryRouting?: MemoryRoutingRule | null;
+  handoffRouting?: HandoffRoutingRule;
   safetyCeiling?: 'none' | 'ask_writes' | 'read_only';
   allowAccessRequests: boolean;
   securityEpoch: number;
@@ -334,10 +336,12 @@ export async function resolveAgentAuth(
           profile_preset: string | null;
           profile_scopes: string[] | null;
           profile_memory_routing: MemoryRoutingRule | null;
+          profile_handoff_routing: HandoffRoutingRule | null;
           profile_allow_access_requests: boolean | null;
           preset: string;
           allowed_scopes: string[];
           binding_memory_routing: MemoryRoutingRule | null;
+          binding_handoff_routing: HandoffRoutingRule | null;
           binding_allow_access_requests: boolean | null;
           enabled: boolean;
           agent_status: string;
@@ -346,8 +350,10 @@ export async function resolveAgentAuth(
           `SELECT b.agent_id, b.profile_id, pp.name AS profile_name,
                   pp.base_preset AS profile_preset, pp.allowed_scopes AS profile_scopes,
                   pp.memory_routing AS profile_memory_routing,
+                  pp.handoff_routing AS profile_handoff_routing,
                   pp.allow_access_requests AS profile_allow_access_requests,
                   b.preset, b.allowed_scopes, b.memory_routing AS binding_memory_routing,
+                  b.handoff_routing AS binding_handoff_routing,
                   b.allow_access_requests AS binding_allow_access_requests, b.enabled,
                   a.status AS agent_status, a.revoked_at AS agent_revoked_at
            FROM harness_workspace_bindings b
@@ -401,6 +407,10 @@ export async function resolveAgentAuth(
       : (binding.binding_memory_routing ?? null);
     const effectiveSafetyCeiling = (ws.safety_ceiling as 'none' | 'ask_writes' | 'read_only') ?? 'none';
     const effectiveMemoryRouting = clampMemoryRoutingForCeiling(rawRouting, effectivePreset, effectiveSafetyCeiling);
+    const rawHandoffRouting = binding.profile_id
+      ? (binding.profile_handoff_routing ?? binding.binding_handoff_routing ?? null)
+      : (binding.binding_handoff_routing ?? null);
+    const effectiveHandoffRouting = clampHandoffRoutingForCeiling(rawHandoffRouting, effectiveSafetyCeiling);
     const profileAllowAccessRequests = binding.profile_id
       ? (binding.profile_allow_access_requests ?? binding.binding_allow_access_requests ?? true)
       : (binding.binding_allow_access_requests ?? true);
@@ -421,6 +431,7 @@ export async function resolveAgentAuth(
         profileName: binding.profile_name,
         scopes: effectiveScopes,
         memoryRouting: effectiveMemoryRouting,
+        handoffRouting: effectiveHandoffRouting,
         safetyCeiling: effectiveSafetyCeiling,
         allowAccessRequests,
         securityEpoch: Number(hRow.security_epoch),
@@ -443,8 +454,10 @@ export async function resolveAgentAuth(
     profile_id: string | null;
     profile_name: string | null;
     profile_memory_routing: MemoryRoutingRule | null;
+    profile_handoff_routing: HandoffRoutingRule | null;
     profile_allow_access_requests: boolean | null;
     agent_memory_routing: MemoryRoutingRule | null;
+    agent_handoff_routing: HandoffRoutingRule | null;
     agent_allow_access_requests: boolean | null;
     scopes: string[];
     security_epoch: string;
@@ -460,8 +473,10 @@ export async function resolveAgentAuth(
             COALESCE(w.policy_proposals_enabled, true) AS policy_proposals_enabled,
             a.name, a.client_type, a.preset, a.profile_id, pp.name AS profile_name,
             pp.memory_routing AS profile_memory_routing,
+            pp.handoff_routing AS profile_handoff_routing,
             pp.allow_access_requests AS profile_allow_access_requests,
             a.memory_routing AS agent_memory_routing,
+            a.handoff_routing AS agent_handoff_routing,
             a.allow_access_requests AS agent_allow_access_requests,
             s.scopes, s.security_epoch, a.status AS agent_status,
             a.revoked_at AS agent_revoked_at,
@@ -548,6 +563,10 @@ export async function resolveAgentAuth(
     : (row.agent_memory_routing ?? null);
   const legacyCeiling = (row.safety_ceiling as 'none' | 'ask_writes' | 'read_only') ?? 'none';
   const effectiveLegacyRouting = clampMemoryRoutingForCeiling(rawLegacyRouting, effectivePreset, legacyCeiling);
+  const rawLegacyHandoffRouting = row.profile_id
+    ? (row.profile_handoff_routing ?? row.agent_handoff_routing ?? null)
+    : (row.agent_handoff_routing ?? null);
+  const effectiveLegacyHandoffRouting = clampHandoffRoutingForCeiling(rawLegacyHandoffRouting, legacyCeiling);
   const legacyProfileAllowsAccessRequests = row.profile_id
     ? (row.profile_allow_access_requests ?? row.agent_allow_access_requests ?? true)
     : (row.agent_allow_access_requests ?? true);
@@ -566,6 +585,7 @@ export async function resolveAgentAuth(
       profileName: row.profile_name,
       scopes: effectiveScopes,
       memoryRouting: effectiveLegacyRouting,
+      handoffRouting: effectiveLegacyHandoffRouting,
       safetyCeiling: legacyCeiling,
       allowAccessRequests,
       securityEpoch: Number(row.security_epoch),

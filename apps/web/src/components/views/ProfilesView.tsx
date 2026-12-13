@@ -20,6 +20,8 @@ import {
 import type {
   AgentItem,
   ConnectionItem,
+  HandoffMode,
+  HandoffRoutingRule,
   HarnessItem,
   MemoryRoutingRule,
   MemoryVaultItem,
@@ -146,6 +148,7 @@ export function ProfilesView({
     basePreset: 'read-only' | 'balanced' | 'custom';
     allowedScopes: string[];
     memoryRouting?: MemoryRoutingRule | null;
+    handoffRouting?: HandoffRoutingRule | null;
     allowAccessRequests?: boolean;
     agentIds?: string[];
   }) => Promise<void>;
@@ -157,6 +160,7 @@ export function ProfilesView({
       basePreset?: 'read-only' | 'balanced' | 'custom';
       allowedScopes?: string[];
       memoryRouting?: MemoryRoutingRule | null;
+      handoffRouting?: HandoffRoutingRule | null;
       allowAccessRequests?: boolean;
       agentIds?: string[];
     },
@@ -189,6 +193,11 @@ export function ProfilesView({
     mode: 'all',
     vaults: [],
     defaultWriteVaultId: null,
+  });
+  const [handoffRouting, setHandoffRouting] = useState<HandoffRoutingRule>({
+    mode: 'off',
+    allowSameProfile: false,
+    allowBroadcast: false,
   });
   const [allowAccessRequests, setAllowAccessRequests] = useState(true);
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
@@ -260,6 +269,7 @@ export function ProfilesView({
       ...activeConns.map((c) => `conn:${c.id}:off`),
     ]);
     setMemoryRouting({ mode: 'all', vaults: [], defaultWriteVaultId: null });
+    setHandoffRouting({ mode: 'off', allowSameProfile: false, allowBroadcast: false });
     setAllowAccessRequests(true);
     setSelectedAgentIds([]);
     setExpandedToolConnId(null);
@@ -284,6 +294,13 @@ export function ProfilesView({
         mode: (p.allowed_scopes ?? []).includes('memory:read') ? 'all' : 'none',
         vaults: [],
         defaultWriteVaultId: null,
+      },
+    );
+    setHandoffRouting(
+      p.handoff_routing ?? {
+        mode: 'off',
+        allowSameProfile: false,
+        allowBroadcast: false,
       },
     );
     setAllowAccessRequests(p.allow_access_requests ?? true);
@@ -548,10 +565,21 @@ export function ProfilesView({
                         ? `Apps (${enabledAppsCount} · ${enabledAccountsCount} accounts)`
                         : `Apps (${enabledAppsCount})`;
 
+                  const handoffMode = p.handoff_routing?.mode ?? 'off';
+                  const handoffLabel =
+                    handoffMode === 'off'
+                      ? null
+                      : handoffMode === 'receive_only'
+                        ? 'Handoffs (Receive)'
+                        : handoffMode === 'ask_first'
+                          ? 'Handoffs (Ask first)'
+                          : 'Handoffs (Allow)';
+
                   const enabledCaps = [
                     appsSummaryLabel,
                     memSummary,
                     canUseSkills ? 'Skills' : null,
+                    handoffLabel,
                     p.allow_access_requests === false ? 'No access requests' : null,
                   ].filter((x): x is string => Boolean(x));
 
@@ -745,6 +773,7 @@ export function ProfilesView({
                   basePreset,
                   allowedScopes: finalScopes,
                   memoryRouting: normalizedRouting,
+                  handoffRouting,
                   allowAccessRequests,
                   agentIds: effectiveSelectedAgentIds,
                 });
@@ -755,6 +784,7 @@ export function ProfilesView({
                   basePreset,
                   allowedScopes: finalScopes,
                   memoryRouting: normalizedRouting,
+                  handoffRouting,
                   allowAccessRequests,
                   agentIds: effectiveSelectedAgentIds,
                 });
@@ -1135,6 +1165,77 @@ export function ProfilesView({
                       </Select>
                     </div>
                   )}
+                </div>
+              )}
+            </div>
+
+            {/* Agent Handoffs Access (Default-Deny) */}
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-xs font-semibold">Agent handoffs</span>
+                  <span className="text-[11px] text-muted-foreground">
+                    Off by default so agents on different security profiles cannot trigger each other. Manage specific allowed routes in Handoffs → Permissions.
+                  </span>
+                </div>
+                <div className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5">
+                  {(
+                    [
+                      ['off', 'Off'],
+                      ['receive_only', 'Receive only'],
+                      ['ask_first', 'Ask first'],
+                      ['allow', 'Allow'],
+                    ] as Array<[HandoffMode, string]>
+                  ).map(([modeVal, label]) => {
+                    const active = handoffRouting.mode === modeVal;
+                    const disabled =
+                      (safetyCeiling === 'read_only' && (modeVal === 'ask_first' || modeVal === 'allow')) ||
+                      (safetyCeiling === 'ask_writes' && modeVal === 'allow');
+                    return (
+                      <button
+                        key={modeVal}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() =>
+                          setHandoffRouting((prev) => ({
+                            ...prev,
+                            mode: modeVal,
+                            allowSameProfile: modeVal === 'off' || modeVal === 'receive_only' ? false : prev.allowSameProfile,
+                            allowBroadcast: modeVal === 'off' || modeVal === 'receive_only' ? false : prev.allowBroadcast,
+                          }))
+                        }
+                        className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                          active
+                            ? 'bg-background text-foreground shadow-2xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              {(handoffRouting.mode === 'ask_first' || handoffRouting.mode === 'allow') && (
+                <div className="rounded-xl border border-border px-4 py-3 flex flex-col gap-2.5 bg-muted/15">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium">Allow handoffs within this same profile</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        Agents assigned to this exact profile can message each other without an extra route rule.
+                      </div>
+                    </div>
+                    <Switch
+                      checked={handoffRouting.allowSameProfile}
+                      onCheckedChange={(checked) =>
+                        setHandoffRouting((prev) => ({ ...prev, allowSameProfile: checked }))
+                      }
+                      aria-label="Allow handoffs within this same profile"
+                    />
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Cross-profile handoffs to a higher-privilege profile always pause for your approval unless explicitly overridden.
+                  </div>
                 </div>
               )}
             </div>

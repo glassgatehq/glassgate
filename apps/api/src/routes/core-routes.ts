@@ -1382,9 +1382,10 @@ export function registerCoreRoutes(
             ? false
             : true;
 
+      let resolvedHandoffRouting = input.handoffRouting ?? null;
       if (input.profileId) {
         const profRes = await client.query<PermissionProfileRow>(
-          `SELECT id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, allow_access_requests
+          `SELECT id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, handoff_routing, allow_access_requests
            FROM permission_profiles
            WHERE id = $1 AND workspace_id = $2`,
           [input.profileId, input.workspaceId],
@@ -1397,12 +1398,13 @@ export function registerCoreRoutes(
         resolvedPreset = prof.base_preset;
         resolvedScopes = Array.isArray(prof.allowed_scopes) ? prof.allowed_scopes : input.allowedScopes;
         resolvedMemoryRouting = prof.memory_routing ?? null;
+        resolvedHandoffRouting = prof.handoff_routing ?? null;
         resolvedAllowAccessRequests = prof.allow_access_requests ?? true;
       }
 
       const res = await client.query<{ id: string }>(
-        `INSERT INTO agents (workspace_id, name, client_type, attribution_confidence, preset, profile_id, allowed_scopes, memory_routing, allow_access_requests, expiry_disabled, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11) RETURNING id`,
+        `INSERT INTO agents (workspace_id, name, client_type, attribution_confidence, preset, profile_id, allowed_scopes, memory_routing, handoff_routing, allow_access_requests, expiry_disabled, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11,$12) RETURNING id`,
         [
           input.workspaceId,
           input.name,
@@ -1412,6 +1414,7 @@ export function registerCoreRoutes(
           resolvedProfileId,
           JSON.stringify(resolvedScopes),
           resolvedMemoryRouting ? JSON.stringify(resolvedMemoryRouting) : null,
+          resolvedHandoffRouting ? JSON.stringify(resolvedHandoffRouting) : null,
           resolvedAllowAccessRequests,
           expiryDisabled,
           agentExpiresAt,
@@ -3279,9 +3282,9 @@ export function registerCoreRoutes(
       }
 
       const res = await client.query<PermissionProfileRow>(
-        `INSERT INTO permission_profiles (workspace_id, name, description, base_preset, allowed_scopes, memory_routing, allow_access_requests)
-         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7)
-         RETURNING id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, allow_access_requests, created_at, updated_at`,
+        `INSERT INTO permission_profiles (workspace_id, name, description, base_preset, allowed_scopes, memory_routing, handoff_routing, allow_access_requests)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8)
+         RETURNING id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, handoff_routing, allow_access_requests, created_at, updated_at`,
         [
           body.workspaceId,
           body.name.trim(),
@@ -3289,6 +3292,7 @@ export function registerCoreRoutes(
           body.basePreset,
           JSON.stringify(body.allowedScopes),
           body.memoryRouting ? JSON.stringify(body.memoryRouting) : null,
+          body.handoffRouting ? JSON.stringify(body.handoffRouting) : null,
           body.allowAccessRequests,
         ],
       );
@@ -3307,7 +3311,8 @@ export function registerCoreRoutes(
                preset = $4,
                allowed_scopes = $5::jsonb,
                memory_routing = $6::jsonb,
-               allow_access_requests = $7
+               handoff_routing = $7::jsonb,
+               allow_access_requests = $8
            WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND revoked_at IS NULL
            RETURNING id`,
           [
@@ -3317,6 +3322,7 @@ export function registerCoreRoutes(
             created.base_preset,
             JSON.stringify(created.allowed_scopes),
             created.memory_routing ? JSON.stringify(created.memory_routing) : null,
+            created.handoff_routing ? JSON.stringify(created.handoff_routing) : null,
             created.allow_access_requests,
           ],
         );
@@ -3329,7 +3335,8 @@ export function registerCoreRoutes(
                  preset = $4,
                  allowed_scopes = $5::jsonb,
                  memory_routing = $6::jsonb,
-                 allow_access_requests = $7,
+                 handoff_routing = $7::jsonb,
+                 allow_access_requests = $8,
                  updated_at = now()
              WHERE workspace_id = $1 AND agent_id = ANY($2::uuid[])`,
             [
@@ -3339,6 +3346,7 @@ export function registerCoreRoutes(
               created.base_preset,
               JSON.stringify(created.allowed_scopes),
               created.memory_routing ? JSON.stringify(created.memory_routing) : null,
+              created.handoff_routing ? JSON.stringify(created.handoff_routing) : null,
               created.allow_access_requests,
             ],
           );
@@ -3377,7 +3385,7 @@ export function registerCoreRoutes(
 
     const result = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
       const prevRes = await client.query<PermissionProfileRow>(
-        `SELECT id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, allow_access_requests
+        `SELECT id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, handoff_routing, allow_access_requests
          FROM permission_profiles WHERE id = $1 AND workspace_id = $2 FOR UPDATE`,
         [profileId, body.workspaceId],
       );
@@ -3388,6 +3396,8 @@ export function registerCoreRoutes(
       const nextScopes = body.allowedScopes ?? prevProfile.allowed_scopes;
       const updateRouting = body.memoryRouting !== undefined;
       const nextMemoryRouting = updateRouting ? body.memoryRouting : prevProfile.memory_routing;
+      const updateHandoffRouting = body.handoffRouting !== undefined;
+      const nextHandoffRouting = updateHandoffRouting ? body.handoffRouting : prevProfile.handoff_routing;
 
       const wsRes = await client.query<{ safety_ceiling: WorkspaceSafetyCeiling }>(
         "SELECT COALESCE(safety_ceiling, 'none') AS safety_ceiling FROM workspaces WHERE id = $1",
@@ -3420,10 +3430,11 @@ export function registerCoreRoutes(
              base_preset = COALESCE($5, base_preset),
              allowed_scopes = COALESCE($6::jsonb, allowed_scopes),
              memory_routing = CASE WHEN $7::boolean THEN $8::jsonb ELSE memory_routing END,
-             allow_access_requests = COALESCE($9::boolean, allow_access_requests),
+             handoff_routing = CASE WHEN $9::boolean THEN $10::jsonb ELSE handoff_routing END,
+             allow_access_requests = COALESCE($11::boolean, allow_access_requests),
              updated_at = now()
          WHERE id = $1 AND workspace_id = $2
-         RETURNING id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, allow_access_requests, created_at, updated_at`,
+         RETURNING id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, handoff_routing, allow_access_requests, created_at, updated_at`,
         [
           profileId,
           body.workspaceId,
@@ -3433,6 +3444,8 @@ export function registerCoreRoutes(
           body.allowedScopes ? JSON.stringify(body.allowedScopes) : null,
           updateRouting,
           nextMemoryRouting ? JSON.stringify(nextMemoryRouting) : null,
+          updateHandoffRouting,
+          nextHandoffRouting ? JSON.stringify(nextHandoffRouting) : null,
           body.allowAccessRequests ?? null,
         ],
       );
@@ -3472,13 +3485,14 @@ export function registerCoreRoutes(
         }
       }
 
-      // Sync updated preset, allowed_scopes, memory_routing & allow_access_requests to all active agents & harness bindings bound to this profile
+      // Sync updated preset, allowed_scopes, memory_routing, handoff_routing & allow_access_requests to all active agents & harness bindings bound to this profile
       const syncedAgents = await client.query<{ id: string }>(
         `UPDATE agents
          SET preset = $3,
              allowed_scopes = $4::jsonb,
              memory_routing = $5::jsonb,
-             allow_access_requests = $6
+             handoff_routing = $6::jsonb,
+             allow_access_requests = $7
          WHERE workspace_id = $1 AND profile_id = $2 AND revoked_at IS NULL
          RETURNING id`,
         [
@@ -3487,6 +3501,7 @@ export function registerCoreRoutes(
           updatedProfile.base_preset,
           JSON.stringify(updatedProfile.allowed_scopes),
           updatedProfile.memory_routing ? JSON.stringify(updatedProfile.memory_routing) : null,
+          updatedProfile.handoff_routing ? JSON.stringify(updatedProfile.handoff_routing) : null,
           updatedProfile.allow_access_requests,
         ],
       );
@@ -3495,7 +3510,8 @@ export function registerCoreRoutes(
          SET preset = $3,
              allowed_scopes = $4::jsonb,
              memory_routing = $5::jsonb,
-             allow_access_requests = $6,
+             handoff_routing = $6::jsonb,
+             allow_access_requests = $7,
              updated_at = now()
          WHERE workspace_id = $1 AND profile_id = $2`,
         [
@@ -3504,6 +3520,7 @@ export function registerCoreRoutes(
           updatedProfile.base_preset,
           JSON.stringify(updatedProfile.allowed_scopes),
           updatedProfile.memory_routing ? JSON.stringify(updatedProfile.memory_routing) : null,
+          updatedProfile.handoff_routing ? JSON.stringify(updatedProfile.handoff_routing) : null,
           updatedProfile.allow_access_requests,
         ],
       );

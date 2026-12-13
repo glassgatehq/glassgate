@@ -546,6 +546,57 @@ export interface SkillItem {
   updated_at?: string;
 }
 
+export type HandoffMode = 'off' | 'receive_only' | 'ask_first' | 'allow';
+
+export interface HandoffRoutingRule {
+  mode: HandoffMode;
+  allowSameProfile: boolean;
+  allowBroadcast: boolean;
+}
+
+export interface HandoffRouteItem {
+  id: string;
+  workspaceId?: string;
+  sourceKind: 'agent' | 'profile';
+  sourceId: string;
+  sourceName: string;
+  sourceClientType?: string | null;
+  sourceProfileName?: string | null;
+  targetKind: 'agent' | 'profile';
+  targetId: string;
+  targetName: string;
+  targetClientType?: string | null;
+  targetProfileName?: string | null;
+  effect: 'allow' | 'ask' | 'deny';
+  allowEscalation: boolean;
+  isEscalation: boolean;
+  escalationReasons: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HandoffPermissionsPayload {
+  safetyCeiling: 'none' | 'ask_writes' | 'read_only';
+  profiles: Array<{
+    id: string;
+    name: string;
+    description: string;
+    basePreset: 'read-only' | 'balanced' | 'custom';
+    handoffRouting: HandoffRoutingRule;
+    agentCount: number;
+  }>;
+  agents: Array<{
+    agentId: string;
+    name: string;
+    clientType: string;
+    preset: string;
+    profileId: string | null;
+    profileName: string | null;
+    handoffMode: HandoffMode;
+  }>;
+  routes: HandoffRouteItem[];
+}
+
 export interface PermissionProfileItem {
   id: string;
   workspace_id: string;
@@ -555,6 +606,7 @@ export interface PermissionProfileItem {
   allowed_scopes: string[];
   account_grants?: Array<{ connectionId: string; accessMode: string }>;
   memory_routing?: MemoryRoutingRule | null;
+  handoff_routing?: HandoffRoutingRule | null;
   allow_access_requests?: boolean;
   created_at?: string;
   updated_at?: string;
@@ -708,10 +760,15 @@ export interface BusAgentStatusItem {
   name: string;
   clientType: string;
   preset: string;
+  profileId?: string | null;
+  profileName?: string | null;
+  handoffMode?: HandoffMode;
   status: string;
   lastSeenAt: string | null;
   waitingInInbox: boolean;
+  liveSseConnected?: boolean;
   activeWebhookSubscriptions: number;
+  pickupMode?: 'off' | 'auto_wake' | 'live_wait' | 'on_next_turn';
 }
 
 export interface BusEventItem {
@@ -729,6 +786,9 @@ export interface BusEventItem {
   hopCount: number;
   hops: string[];
   tainted: boolean;
+  approvalStatus?: 'approved' | 'pending_approval' | 'rejected';
+  approvalReason?: string | null;
+  reviewedAt?: string | null;
   data: Record<string, unknown>;
   timestamp: string;
 }

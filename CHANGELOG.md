@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Zero-Trust Default-Deny Agent Handoffs & Cross-Profile Escalation Guard (`@glassgate/contracts`, `@glassgate/database`, `apps/api`, `apps/web`):**
+  - Added additive forward-only migration `0035_handoff_routing_and_permissions.sql` introducing per-profile `handoff_routing` (default `off` — fail closed), `FORCE ROW LEVEL SECURITY`-isolated `agent_handoff_routes` directed rules (`agent`/`profile` → `agent`/`profile` with `allow` | `ask` | `deny` precedence), and `agent_bus_events.approval_status` (`approved` | `pending_approval` | `rejected`).
+  - Blocked unrestricted workspace-wide agent-to-agent communication: agents with `off` profiles cannot publish, read inboxes, subscribe to `agent.topic.published`, or enumerate peer agents via `bus_agents`; cross-profile handoffs require an explicit route, and any handoff from a narrower/tainted profile to a higher-privilege profile automatically tightens to `pending_approval` (invisible to the target until approved by the owner in **Handoffs**).
+
+### Fixed
+- **ChatGPT & MCP `2025-06-18` Protocol Compatibility (`@glassgate/contracts`, `apps/api`, `skills/glassgate-mcp/SKILL.md`):**
+  - Added `'2025-06-18'` and `'2024-10-07'` to `SUPPORTED_MCP_PROTOCOL_VERSIONS` so ChatGPT, Claude, and Cursor MCP clients sending `MCP-Protocol-Version: 2025-06-18` are no longer rejected with `-32022`.
+  - Registered `bus_publish`, `bus_inbox`, `bus_agents`, and `bus_ack` with proper MCP tool `annotations` (`readOnlyHint`, `idempotentHint`), added flexible target resolution (`to` accepting agent name, client type, or UUID), exposed `handoff__peers` / `handoff__send` / `handoff__inbox` / `handoff__ack` through `search_capabilities` + `execute_capability` (working even when a client caches an older `tools/list`), and documented Handoffs in `skills/glassgate-mcp/SKILL.md`.
+- **Automatic Next-Turn Handoff Pickup, Live `GET /mcp` SSE Push & Conversation Deletion (`apps/api`, `apps/web`):**
+  - Proactively piggybacked `pendingHandoffs` on `glassgate_context`, `search_capabilities`, and `execute_capability` responses so pull-only clients (ChatGPT, Claude, OpenCode, Cursor) automatically see waiting handoffs on their next Glassgate turn, and added live Streamable HTTP SSE (`GET /mcp` `Accept: text/event-stream`) `notifications/message` push when handoffs are enabled.
+  - Added **Permissions ("Who can talk to whom")**, **Needs your approval** review cards (`Approve & send` / `Block`), per-agent pickup badges (`Auto-wake`, `Listening live`, `On next turn`, `Handoffs off`), honest per-app setup guidance, **Delete conversation** (`DELETE /v1/events/bus/threads/:threadId`), and **Clear all conversations** (`DELETE /v1/events/bus`) in **Handoffs (Beta)** and **Profiles**.
+
+### Upgrade Notes
+- **Forward-only database migration (`0035_handoff_routing_and_permissions.sql`):** Strictly additive. Existing Security Profiles default to `handoff_routing = off` (fail closed); turn on Handoffs and add allowed routes under **Handoffs → Permissions** (or **Profiles**) for the specific agents/profiles you want collaborating.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

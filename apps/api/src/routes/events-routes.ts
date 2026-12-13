@@ -4,11 +4,13 @@ import type { Pool } from 'pg';
 import {
   CreateWakeTargetSchema,
   OverseerBroadcastSchema,
+  UpsertHandoffRouteSchema,
   UuidSchema,
   computeCanonicalArgumentsHash,
   computeDeterministicSubscriptionId,
   scrubWebhookUrlForDisplay,
   validateWhsecSecret,
+  type HandoffRoutingRule,
 } from '@glassgate/contracts';
 import { withWorkspaceTransaction } from '@glassgate/database';
 import { getSecurityState } from '@glassgate/approvals';
@@ -16,7 +18,21 @@ import { assertAllowedMcpUrl, recordAccessReceipt } from '@glassgate/integration
 import type { ApiConfig } from '../config.js';
 import { requireHuman, requireWorkspaceAccess, requireWorkspaceRole } from '../auth-middleware.js';
 import { fetchExecutor } from '../executor-client.js';
-import { listBusAgents, publishBusEvent, validateEventArguments } from '../event-bus.js';
+import {
+  approvePendingBusEvent,
+  clearWorkspaceBusEvents,
+  deleteBusThread,
+  listBusAgents,
+  publishBusEvent,
+  rejectPendingBusEvent,
+  validateEventArguments,
+} from '../event-bus.js';
+import {
+  clampHandoffRoutingForCeiling,
+  computePrivilegeEscalation,
+  loadWorkspaceHandoffContextInTx,
+} from '../handoff-policy.js';
+import { ensureStarterProfiles } from '../profile-helpers.js';
 
 export function registerEventsRoutes(app: FastifyInstance, pool: Pool, config: ApiConfig) {
   app.get('/v1/events/subscriptions', async (req, reply) => {
@@ -575,6 +591,9 @@ export function registerEventsRoutes(app: FastifyInstance, pool: Pool, config: A
             hop_count: number;
             hops_json: string[] | null;
             tainted: boolean;
+            approval_status: 'approved' | 'pending_approval' | 'rejected';
+            approval_reason: string | null;
+            reviewed_at: Date | null;
             payload_json: Record<string, unknown>;
             created_at: Date;
           }>(
@@ -582,11 +601,13 @@ export function registerEventsRoutes(app: FastifyInstance, pool: Pool, config: A
                     e.publisher_agent_id, pub.name AS publisher_agent_name,
                     e.target_agent_id, tgt.name AS target_agent_name,
                     e.thread_id, e.once_key, e.sender_kind, e.hop_count, e.hops_json,
-                    e.tainted, e.payload_json, e.created_at
+                    e.tainted, e.approval_status, e.approval_reason, e.reviewed_at,
+                    e.payload_json, e.created_at
              FROM agent_bus_events e
              LEFT JOIN agents pub ON pub.workspace_id = e.workspace_id AND pub.id = e.publisher_agent_id
              LEFT JOIN agents tgt ON tgt.workspace_id = e.workspace_id AND tgt.id = e.target_agent_id
              WHERE e.workspace_id = $1
+               AND e.approval_status <> 'rejected'
              ORDER BY e.seq DESC
              LIMIT $2`,
             [workspaceId, limit],
@@ -615,9 +636,305 @@ export function registerEventsRoutes(app: FastifyInstance, pool: Pool, config: A
         hopCount: r.hop_count,
         hops: Array.isArray(r.hops_json) ? r.hops_json : [],
         tainted: r.tainted,
+        approvalStatus: r.approval_status,
+        approvalReason: r.approval_reason,
+        reviewedAt: r.reviewed_at?.toISOString() ?? null,
         data: r.payload_json,
         timestamp: r.created_at.toISOString(),
       })),
     };
+  });
+
+  app.post('/v1/events/bus/:eventId/approve', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const eventId = String((req.params as { eventId?: string }).eventId ?? '').trim();
+    const body = (req.body ?? {}) as { workspaceId?: string };
+    const workspaceId = UuidSchema.parse(body.workspaceId);
+    if (!(await requireWorkspaceRole(pool, human.userId, workspaceId, ['owner', 'approver'], reply, req.id))) {
+      return;
+    }
+
+    const res = await approvePendingBusEvent(pool, {
+      workspaceId,
+      eventId,
+      reviewerUserId: human.userId,
+      executorConfig: {
+        executorUrl: config.executorUrl,
+        executorAuthToken: config.executorAuthToken,
+        allowLocalMcp: config.allowLocalMcp,
+      },
+    });
+    if (!res) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Pending handoff not found', requestId: req.id });
+    }
+    return res;
+  });
+
+  app.post('/v1/events/bus/:eventId/reject', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const eventId = String((req.params as { eventId?: string }).eventId ?? '').trim();
+    const body = (req.body ?? {}) as { workspaceId?: string };
+    const workspaceId = UuidSchema.parse(body.workspaceId);
+    if (!(await requireWorkspaceRole(pool, human.userId, workspaceId, ['owner', 'approver'], reply, req.id))) {
+      return;
+    }
+
+    const ok = await rejectPendingBusEvent(pool, { workspaceId, eventId, reviewerUserId: human.userId });
+    if (!ok) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Pending handoff not found', requestId: req.id });
+    }
+    return { rejected: true, eventId };
+  });
+
+  app.delete('/v1/events/bus/threads/:threadId', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const threadId = String((req.params as { threadId?: string }).threadId ?? '').trim();
+    if (!threadId || threadId.length > 160) {
+      return reply.code(400).send({ code: 'INVALID_THREAD_ID', message: 'Invalid thread ID', requestId: req.id });
+    }
+    const q = req.query as { workspaceId?: string };
+    const body = (req.body ?? {}) as { workspaceId?: string };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? body.workspaceId);
+    if (!(await requireWorkspaceRole(pool, human.userId, workspaceId, ['owner', 'approver'], reply, req.id))) {
+      return;
+    }
+
+    const deleted = await deleteBusThread(pool, workspaceId, threadId);
+    return { deleted: true, threadId, deletedCount: deleted.deletedCount };
+  });
+
+  app.delete('/v1/events/bus', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const q = req.query as { workspaceId?: string };
+    const body = (req.body ?? {}) as { workspaceId?: string };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? body.workspaceId);
+    if (!(await requireWorkspaceRole(pool, human.userId, workspaceId, ['owner'], reply, req.id))) {
+      return;
+    }
+
+    const deleted = await clearWorkspaceBusEvents(pool, workspaceId);
+    return { cleared: true, deletedCount: deleted.deletedCount };
+  });
+
+  app.get('/v1/events/handoff-permissions', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const q = req.query as { workspaceId?: string };
+    const workspaceId = UuidSchema.parse(q.workspaceId);
+    if (!(await requireWorkspaceAccess(pool, human.userId, workspaceId, reply, req.id))) return;
+
+    const data = await withWorkspaceTransaction(
+      pool,
+      workspaceId,
+      async (client) => {
+        const profiles = await ensureStarterProfiles(client, workspaceId);
+        const hCtx = await loadWorkspaceHandoffContextInTx(client, workspaceId);
+
+        const profileById = new Map(profiles.map((p) => [p.id, p]));
+        const agentById = new Map(hCtx.agents.map((a) => [a.agentId, a]));
+
+        const enrichedProfiles = profiles.map((p) => {
+          const effectiveRouting: HandoffRoutingRule = clampHandoffRoutingForCeiling(
+            p.handoff_routing,
+            hCtx.safetyCeiling,
+          );
+          const agentCount = hCtx.agents.filter((a) => a.profileId === p.id).length;
+          return {
+            id: p.id,
+            name: p.name,
+            description: p.description,
+            basePreset: p.base_preset,
+            handoffRouting: effectiveRouting,
+            agentCount,
+          };
+        });
+
+        const enrichedRoutes = hCtx.routes.map((r) => {
+          const srcAgent = r.sourceKind === 'agent' ? agentById.get(r.sourceId) : undefined;
+          const srcProfile = r.sourceKind === 'profile' ? profileById.get(r.sourceId) : undefined;
+          const tgtAgent = r.targetKind === 'agent' ? agentById.get(r.targetId) : undefined;
+          const tgtProfile = r.targetKind === 'profile' ? profileById.get(r.targetId) : undefined;
+
+          const srcPriv = srcAgent
+            ? { preset: srcAgent.preset, scopes: srcAgent.scopes }
+            : srcProfile
+              ? { preset: srcProfile.base_preset, scopes: srcProfile.allowed_scopes ?? [] }
+              : null;
+          const tgtPriv = tgtAgent
+            ? { preset: tgtAgent.preset, scopes: tgtAgent.scopes }
+            : tgtProfile
+              ? { preset: tgtProfile.base_preset, scopes: tgtProfile.allowed_scopes ?? [] }
+              : null;
+
+          const escalation =
+            srcPriv && tgtPriv
+              ? computePrivilegeEscalation(srcPriv, tgtPriv, hCtx.activeConnectionIds)
+              : { isEscalation: false, reasons: [] };
+
+          return {
+            ...r,
+            sourceName: srcAgent?.name ?? srcProfile?.name ?? 'Unknown',
+            sourceClientType: srcAgent?.clientType ?? null,
+            sourceProfileName: srcAgent?.profileName ?? srcProfile?.name ?? null,
+            targetName: tgtAgent?.name ?? tgtProfile?.name ?? 'Unknown',
+            targetClientType: tgtAgent?.clientType ?? null,
+            targetProfileName: tgtAgent?.profileName ?? tgtProfile?.name ?? null,
+            isEscalation: escalation.isEscalation,
+            escalationReasons: escalation.reasons,
+          };
+        });
+
+        return {
+          safetyCeiling: hCtx.safetyCeiling,
+          profiles: enrichedProfiles,
+          agents: hCtx.agents.map((a) => ({
+            agentId: a.agentId,
+            name: a.name,
+            clientType: a.clientType,
+            preset: a.preset,
+            profileId: a.profileId,
+            profileName: a.profileName,
+            handoffMode: a.routing.mode,
+          })),
+          routes: enrichedRoutes,
+        };
+      },
+      { role: 'glassgate_app' },
+    );
+
+    return data;
+  });
+
+  app.put('/v1/events/handoff-routes', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const body = UpsertHandoffRouteSchema.parse(req.body ?? {});
+    if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) {
+      return;
+    }
+    if (body.sourceKind === body.targetKind && body.sourceId === body.targetId) {
+      return reply.code(400).send({
+        code: 'INVALID_ROUTE',
+        message: 'Source and target cannot be the exact same agent or profile. Use the same-profile toggle instead.',
+        requestId: req.id,
+      });
+    }
+
+    const result = await withWorkspaceTransaction(
+      pool,
+      body.workspaceId,
+      async (client) => {
+        // Verify both endpoints belong to this workspace (prevent cross-tenant ID injection)
+        const checkEndpoint = async (kind: 'agent' | 'profile', id: string) => {
+          const table = kind === 'agent' ? 'agents' : 'permission_profiles';
+          const r = await client.query<{ id: string }>(
+            `SELECT id FROM ${table} WHERE workspace_id = $1 AND id = $2`,
+            [body.workspaceId, id],
+          );
+          return Boolean(r.rows[0]);
+        };
+        const srcOk = await checkEndpoint(body.sourceKind, body.sourceId);
+        const tgtOk = await checkEndpoint(body.targetKind, body.targetId);
+        if (!srcOk || !tgtOk) {
+          return null;
+        }
+
+        const ins = await client.query<{
+          id: string;
+          source_kind: string;
+          source_id: string;
+          target_kind: string;
+          target_id: string;
+          effect: string;
+          allow_escalation: boolean;
+          created_at: Date;
+          updated_at: Date;
+        }>(
+          `INSERT INTO agent_handoff_routes (
+             workspace_id, source_kind, source_id, target_kind, target_id, effect, allow_escalation
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (workspace_id, source_kind, source_id, target_kind, target_id)
+           DO UPDATE SET
+             effect = EXCLUDED.effect,
+             allow_escalation = EXCLUDED.allow_escalation,
+             updated_at = now()
+           RETURNING id, source_kind, source_id, target_kind, target_id, effect, allow_escalation, created_at, updated_at`,
+          [
+            body.workspaceId,
+            body.sourceKind,
+            body.sourceId,
+            body.targetKind,
+            body.targetId,
+            body.effect,
+            Boolean(body.allowEscalation),
+          ],
+        );
+
+        await client.query(
+          `INSERT INTO outbox_events (workspace_id, event_type, payload)
+           VALUES ($1, 'events.subscription.updated', $2::jsonb)`,
+          [body.workspaceId, JSON.stringify({ routeId: ins.rows[0]!.id, effect: body.effect })],
+        );
+
+        return ins.rows[0]!;
+      },
+      { role: 'glassgate_app' },
+    );
+
+    if (!result) {
+      return reply.code(404).send({
+        code: 'ENDPOINT_NOT_FOUND',
+        message: 'Source or target agent/profile not found in this workspace',
+        requestId: req.id,
+      });
+    }
+
+    return {
+      route: {
+        id: result.id,
+        sourceKind: result.source_kind,
+        sourceId: result.source_id,
+        targetKind: result.target_kind,
+        targetId: result.target_id,
+        effect: result.effect,
+        allowEscalation: result.allow_escalation,
+        createdAt: result.created_at.toISOString(),
+        updatedAt: result.updated_at.toISOString(),
+      },
+    };
+  });
+
+  app.delete('/v1/events/handoff-routes/:id', async (req, reply) => {
+    const human = await requireHuman(pool, req, reply);
+    if (!human) return;
+    const routeId = UuidSchema.parse((req.params as { id: string }).id);
+    const q = req.query as { workspaceId?: string };
+    const body = (req.body ?? {}) as { workspaceId?: string };
+    const workspaceId = UuidSchema.parse(q.workspaceId ?? body.workspaceId);
+    if (!(await requireWorkspaceRole(pool, human.userId, workspaceId, ['owner'], reply, req.id))) {
+      return;
+    }
+
+    const deleted = await withWorkspaceTransaction(
+      pool,
+      workspaceId,
+      async (client) => {
+        const res = await client.query(
+          `DELETE FROM agent_handoff_routes WHERE workspace_id = $1 AND id = $2`,
+          [workspaceId, routeId],
+        );
+        return (res.rowCount ?? 0) > 0;
+      },
+      { role: 'glassgate_app' },
+    );
+
+    if (!deleted) {
+      return reply.code(404).send({ code: 'NOT_FOUND', message: 'Route not found', requestId: req.id });
+    }
+    return { deleted: true, id: routeId };
   });
 }

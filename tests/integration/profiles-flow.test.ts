@@ -611,6 +611,8 @@ describe('Security Profiles -> Agents -> OAuth Consent Flow', () => {
       memoryPropose: false,
       memoryWrite: false,
       skillsRead: false,
+      handoffsEnabled: false,
+      handoffMode: 'off',
       requestAccess: false,
     });
     expect(ctxData.memoryRouting.mode).toBe('none');

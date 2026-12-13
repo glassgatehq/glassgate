@@ -21,8 +21,30 @@ describe('MCP Events (ChatGPT Webhooks, OpenCode Stream, Poll, Grok Bot Target) 
   it('completes full ChatGPT webhook lifecycle: discover, list, verify+cache, signed delivery, rotation dual-sign, 410 drop, unsubscribe', async () => {
     const human = await harness.loginDevSession();
     const ws = await harness.createWorkspace(human, { name: 'Events E2E WS' });
-    const agPub = await harness.createAgent(human, { workspaceId: ws.id, name: 'Grok Researcher', preset: 'balanced' });
-    const agChat = await harness.createAgent(human, { workspaceId: ws.id, name: 'ChatGPT Work', preset: 'balanced' });
+    const agPub = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Grok Researcher',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    const agChat = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'ChatGPT Work',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: ws.id,
+        sourceKind: 'agent',
+        sourceId: agPub.id,
+        targetKind: 'agent',
+        targetId: agChat.id,
+        effect: 'allow',
+      }),
+    });
 
     const secret1 = `whsec_${crypto.randomBytes(32).toString('base64')}`;
     const secret2 = `whsec_${crypto.randomBytes(32).toString('base64')}`;
@@ -200,8 +222,30 @@ describe('MCP Events (ChatGPT Webhooks, OpenCode Stream, Poll, Grok Bot Target) 
   it('supports Grok Bot Bearer wake targets, live SSE events/stream, zero-token events/poll, and cross-agent mailbox/thread hydration via @glassgate/sdk', async () => {
     const human = await harness.loginDevSession();
     const ws = await harness.createWorkspace(human, { name: 'Bus & SDK WS' });
-    const agA = await harness.createAgent(human, { workspaceId: ws.id, name: 'Claude Architect', preset: 'balanced' });
-    const agB = await harness.createAgent(human, { workspaceId: ws.id, name: 'OpenCode Builder', preset: 'balanced' });
+    const agA = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Claude Architect',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    const agB = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'OpenCode Builder',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: ws.id,
+        sourceKind: 'agent',
+        sourceId: agA.id,
+        targetKind: 'agent',
+        targetId: agB.id,
+        effect: 'allow',
+      }),
+    });
 
     const grokBearer = 'grok_routine_secret_0123456789abcdef';
     const grokHits: Array<{ auth: string; body: Record<string, unknown> }> = [];
@@ -315,8 +359,30 @@ describe('MCP Events (ChatGPT Webhooks, OpenCode Stream, Poll, Grok Bot Target) 
   it('supports same-turn bus_inbox(waitSeconds) long-poll with duplicate webhook suppression, once idempotency, and bus_agents directory', async () => {
     const human = await harness.loginDevSession();
     const ws = await harness.createWorkspace(human, { name: 'Wait & Once WS' });
-    const agWeb = await harness.createAgent(human, { workspaceId: ws.id, name: 'Gemini Web', preset: 'balanced' });
-    const agWorker = await harness.createAgent(human, { workspaceId: ws.id, name: 'Claude Worker', preset: 'balanced' });
+    const agWeb = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Gemini Web',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    const agWorker = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Claude Worker',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: ws.id,
+        sourceKind: 'agent',
+        sourceId: agWorker.id,
+        targetKind: 'agent',
+        targetId: agWeb.id,
+        effect: 'allow',
+      }),
+    });
 
     const whSecret = `whsec_${crypto.randomBytes(32).toString('base64')}`;
     let duplicateWebhookHits = 0;
@@ -389,5 +455,144 @@ describe('MCP Events (ChatGPT Webhooks, OpenCode Stream, Poll, Grok Bot Target) 
     } finally {
       hookSrv.close();
     }
+  });
+
+  it('supports ChatGPT MCP-Protocol-Version 2025-06-18, handoff__* search/execute capability routing, target name resolution, proactive pendingHandoffs auto-pickup, and conversation deletion', async () => {
+    const human = await harness.loginDevSession();
+    const ws = await harness.createWorkspace(human, { name: 'ChatGPT Compat & Pickup WS' });
+    const agChat = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'ChatGPT Desktop',
+      clientType: 'chatgpt',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: false, allowBroadcast: false },
+    });
+    const agCode = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'OpenCode',
+      clientType: 'opencode',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: false, allowBroadcast: false },
+    });
+    await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: ws.id,
+        sourceKind: 'agent',
+        sourceId: agChat.id,
+        targetKind: 'agent',
+        targetId: agCode.id,
+        effect: 'allow',
+      }),
+    });
+
+    const postMcp20250618 = async (token: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${harness.apiBaseUrl}/w/${ws.id}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${token}`,
+          'MCP-Protocol-Version': '2025-06-18',
+        },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      if (text.trim().startsWith('{')) return JSON.parse(text) as Record<string, unknown>;
+      const dataLine = text
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      return JSON.parse((dataLine ?? 'data: {}').slice(6)) as Record<string, unknown>;
+    };
+
+    // 1. ChatGPT's 2025-06-18 protocol version MUST succeed on initialize & tools/list (no -32022!)
+    const initJson = await postMcp20250618(agChat.accessToken, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'ChatGPT', version: '1.0' } },
+    });
+    expect(initJson.error).toBeUndefined();
+
+    const listJson = (await postMcp20250618(agChat.accessToken, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: {},
+    })) as { result?: { tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> } };
+    const toolNames = (listJson.result?.tools ?? []).map((t) => t.name);
+    expect(toolNames).toContain('bus_publish');
+    expect(toolNames).toContain('bus_inbox');
+    expect(toolNames).toContain('bus_agents');
+    expect(toolNames).toContain('bus_ack');
+    const inboxTool = (listJson.result?.tools ?? []).find((t) => t.name === 'bus_inbox');
+    expect(inboxTool?.annotations?.readOnlyHint).toBe(true);
+
+    // 2. Cached-client fallback: search_capabilities("handoff") discovers handoff__* AND execute_capability runs handoff__send with `to: "OpenCode"`!
+    const searchJson = (await postMcp20250618(agChat.accessToken, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'search_capabilities', arguments: { query: 'handoff' } },
+    })) as { result?: { content?: Array<{ text: string }> } };
+    const searchParsed = JSON.parse(searchJson.result!.content![0]!.text) as {
+      capabilities: Array<{ capability: string }>;
+    };
+    expect(searchParsed.capabilities.map((c) => c.capability)).toContain('handoff__send');
+
+    const sendJson = (await postMcp20250618(agChat.accessToken, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'execute_capability',
+        arguments: {
+          capability: 'handoff__send',
+          args: {
+            to: 'OpenCode',
+            topic: 'bug.fix',
+            summary: 'Fix MCP 2025-06-18 protocol header check',
+            threadId: 'thr_delete_me',
+          },
+        },
+      },
+    })) as { result?: { content?: Array<{ text: string }> } };
+    const sent = JSON.parse(sendJson.result!.content![0]!.text) as { status: string; targetAgentId: string; eventId: string };
+    expect(sent.status).toBe('published');
+    expect(sent.targetAgentId).toBe(agCode.id);
+
+    // 3. Proactive next-turn auto-pickup: OpenCode calls ANY routine Glassgate tool (search_capabilities) -> automatically sees pendingHandoffs!
+    const codeSearch = (await postMcp20250618(agCode.accessToken, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'search_capabilities', arguments: { query: 'github' } },
+    })) as { result?: { content?: Array<{ text: string }> } };
+    const codeSearchParsed = JSON.parse(codeSearch.result!.content![0]!.text) as {
+      pendingHandoffs?: { count: number; items: Array<{ eventId: string; summary: string }> };
+    };
+    expect(codeSearchParsed.pendingHandoffs?.count).toBe(1);
+    expect(codeSearchParsed.pendingHandoffs?.items[0]!.summary).toContain('2025-06-18');
+
+    // 4. Delete conversation cleanly via REST API
+    const delHeaders = Object.fromEntries(
+      Object.entries(human.headers).filter(([k]) => k.toLowerCase() !== 'content-type'),
+    );
+    const delRes = await fetch(
+      `${harness.apiBaseUrl}/v1/events/bus/threads/thr_delete_me?workspaceId=${ws.id}`,
+      { method: 'DELETE', headers: delHeaders },
+    );
+    expect(delRes.status).toBe(200);
+    const delBody = (await delRes.json()) as { deleted: boolean; deletedCount: number };
+    expect(delBody.deleted).toBe(true);
+    expect(delBody.deletedCount).toBe(1);
+
+    const busAfterDel = await fetch(`${harness.apiBaseUrl}/v1/events/bus?workspaceId=${ws.id}`, {
+      headers: human.headers,
+    });
+    const busAfterDelJson = (await busAfterDel.json()) as { events: Array<{ threadId: string | null }> };
+    expect(busAfterDelJson.events.some((e) => e.threadId === 'thr_delete_me')).toBe(false);
   });
 });

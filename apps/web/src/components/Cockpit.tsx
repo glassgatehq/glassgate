@@ -73,6 +73,7 @@ import type {
   EventSubscriptionItem,
   FirewallConnectionBoundary,
   FlaggedToolItem,
+  HandoffPermissionsPayload,
   HarnessItem,
   HeldDeliveryItem,
   InstancePushSettings,
@@ -203,6 +204,7 @@ export function Cockpit({
   const [heldDeliveries, setHeldDeliveries] = useState<HeldDeliveryItem[]>([]);
   const [busEvents, setBusEvents] = useState<BusEventItem[]>([]);
   const [busAgents, setBusAgents] = useState<BusAgentStatusItem[]>([]);
+  const [handoffPermissions, setHandoffPermissions] = useState<HandoffPermissionsPayload | null>(null);
 
   const [advancedReceipts, setAdvancedReceipts] = useState(false);
   const [activityAgentFilter, setActivityAgentFilter] = useState<string | null>(null);
@@ -526,7 +528,7 @@ export function Cockpit({
           setWorkspaceId(targetWsId);
         }
 
-        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes, pushSettingsRes, evSubsRes, heldDelivRes, busEvRes] = await Promise.all([
+        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes, pushSettingsRes, evSubsRes, heldDelivRes, busEvRes, handoffPermRes] = await Promise.all([
           apiFetch<{ agents: AgentItem[] }>(`/v1/agents?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ connections: ConnectionItem[] }>(`/v1/connections?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ approvals: ApprovalItem[] }>(`/v1/approvals?workspaceId=${targetWsId}`, { token: activeToken }),
@@ -590,6 +592,9 @@ export function Cockpit({
           apiFetch<{ events: BusEventItem[]; agents?: BusAgentStatusItem[] }>(`/v1/events/bus?workspaceId=${targetWsId}&limit=50`, {
             token: activeToken,
           }).catch(() => ({ events: [], agents: [] })),
+          apiFetch<HandoffPermissionsPayload>(`/v1/events/handoff-permissions?workspaceId=${targetWsId}`, {
+            token: activeToken,
+          }).catch(() => null),
         ]);
 
         setAgents(agRes.agents);
@@ -613,6 +618,7 @@ export function Cockpit({
         setHeldDeliveries(heldDelivRes.deliveries ?? []);
         setBusEvents(busEvRes.events ?? []);
         setBusAgents(busEvRes.agents ?? []);
+        setHandoffPermissions(handoffPermRes);
         if (catRes && 'callbackUrl' in catRes && catRes.callbackUrl) {
           setOauthCallbackUrl(catRes.callbackUrl);
         }
@@ -893,6 +899,8 @@ export function Cockpit({
     es.addEventListener('connection.updated', onUpdate);
     es.addEventListener('receipt.created', onUpdate);
     es.addEventListener('bus.event.published', onUpdate);
+    es.addEventListener('bus.handoff.approval_required', onUpdate);
+    es.addEventListener('bus.thread.deleted', onUpdate);
     es.addEventListener('events.subscription.updated', onUpdate);
     es.addEventListener('agent_permission_rule.created', onUpdate);
     es.addEventListener('agent_permission_rule.revoked', onUpdate);
@@ -1989,12 +1997,14 @@ export function Cockpit({
               <EventsBusView
                 workspaceId={workspaceId}
                 canManage={canReviewWorkspaceTools}
+                isOwner={activeWorkspace?.role === 'owner' || !activeWorkspace?.role}
                 lockedDown={effectiveLockedDown}
                 agents={agents}
                 busAgents={busAgents}
                 subscriptions={eventSubscriptions}
                 heldDeliveries={heldDeliveries}
                 busEvents={busEvents}
+                handoffPermissions={handoffPermissions}
                 onRefresh={() => refreshAll(token, workspaceId)}
                 onCreateWakeTarget={async (input) => {
                   await apiFetch('/v1/events/wake-targets', {
@@ -2061,6 +2071,66 @@ export function Cockpit({
                   });
                   await refreshAll(token, workspaceId);
                   setBanner('Message sent to your AI agents.');
+                }}
+                onApprovePendingHandoff={async (eventId) => {
+                  await apiFetch(`/v1/events/bus/${encodeURIComponent(eventId)}/approve`, {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({ workspaceId }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Handoff approved and delivered.');
+                }}
+                onRejectPendingHandoff={async (eventId) => {
+                  await apiFetch(`/v1/events/bus/${encodeURIComponent(eventId)}/reject`, {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({ workspaceId }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Handoff blocked.');
+                }}
+                onDeleteThread={async (threadId) => {
+                  await apiFetch(`/v1/events/bus/threads/${encodeURIComponent(threadId)}?workspaceId=${workspaceId}`, {
+                    method: 'DELETE',
+                    token,
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Conversation deleted.');
+                }}
+                onClearAllThreads={async () => {
+                  await apiFetch(`/v1/events/bus?workspaceId=${workspaceId}`, {
+                    method: 'DELETE',
+                    token,
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('All handoff conversations cleared.');
+                }}
+                onUpdateProfileHandoffRouting={async (profileId, handoffRouting) => {
+                  await apiFetch(`/v1/profiles/${profileId}`, {
+                    method: 'PATCH',
+                    token,
+                    body: JSON.stringify({ workspaceId, handoffRouting }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Updated profile handoff access.');
+                }}
+                onUpsertHandoffRoute={async (input) => {
+                  await apiFetch('/v1/events/handoff-routes', {
+                    method: 'PUT',
+                    token,
+                    body: JSON.stringify({ workspaceId, ...input }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Saved handoff route.');
+                }}
+                onDeleteHandoffRoute={async (routeId) => {
+                  await apiFetch(`/v1/events/handoff-routes/${routeId}?workspaceId=${workspaceId}`, {
+                    method: 'DELETE',
+                    token,
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Removed handoff route.');
                 }}
               />
             )}
