@@ -9,6 +9,9 @@
 #   ./infra/deploy/deploy-zero-downtime.sh
 
 services:
+  postgres:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-postgres:${GLASSGATE_IMAGE_TAG:-latest}
+
   migrate:
     image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-migrate:${GLASSGATE_IMAGE_TAG:-latest}
 
@@ -26,3 +29,6 @@ services:
 
   firewall:
     image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-firewall:${GLASSGATE_IMAGE_TAG:-latest}
+
+  memory-inference:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-memory-inference:${GLASSGATE_IMAGE_TAG:-latest}

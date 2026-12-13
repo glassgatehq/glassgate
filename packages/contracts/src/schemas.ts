@@ -170,12 +170,45 @@ export const CreateConnectionSchema = z.object({
   allowedResources: z.array(z.string().min(1)).default([]),
 });
 
-export const MemoryVaultAccessSchema = z.enum(['read', 'propose', 'write']);
+export const MemoryVaultAccessSchema = z.enum(['ask_read', 'read', 'propose', 'write']);
 export type MemoryVaultAccess = z.infer<typeof MemoryVaultAccessSchema>;
+
+export const MemoryTypeSchema = z.enum(['working', 'core', 'semantic', 'episodic']);
+export type MemoryType = z.infer<typeof MemoryTypeSchema>;
+
+export const MemoryVaultArchetypeSchema = z.enum(['general', 'personal', 'project', 'scratchpad', 'reference']);
+export type MemoryVaultArchetype = z.infer<typeof MemoryVaultArchetypeSchema>;
+
+export const MemoryVaultVisibilitySchema = z.enum(['workspace_shared', 'personal_private', 'agent_private']);
+export type MemoryVaultVisibility = z.infer<typeof MemoryVaultVisibilitySchema>;
+
+export const MemoryTaintedWritePolicySchema = z.enum(['quarantine_working', 'propose_flagged', 'block']);
+export type MemoryTaintedWritePolicy = z.infer<typeof MemoryTaintedWritePolicySchema>;
+
+export const MemoryVaultPolicyConfigSchema = z.object({
+  enabledTypes: z
+    .array(z.enum(['working', 'core', 'semantic', 'episodic', 'graph']))
+    .default(['working', 'core', 'semantic', 'episodic', 'graph']),
+  defaultTtlDays: z
+    .object({
+      working: z.number().int().min(1).max(30).nullable().default(7),
+      episodic: z.number().int().min(1).max(3650).nullable().default(null),
+      semantic: z.number().int().min(1).max(3650).nullable().default(null),
+      core: z.number().int().min(1).max(3650).nullable().default(null),
+      sourceChunks: z.number().int().min(1).max(3650).nullable().default(180),
+    })
+    .default({ working: 7, episodic: null, semantic: null, core: null, sourceChunks: 180 }),
+  consolidationMode: z.enum(['off', 'heuristic', 'llm_assisted']).default('heuristic'),
+  taintedWritePolicy: MemoryTaintedWritePolicySchema.default('quarantine_working'),
+  autoCompileBriefings: z.boolean().default(true),
+  coreTokenCap: z.number().int().min(200).max(8000).default(1500),
+});
+export type MemoryVaultPolicyConfig = z.infer<typeof MemoryVaultPolicyConfigSchema>;
 
 export const MemoryVaultRouteSchema = z.object({
   vaultId: UuidSchema,
   access: MemoryVaultAccessSchema,
+  typeOverrides: z.record(MemoryTypeSchema, MemoryVaultAccessSchema).optional(),
 });
 export type MemoryVaultRoute = z.infer<typeof MemoryVaultRouteSchema>;
 
@@ -285,6 +318,68 @@ export const RecoverExpiredReadLeaseSchema = z.object({
 
 export const MemoryClassificationSchema = z.enum(['general', 'sensitive', 'restricted']);
 export const MemoryTrustStatusSchema = z.enum(['proposed', 'confirmed', 'rejected']);
+export const MemoryTrustTierSchema = z.enum(['human_verified', 'agent_confirmed', 'working_tainted']);
+export type MemoryTrustTier = z.infer<typeof MemoryTrustTierSchema>;
+
+export const MemoryEntityTypeSchema = z.enum([
+  'person',
+  'project',
+  'service',
+  'repo',
+  'tool',
+  'org',
+  'concept',
+  'location',
+  'document',
+]);
+export type MemoryEntityType = z.infer<typeof MemoryEntityTypeSchema>;
+
+export const MemoryProvenanceSchema = z
+  .object({
+    agentId: z.string().max(120).optional(),
+    agentName: z.string().max(120).optional(),
+    sessionId: z.string().max(160).optional(),
+    traceId: z.string().max(160).optional(),
+    repo: z.string().max(200).optional(),
+    commitSha: z.string().max(64).optional(),
+    prUrl: z.string().max(500).optional(),
+    receiptIds: z.array(z.string().max(120)).max(20).optional(),
+    evidenceIds: z.array(UuidSchema).max(20).optional(),
+    importSource: z.string().max(80).optional(),
+  })
+  .passthrough();
+export type MemoryProvenance = z.infer<typeof MemoryProvenanceSchema>;
+
+export const MemoryRelationInputSchema = z.object({
+  subject: z.string().min(1).max(120),
+  subjectType: MemoryEntityTypeSchema.optional(),
+  predicate: z.string().min(1).max(80),
+  object: z.string().min(1).max(120),
+  objectType: MemoryEntityTypeSchema.optional(),
+  factSummary: z.string().max(500).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+});
+export type MemoryRelationInput = z.infer<typeof MemoryRelationInputSchema>;
+
+export const MemoryFeedbackSignalSchema = z.enum(['helpful', 'unhelpful', 'outdated', 'wrong']);
+export type MemoryFeedbackSignal = z.infer<typeof MemoryFeedbackSignalSchema>;
+
+export const MemoryConflictKindSchema = z.enum([
+  'contradiction',
+  'stale_cascade',
+  'near_duplicate',
+  'low_utility_prune',
+  'skill_promotion',
+]);
+export type MemoryConflictKind = z.infer<typeof MemoryConflictKindSchema>;
+
+export const MemoryConflictResolutionSchema = z.enum([
+  'supersede',
+  'merge',
+  'coexist',
+  'dismiss',
+]);
+export type MemoryConflictResolution = z.infer<typeof MemoryConflictResolutionSchema>;
 
 export const CreateMemoryVaultSchema = z.object({
   workspaceId: UuidSchema,
@@ -292,6 +387,9 @@ export const CreateMemoryVaultSchema = z.object({
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/).optional(),
   description: z.string().max(240).default(''),
   stateless: z.boolean().default(false),
+  archetype: MemoryVaultArchetypeSchema.default('general'),
+  visibilityScope: MemoryVaultVisibilitySchema.default('workspace_shared'),
+  policyConfig: MemoryVaultPolicyConfigSchema.partial().optional(),
 });
 
 export const CreateMemorySchema = z.object({
@@ -299,12 +397,20 @@ export const CreateMemorySchema = z.object({
   vaultId: UuidSchema.optional(),
   scope: z.string().min(1).max(120).default('default'),
   category: z.string().min(1).max(80).default('fact'),
+  memoryType: MemoryTypeSchema.default('semantic'),
+  blockKey: z.string().min(1).max(80).optional(),
+  sessionKey: z.string().min(1).max(160).optional(),
   classification: MemoryClassificationSchema.default('general'),
   title: z.string().min(1).max(200),
   content: z.string().min(1).max(20_000),
+  verbatimSource: z.string().min(1).max(50_000).optional(),
   sourceOrigin: z.enum(['user', 'agent', 'import']).default('user'),
   sourceRef: z.string().max(500).optional(),
   expiresAt: IsoTimestampSchema.optional(),
+  validFrom: IsoTimestampSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  provenance: MemoryProvenanceSchema.optional(),
+  relations: z.array(MemoryRelationInputSchema).max(20).optional(),
   pinned: z.boolean().optional(),
   supersedesId: UuidSchema.optional(),
 });
@@ -314,7 +420,12 @@ export const SearchMemorySchema = z.object({
   vaultId: UuidSchema.optional(),
   query: z.string().min(1).max(500),
   scope: z.string().min(1).max(120).optional(),
+  types: z.array(MemoryTypeSchema).max(4).optional(),
   entity: z.string().min(1).max(120).optional(),
+  asOf: IsoTimestampSchema.optional(),
+  includeSuperseded: z.boolean().optional(),
+  includeExplain: z.boolean().optional(),
+  sessionKey: z.string().min(1).max(160).optional(),
   limit: z.number().int().min(1).max(50).default(10),
   mode: z.enum(['compact', 'full']).optional(),
   tokenBudget: z.number().int().min(150).max(30_000).optional(),

@@ -25,6 +25,7 @@ volumes:
   pg_data:
   backup_staging:
   firewall_hf_cache:
+  memory_inference_hf_cache:
   caddy_data:
   caddy_config:
 
@@ -45,7 +46,7 @@ configs:
 
 services:
   postgres:
-    image: postgres:17.4-alpine
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-postgres:${GLASSGATE_IMAGE_TAG:-latest}
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-glassgate}
@@ -161,6 +162,12 @@ services:
       GLASSGATE_GOOGLE_AUTH_CLIENT_SECRET: ${GLASSGATE_GOOGLE_AUTH_CLIENT_SECRET:-${GOOGLE_AUTH_CLIENT_SECRET:-}}
       GLASSGATE_FEATURE_DIAGNOSTICS: ${GLASSGATE_FEATURE_DIAGNOSTICS:-false}
       GLASSGATE_FIREWALL_SIDECAR_URL: ${GLASSGATE_FIREWALL_SIDECAR_URL:-http://firewall:8090}
+      GLASSGATE_EMBEDDING_URL: ${GLASSGATE_EMBEDDING_URL:-http://memory-inference:8091/v1/embeddings}
+      GLASSGATE_EMBEDDING_MODEL: ${GLASSGATE_EMBEDDING_MODEL:-Snowflake/snowflake-arctic-embed-m-v2.0}
+      GLASSGATE_EMBEDDING_API_KEY: ${GLASSGATE_EMBEDDING_API_KEY:-}
+      GLASSGATE_RERANK_URL: ${GLASSGATE_RERANK_URL:-http://memory-inference:8091/v1/rerank}
+      GLASSGATE_RERANK_MODEL: ${GLASSGATE_RERANK_MODEL:-hindsight-ai/hs-rerank-1}
+      GLASSGATE_RERANK_API_KEY: ${GLASSGATE_RERANK_API_KEY:-}
       CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
       CLOUDFLARE_AI_TOKEN: ${CLOUDFLARE_AI_TOKEN:-}
       CLOUDFLARE_CLEF_MODEL: ${CLOUDFLARE_CLEF_MODEL:-@cf/cloudflare/clef-flash}
@@ -227,6 +234,9 @@ services:
       APNS_PRIVATE_KEY: ${APNS_PRIVATE_KEY:-}
       APNS_SANDBOX: ${APNS_SANDBOX:-true}
       GLASSGATE_INSTANCE_ID: ${GLASSGATE_INSTANCE_ID:-glassgate-selfhosted}
+      GLASSGATE_EMBEDDING_URL: ${GLASSGATE_EMBEDDING_URL:-http://memory-inference:8091/v1/embeddings}
+      GLASSGATE_EMBEDDING_MODEL: ${GLASSGATE_EMBEDDING_MODEL:-Snowflake/snowflake-arctic-embed-m-v2.0}
+      GLASSGATE_EMBEDDING_API_KEY: ${GLASSGATE_EMBEDDING_API_KEY:-}
       GLASSGATE_TELEMETRY: ${GLASSGATE_TELEMETRY:-}
       GLASSGATE_TELEMETRY_ENABLED: ${GLASSGATE_TELEMETRY_ENABLED:-}
       GLASSGATE_TELEMETRY_DISABLED: ${GLASSGATE_TELEMETRY_DISABLED:-}
@@ -340,6 +350,34 @@ services:
       timeout: 5s
       retries: 5
       start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Zero-GPU open-weight ONNX sidecar for Memory Vaults v2 embeddings & cross-encoder reranking
+  memory-inference:
+    image: ${GLASSGATE_IMAGE_REGISTRY:-ghcr.io/glassgatehq}/glassgate-memory-inference:${GLASSGATE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      GLASSGATE_EMBEDDING_MODEL: ${GLASSGATE_EMBEDDING_MODEL:-Snowflake/snowflake-arctic-embed-m-v2.0}
+      GLASSGATE_EMBEDDING_ONNX_FILE: ${GLASSGATE_EMBEDDING_ONNX_FILE:-onnx/model_int8.onnx}
+      GLASSGATE_RERANK_MODEL: ${GLASSGATE_RERANK_MODEL:-hindsight-ai/hs-rerank-1}
+      GLASSGATE_RERANK_ONNX_FILE: ${GLASSGATE_RERANK_ONNX_FILE:-onnx/model.onnx}
+      GLASSGATE_MEMORY_INFERENCE_LAZY_LOAD: ${GLASSGATE_MEMORY_INFERENCE_LAZY_LOAD:-false}
+      ORT_THREADS: ${ORT_THREADS:-2}
+    volumes:
+      - memory_inference_hf_cache:/home/inference/.cache/huggingface
+    expose:
+      - "8091"
+    networks:
+      - internal_mesh
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
     security_opt:
       - no-new-privileges:true
     cap_drop:

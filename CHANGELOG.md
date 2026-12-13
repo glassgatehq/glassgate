@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Memory Vaults v2 (`@glassgate/database`, `@glassgate/contracts`, `@glassgate/memory`, `apps/memory-inference`, `apps/api`, `apps/worker`, `apps/web`, `compose.yaml`):**
+  - Additive forward-only migration `0033_memory_v2_foundation.sql` with `FORCE ROW LEVEL SECURITY` across all new tables (`memory_source_chunks`, `memory_summary_nodes`, `memory_briefings`, `memory_entities`, `memory_relations`, `memory_entity_mentions`, `memory_conflicts`), vault archetypes & `personal_private` user-scoped RLS isolation, bi-temporal validity (`valid_from`, `valid_until`, `superseded_by_id`), utility feedback counters, taint/provenance/quarantine fields, and conditional `pgvector` `halfvec` HNSW indexes.
+  - Dedicated `internal_mesh`-only CPU ONNX inference sidecar (`apps/memory-inference`, ON by default in `compose.yaml`, isolated from `apps/firewall`) exposing `/v1/embeddings` (`Snowflake/snowflake-arctic-embed-m-v2.0` INT8 ONNX, Apache-2.0) and `/v1/rerank` (`hindsight-ai/hs-rerank-1` INT8 ONNX, MIT), with `GLASSGATE_EMBEDDING_URL` / `GLASSGATE_RERANK_URL` overrides for Ollama, OpenAI, Voyage, or FTS+Graph-only mode (`disabled`).
+  - SQL-first 5-stage hybrid retrieval eliminating the 500-row ceiling: PostgreSQL GIN FTS + `pgvector` 0.8+ `halfvec` HNSW (`hnsw.iterative_scan = relaxed_order`) + bounded 1–2 hop recursive CTE Knowledge Graph + RRF fusion + cross-encoder reranking + MMR diversity + **Recall X-Ray (`explain`)** + **Premise-Resistance `supersededWarnings[]`**.
+  - 4-layer OWASP ASI06 memory security: Write-Time Taint Quarantine (`quarantine_working` | `propose_flagged` | `block`), read-time trust-tier framing, hardware Face ID / Touch ID step-up read approval (`ask_read`) for restricted vaults, and 1-click agent/session poisoning quarantine (`POST /v1/memory/quarantine`).
+  - Six new compact MCP tools (`memory_working`, `memory_timeline`, `memory_graph`, `memory_expand`, `memory_correct`, `memory_feedback`), MCP Vault Resource Templates (`glassgate://vaults/{slug}/briefing`, `glassgate://vaults/{slug}/core`), proactive `supersededWarnings` piggybacking in `search_capabilities`, `apps/worker` sleep-time consolidation jobs (embedding backfill, graph sync, Type I/II contradiction scan, briefing compilation, recurring episodic `skill_promotion`, TTL sweep), Universal Importer (ChatGPT/Claude/Mem0/Obsidian `[[wikilinks]]`), frontmatter Markdown export, and Web Cockpit UI upgrades in `/memory` and `/profiles`.
+
+### Upgrade Notes
+- **Zero-collation-mismatch PostgreSQL + `pgvector` upgrade (`glassgate-postgres`):** `compose.yaml` now uses `ghcr.io/glassgatehq/glassgate-postgres` (built directly on `postgres:17.4-alpine` + `pgvector 0.8.0` via `infra/docker/Dockerfile.postgres`), matching the exact Alpine/musl base OS and collation of existing `postgres:17.4-alpine` volumes — no dump/restore or `REINDEX DATABASE` required.
+- **Order-independent & zero-downtime migration:** `0033_memory_v2_foundation.sql` is strictly additive and backward-compatible with the previous `api`/`web` image. Running `migrate` before recreating `postgres` stays healthy (FTS + Graph + JSONB fallback), and re-running `migrate` after recreating `postgres` automatically enables `vector`, converts existing JSONB embeddings into `halfvec` in SQL, and creates the partial HNSW indexes. Existing memories are asynchronously backfilled into the Knowledge Graph and `pgvector` by `apps/worker`.
+
 ## [macos-0.3.1] - 2026-12-12
 
 ### Fixed

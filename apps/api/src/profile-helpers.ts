@@ -19,8 +19,10 @@ export interface EffectiveMemoryRouting {
   canRead: boolean;
   canPropose: boolean;
   canWrite: boolean;
-  /** null means all vaults in workspace are readable; empty array means none (fail closed). */
+  /** null means all vaults in workspace are directly readable; empty array means none (fail closed). */
   readableVaultIds: string[] | null;
+  /** Vaults configured as ask_read (require Face ID / Touch ID step-up approval or active read lease). */
+  askReadVaultIds: string[];
   /** null means all non-stateless vaults in workspace accept proposals; empty array means none. */
   proposableVaultIds: string[] | null;
   /** null means all non-stateless vaults allow direct auto-confirmed writes; empty array means none. */
@@ -42,9 +44,13 @@ export function clampMemoryRoutingForCeiling(
   const askWrites = safetyCeiling === 'ask_writes';
   const clampedVaults = (routing.vaults ?? []).map((v) => {
     let access: MemoryVaultAccess = v.access;
-    if (readOnly) access = 'read';
-    else if (askWrites && access === 'write') access = 'propose';
-    return { vaultId: v.vaultId, access };
+    if (readOnly) {
+      // Never weaken ask_read into direct read under read-only ceiling
+      access = access === 'ask_read' ? 'ask_read' : 'read';
+    } else if (askWrites && access === 'write') {
+      access = 'propose';
+    }
+    return { ...v, vaultId: v.vaultId, access };
   });
   return {
     mode: routing.mode,
@@ -69,6 +75,7 @@ export function resolveEffectiveMemoryRouting(params: {
       canPropose: false,
       canWrite: false,
       readableVaultIds: [],
+      askReadVaultIds: [],
       proposableVaultIds: [],
       directWriteVaultIds: [],
       defaultWriteVaultId: null,
@@ -77,7 +84,12 @@ export function resolveEffectiveMemoryRouting(params: {
   }
 
   if (clamped?.mode === 'selected') {
-    const readableVaultIds = clamped.vaults.map((v) => v.vaultId);
+    const askReadVaultIds = clamped.vaults
+      .filter((v) => v.access === 'ask_read')
+      .map((v) => v.vaultId);
+    const readableVaultIds = clamped.vaults
+      .filter((v) => v.access !== 'ask_read')
+      .map((v) => v.vaultId);
     const proposableVaultIds = clamped.vaults
       .filter((v) => v.access === 'propose' || v.access === 'write')
       .map((v) => v.vaultId);
@@ -90,10 +102,11 @@ export function resolveEffectiveMemoryRouting(params: {
         : (proposableVaultIds[0] ?? null);
     return {
       mode: 'selected',
-      canRead: readableVaultIds.length > 0,
+      canRead: readableVaultIds.length > 0 || askReadVaultIds.length > 0,
       canPropose: proposableVaultIds.length > 0,
       canWrite: directWriteVaultIds.length > 0,
       readableVaultIds,
+      askReadVaultIds,
       proposableVaultIds,
       directWriteVaultIds,
       defaultWriteVaultId,
@@ -112,6 +125,7 @@ export function resolveEffectiveMemoryRouting(params: {
     canPropose,
     canWrite,
     readableVaultIds: canRead ? null : [],
+    askReadVaultIds: [],
     proposableVaultIds: canPropose ? null : [],
     directWriteVaultIds: canWrite ? null : [],
     defaultWriteVaultId: clamped?.defaultWriteVaultId ?? null,
