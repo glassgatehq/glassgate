@@ -5,6 +5,7 @@ export type NavTab =
   | 'approvals'
   | 'activity'
   | 'agents'
+  | 'events'
   | 'profiles'
   | 'firewall'
   | 'connections'
@@ -656,4 +657,78 @@ export interface PushRelayCheckResult {
   registrationPaused?: boolean;
   forwardingPaused?: boolean;
   error?: string;
+}
+
+export interface EventSubscriptionItem {
+  id: string;
+  subscriptionId: string;
+  label: string | null;
+  principalKind: string;
+  principalId: string;
+  agentId: string | null;
+  agentName: string | null;
+  targetKind: 'mcp_webhook' | 'grok_bot_webhook' | string;
+  eventName: string;
+  arguments: Record<string, unknown>;
+  callbackHost: string;
+  callbackUrlRedacted: string;
+  opaqueWake: boolean;
+  maxWakesPerWindow: number;
+  responseLevel: 'observe' | 'prepare' | 'ask_first' | 'act' | string;
+  debounceMs: number;
+  dailyBudget: number;
+  heldCount: number;
+  deliveredTodayCount: number;
+  status: 'active' | 'suspended' | 'revoked' | 'expired' | string;
+  expiresAt: string | null;
+  lastDeliveredAt: string | null;
+  lastErrorCode: string | null;
+  consecutiveFailures: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HeldDeliveryItem {
+  id: string;
+  subscriptionPk: string;
+  subscriptionId: string;
+  subscriptionLabel: string | null;
+  callbackHost: string;
+  targetKind: string;
+  eventId: string;
+  eventName: string;
+  topic: string | null;
+  summary: string | null;
+  reason: string;
+  createdAt: string;
+}
+
+export interface BusAgentStatusItem {
+  agentId: string;
+  name: string;
+  clientType: string;
+  preset: string;
+  status: string;
+  lastSeenAt: string | null;
+  waitingInInbox: boolean;
+  activeWebhookSubscriptions: number;
+}
+
+export interface BusEventItem {
+  seq: string;
+  eventId: string;
+  eventName: string;
+  topic: string | null;
+  senderKind: 'agent' | 'human_overseer' | 'system' | string;
+  publisherAgentId: string | null;
+  publisherAgentName: string | null;
+  targetAgentId: string | null;
+  targetAgentName: string | null;
+  threadId: string | null;
+  onceKey: string | null;
+  hopCount: number;
+  hops: string[];
+  tainted: boolean;
+  data: Record<string, unknown>;
+  timestamp: string;
 }

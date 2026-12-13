@@ -18,6 +18,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Radio,
   Settings,
   Shield,
   ShieldAlert,
@@ -64,12 +65,16 @@ import { OnboardingDock, QuickStartProgressRing } from './OnboardingDock';
 import type {
   AgentItem,
   ApprovalItem,
+  BusAgentStatusItem,
+  BusEventItem,
   CockpitScope,
   ConnectionItem,
   DeviceItem,
+  EventSubscriptionItem,
   FirewallConnectionBoundary,
   FlaggedToolItem,
   HarnessItem,
+  HeldDeliveryItem,
   InstancePushSettings,
   MemoryEntitySummary,
   MemoryItem,
@@ -97,6 +102,7 @@ import { AgentsView } from './views/AgentsView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { ConnectionsView, type ConnectorProvider } from './views/ConnectionsView';
 import { DevicesView } from './views/DevicesView';
+import { EventsBusView } from './views/EventsBusView';
 import { FirewallView } from './views/FirewallView';
 import { MemoryView } from './views/MemoryView';
 import { OverviewView } from './views/OverviewView';
@@ -111,6 +117,7 @@ const DEFAULT_WORKSPACE_ID = '20000000-0000-4000-8000-000000000001';
 const VALID_TABS: NavTab[] = [
   'overview',
   'agents',
+  'events',
   'profiles',
   'firewall',
   'connections',
@@ -127,6 +134,7 @@ const VALID_TABS: NavTab[] = [
 function resolveInitialTab(raw?: string): NavTab {
   if (!raw) return 'overview';
   if (raw === 'privacy') return 'activity';
+  if (raw === 'handoffs') return 'events';
   return VALID_TABS.includes(raw as NavTab) ? (raw as NavTab) : 'overview';
 }
 
@@ -191,6 +199,10 @@ export function Cockpit({
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [invites, setInvites] = useState<WorkspaceInvite[]>([]);
   const [policy, setPolicy] = useState<PolicyRecord | null>(null);
+  const [eventSubscriptions, setEventSubscriptions] = useState<EventSubscriptionItem[]>([]);
+  const [heldDeliveries, setHeldDeliveries] = useState<HeldDeliveryItem[]>([]);
+  const [busEvents, setBusEvents] = useState<BusEventItem[]>([]);
+  const [busAgents, setBusAgents] = useState<BusAgentStatusItem[]>([]);
 
   const [advancedReceipts, setAdvancedReceipts] = useState(false);
   const [activityAgentFilter, setActivityAgentFilter] = useState<string | null>(null);
@@ -514,7 +526,7 @@ export function Cockpit({
           setWorkspaceId(targetWsId);
         }
 
-        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes, pushSettingsRes] = await Promise.all([
+        const [agRes, coRes, apRes, acRes, memRes, memVaultsRes, memEntRes, skRes, devRes, polRes, profRes, fwCfgRes, toolsRes, memsRes, invRes, catRes, instRes, pushSettingsRes, evSubsRes, heldDelivRes, busEvRes] = await Promise.all([
           apiFetch<{ agents: AgentItem[] }>(`/v1/agents?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ connections: ConnectionItem[] }>(`/v1/connections?workspaceId=${targetWsId}`, { token: activeToken }),
           apiFetch<{ approvals: ApprovalItem[] }>(`/v1/approvals?workspaceId=${targetWsId}`, { token: activeToken }),
@@ -569,6 +581,15 @@ export function Cockpit({
             totalUsers?: number;
           }>('/v1/instance/settings', { token: activeToken }).catch(() => null),
           apiFetch<InstancePushSettings>('/v1/instance/push-settings', { token: activeToken }).catch(() => null),
+          apiFetch<{ subscriptions: EventSubscriptionItem[] }>(`/v1/events/subscriptions?workspaceId=${targetWsId}`, {
+            token: activeToken,
+          }).catch(() => ({ subscriptions: [] })),
+          apiFetch<{ deliveries: HeldDeliveryItem[] }>(`/v1/events/deliveries/held?workspaceId=${targetWsId}`, {
+            token: activeToken,
+          }).catch(() => ({ deliveries: [] })),
+          apiFetch<{ events: BusEventItem[]; agents?: BusAgentStatusItem[] }>(`/v1/events/bus?workspaceId=${targetWsId}&limit=50`, {
+            token: activeToken,
+          }).catch(() => ({ events: [], agents: [] })),
         ]);
 
         setAgents(agRes.agents);
@@ -588,6 +609,10 @@ export function Cockpit({
         setWorkspaceTools(toolsRes.tools);
         setMembers(memsRes.members);
         setInvites(invRes.invites);
+        setEventSubscriptions(evSubsRes.subscriptions ?? []);
+        setHeldDeliveries(heldDelivRes.deliveries ?? []);
+        setBusEvents(busEvRes.events ?? []);
+        setBusAgents(busEvRes.agents ?? []);
         if (catRes && 'callbackUrl' in catRes && catRes.callbackUrl) {
           setOauthCallbackUrl(catRes.callbackUrl);
         }
@@ -867,6 +892,8 @@ export function Cockpit({
     es.addEventListener('node.status', onUpdate);
     es.addEventListener('connection.updated', onUpdate);
     es.addEventListener('receipt.created', onUpdate);
+    es.addEventListener('bus.event.published', onUpdate);
+    es.addEventListener('events.subscription.updated', onUpdate);
     es.addEventListener('agent_permission_rule.created', onUpdate);
     es.addEventListener('agent_permission_rule.revoked', onUpdate);
     es.addEventListener('notification.test', onNotificationTest);
@@ -1267,6 +1294,12 @@ export function Cockpit({
           label: 'Agents',
           icon: <Bot className="size-4" />,
           badge: activeHarnesses.length || agents.filter((a) => a.status === 'active').length || undefined,
+        },
+        {
+          id: 'events',
+          label: 'Handoffs',
+          icon: <Radio className="size-4" />,
+          badge: heldDeliveries.length || undefined,
         },
         {
           id: 'connections',
@@ -1949,6 +1982,86 @@ export function Cockpit({
                   navigateTab('skills');
                 }}
                 initialAgentFilter={activityAgentFilter}
+              />
+            )}
+
+            {tab === 'events' && (
+              <EventsBusView
+                workspaceId={workspaceId}
+                canManage={canReviewWorkspaceTools}
+                lockedDown={effectiveLockedDown}
+                agents={agents}
+                busAgents={busAgents}
+                subscriptions={eventSubscriptions}
+                heldDeliveries={heldDeliveries}
+                busEvents={busEvents}
+                onRefresh={() => refreshAll(token, workspaceId)}
+                onCreateWakeTarget={async (input) => {
+                  await apiFetch('/v1/events/wake-targets', {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({
+                      workspaceId,
+                      label: input.label,
+                      targetKind: input.targetKind,
+                      eventName: input.eventName,
+                      arguments: input.topic ? { topic: input.topic } : {},
+                      callbackUrl: input.callbackUrl,
+                      secret: input.secret,
+                      opaqueWake: input.opaqueWake,
+                      maxWakesPerWindow: input.maxWakesPerWindow,
+                      responseLevel: input.responseLevel,
+                      debounceMs: input.debounceMs,
+                      dailyBudget: input.dailyBudget,
+                    }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner(`Auto-wake "${input.label}" added.`);
+                }}
+                onRevokeSubscription={async (id) => {
+                  await apiFetch(`/v1/events/subscriptions/${id}/revoke`, {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({ workspaceId }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Auto-wake removed.');
+                }}
+                onReleaseHeldDelivery={async (id) => {
+                  await apiFetch(`/v1/events/deliveries/${id}/release`, {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({ workspaceId }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Paused wake sent.');
+                }}
+                onDismissHeldDelivery={async (id) => {
+                  await apiFetch(`/v1/events/deliveries/${id}/dismiss`, {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({ workspaceId }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Paused wake skipped.');
+                }}
+                onSendOverseerBroadcast={async (input) => {
+                  await apiFetch('/v1/events/overseer', {
+                    method: 'POST',
+                    token,
+                    body: JSON.stringify({
+                      workspaceId,
+                      topic: input.topic,
+                      summary: input.summary,
+                      message: input.message,
+                      priority: input.priority,
+                      targetAgentId: input.targetAgentId,
+                      ...(input.threadId ? { threadId: input.threadId } : {}),
+                    }),
+                  });
+                  await refreshAll(token, workspaceId);
+                  setBanner('Message sent to your AI agents.');
+                }}
               />
             )}
 

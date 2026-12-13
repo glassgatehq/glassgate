@@ -118,7 +118,7 @@ function isWriteAction(ctx: PolicyEvaluationContext): boolean {
 }
 
 function isMutatingUnderReadOnly(ctx: PolicyEvaluationContext): boolean {
-  return isWriteAction(ctx) || ctx.action === 'memory.propose';
+  return isWriteAction(ctx) || ctx.action === 'memory.propose' || ctx.action === 'bus.publish';
 }
 
 /**

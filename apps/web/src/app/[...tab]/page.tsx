@@ -6,6 +6,8 @@ import { resolveTabTitle } from '../../lib/page-title';
 const FLAT_ROUTE_TABS = new Set([
   'overview',
   'agents',
+  'events',
+  'handoffs',
   'connections',
   'profiles',
   'firewall',

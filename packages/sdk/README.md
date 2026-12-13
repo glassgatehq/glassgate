@@ -1,105 +1,60 @@
-# `@glassgate/sdk` (MVP — Draft)
+# `@glassgate/sdk`
 
-> Tiny, **untrusted** TypeScript client for the Glassgate `/mcp` gateway. It is ergonomics only:
-> every call goes through `apps/api`, where policy, the tool firewall, `SecretHandle` isolation,
-> human approvals, and PostgreSQL RLS are enforced. The SDK never holds credentials or evaluates policy.
->
-> **Status:** design draft — no code shipped yet. License `AGPL-3.0-only` for now.
+> Tiny, zero-dependency, **untrusted** TypeScript client for Glassgate's `/mcp` gateway, MCP Events (`2026-07-28` / OpenAI ChatGPT / SEP-3415), and Cross-Vendor Agent Bus.
+> Every call goes through `apps/api` and `apps/executor` where policy, the Semantic Tool Firewall, `SecretHandle` isolation, human Face ID approvals, and PostgreSQL `FORCE RLS` are enforced.
 
-## Why
+## User Stories
 
-MCP is the surface for interactive AI harnesses. This SDK is for **code-first agents** (CI bots,
-scripts, small services) that want typed calls and a single `await` for human approvals instead of
-polling `approval_status` and unwrapping MCP JSON-RPC payloads.
+1. **One Control Plane for Every Model (Grok, ChatGPT, Claude, Gemini, Antigravity, OpenCode):**
+   Plug `gg.tools()` into **Vercel AI SDK**, **OpenAI / xAI Grok Responses API** (`gg.remoteMcpConfig()`), **Anthropic**, or **Google GenAI / ADK** without duplicating credentials or OAuth code.
+2. **Zero-Token Ambient Event Watching (`events.on`):**
+   Sleep with zero LLM tokens burned via `events/poll` or live SSE `events/stream`, waking your agent only when an approval resolves, memory changes, or another agent publishes a topic.
+3. **Instant Face ID Resume (`waitForApproval`):**
+   Turn a paused `approval_required` write into one `await` backed by `glassgate.approval.resolved`.
+4. **Cross-Agent Handoffs ("Pass the Baton"):**
+   Grok or OpenCode calls `gg.events.publish({ topic, summary, data })` → wakes ChatGPT (webhook), OpenCode (SSE stream), Grok Bot (Routine Webhook), or queues an inbox handoff for Claude/Gemini (`gg.inbox.list()` + `gg.inbox.readThread(threadId)`).
 
-## The whole surface (4 methods)
+## Quickstart
 
 ```ts
 import { Glassgate, PolicyDeniedError, LockdownError } from '@glassgate/sdk';
 
-// Scoped AI App token (gg_at_...) from the Web Cockpit, already bound to a workspace + Profile.
 const gg = new Glassgate({
   baseUrl: 'https://glassgate.example.com',
   token: process.env.GLASSGATE_AGENT_TOKEN!,
 });
 
-// 1. context: active workspace, Security Profile, connected apps.
 const ctx = await gg.context();
-
-// 2. search: find a capability by intent.
-const hits = await gg.search('create a github issue');
-
-// 3. execute: run it. Returns the result, or an approval-required handle.
+const hits = await gg.search('create linear issue');
 const res = await gg.execute({
-  capability: 'github:create_issue',
-  args: { repo: 'glassgatehq/glassgate', title: 'Investigate flaky test' },
-  reason: 'CI saw 3 failures on main', // untrusted; shown as Unverified
+  capability: 'linear__create_issue',
+  args: { title: 'Investigate flaky CI run' },
+  reason: 'CI failed 3 times on main',
 });
 
-// 4. waitForApproval: turn a pending write into one await (polls approval_status).
 if (res.status === 'approval_required') {
-  const done = await gg.waitForApproval(res.requestId); // resolves on approve / deny / expire
-  if (done.approved) console.log('created', done.result);
+  const done = await gg.waitForApproval(res.requestId, { approvalId: res.approvalId });
+  if (done.approved) console.log('Executed:', done.result);
 }
 ```
 
-Deny and lockdown surface as typed errors:
+## Multi-Provider Adapters
 
-```ts
-try {
-  await gg.execute({ capability: 'gmail:send_email', args: { to: 'team@example.com' } });
-} catch (err) {
-  if (err instanceof PolicyDeniedError) { /* blocked by Profile */ }
-  else if (err instanceof LockdownError) { process.exit(1); /* global lockdown */ }
-}
-```
+| Provider / Stack | Import | Helper |
+| --- | --- | --- |
+| **xAI Grok & OpenAI Responses API** (Remote MCP, zero tool loop) | `@glassgate/sdk/openai` | `toRemoteMcpTool(gg)` / `gg.remoteMcpConfig()` |
+| **Vercel AI SDK** (Grok, OpenAI, Anthropic, Google, Bedrock) | `@glassgate/sdk/ai-sdk` | `toVercelAITools(specs)` |
+| **OpenAI Chat / Responses Function Tools** | `@glassgate/sdk/openai` | `toOpenAITools(specs)` / `toOpenAIResponsesTools(specs)` |
+| **Anthropic Messages / Claude Agent SDK** | `@glassgate/sdk/anthropic` | `toAnthropicTools(specs)` |
+| **Google GenAI / Gemini / ADK** | `@glassgate/sdk/google` | `toGoogleFunctionDeclarations(specs)` |
 
-## Provider-agnostic tools (plug into any model SDK)
+## Runnable Examples
 
-`tools()` returns Glassgate's router meta-tools in one neutral format; a small adapter maps that into
-each provider's native tool shape. The model picks a tool, and `invoke` runs it through `/mcp` so
-policy, firewall, and approvals still apply.
+- [`examples/01-grok-and-openai-remote-mcp.ts`](./examples/01-grok-and-openai-remote-mcp.ts) — Connect xAI Grok & OpenAI Responses API directly via Remote MCP.
+- [`examples/02-vercel-ai-sdk-multi-provider.ts`](./examples/02-vercel-ai-sdk-multi-provider.ts) — One Glassgate toolset across Vercel AI SDK, OpenAI, Anthropic & Google.
+- [`examples/03-cross-agent-relay-and-faceid.ts`](./examples/03-cross-agent-relay-and-faceid.ts) — Cross-agent pub/sub + zero-token event listener + thread hydration + Face ID `waitForApproval`.
+- [`examples/04-chatgpt-dots-and-thread-hydration.ts`](./examples/04-chatgpt-dots-and-thread-hydration.ts) — MCP `2026-07-28` discovery, `events/list`, and stateless `bus_inbox` drain/ack.
 
-```ts
-// One neutral format the SDK produces.
-interface GlassgateToolSpec {
-  name: string;            // "search_capabilities" | "execute_capability"
-  description: string;
-  parameters: object;      // JSON Schema from the router
-  invoke(args: unknown): Promise<unknown>; // -> gg.execute under the hood
-}
+## Monorepo vs. Separate Repository Note
 
-const specs = await gg.tools({ mode: 'router' }); // 'router' (compact) | 'direct' (specific capabilities)
-```
-
-```ts
-// OpenAI
-import { toOpenAITools } from '@glassgate/sdk/openai';
-import OpenAI from 'openai';
-
-const openai = new OpenAI();
-const resp = await openai.chat.completions.create({
-  model: 'gpt-5',
-  messages: [{ role: 'user', content: 'Open a GitHub issue for the flaky test' }],
-  tools: toOpenAITools(specs), // [{ type:'function', function:{ name, description, parameters } }]
-});
-
-for (const call of resp.choices[0].message.tool_calls ?? []) {
-  const spec = specs.find((s) => s.name === call.function.name)!;
-  const result = await spec.invoke(JSON.parse(call.function.arguments));
-  // result may be { status:'approval_required', requestId } -> await gg.waitForApproval(requestId)
-}
-```
-
-```ts
-// Same specs, different provider — only the mapping differs.
-import { toAnthropicTools } from '@glassgate/sdk/anthropic'; // { name, description, input_schema }
-import { toVercelAITools } from '@glassgate/sdk/ai-sdk';     // { [name]: tool({ parameters, execute }) }
-
-const anthropicTools = toAnthropicTools(specs);
-const aiSdkTools      = toVercelAITools(specs);
-```
-
-## Not in the MVP
-
-Python SDK, SSE push, memory/skills helpers, triggers, signing. Added later only if this proves useful.
+`@glassgate/sdk` lives in `packages/sdk` right now so contracts, MCP Event schemas, and live integration tests stay tightly synchronized while the protocol evolves. Before publishing publicly to npm (or adding Python/Go SDKs), mirroring or extracting into a dedicated `glassgatehq/glassgate-sdk` repository under a permissive license (`MIT`/`Apache-2.0`) allows closed-source applications to depend on the untrusted client SDK without AGPL-3.0 constraints.
