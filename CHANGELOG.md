@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **MCP Events, Handoffs UI & `@glassgate/sdk` (Beta) (`@glassgate/contracts`, `@glassgate/database`, `@glassgate/integrations`, `@glassgate/sdk`, `apps/api`, `apps/executor`, `apps/worker`, `apps/web`):**
+  - Added dual-era MCP Events support (`2025-11-25` `initialize` + `2026-07-28` `server/discover`) across `events/list`, `events/subscribe`, `events/unsubscribe`, `events/poll`, and `events/stream` SSE push with strict header/version validation (`-32020`, `-32022`), Standard Webhooks dual-key rotation signing, DNS-pinned SSRF-guarded outbound delivery, and clock-driven replay deduplication.
+  - Added additive PostgreSQL migration `0033_mcp_events_and_agent_bus.sql` (`FORCE ROW LEVEL SECURITY` on all 6 tables, strict `glassgate_executor`-only ACL isolation for `mcp_event_subscription_secrets`, and column-scoped compound `ON DELETE SET NULL` foreign keys).
+  - Added cross-vendor agent handoff tools (`bus_publish` with idempotency `once` key, server-side hop chains & anti-delimiter-spoof sanitization, `bus_inbox` with `0–45s` same-turn long-poll & duplicate webhook suppression, `bus_ack`, `bus_agents`, and `glassgate://bus/threads/{threadId}` hydration), zero-leak opaque wake mode, per-target turn-cap pausing (`held` deliveries with human `Send now` / `Skip`), and Grok Bot Routine wake targets.
+  - Added the **Handoffs (Beta)** view in the Web Cockpit (`/events`, `/handoffs`) with live connected-agent status, grouped two-pane handoff conversations with inline human reply, auto-wake management, paused-delivery controls, and copyable quick-start prompts.
+  - Added draft TypeScript client library `@glassgate/sdk` (`packages/sdk`) with multi-provider adapters (`openai`, `anthropic`, `ai-sdk`, `google`) and runnable examples.
+
+### Upgrade Notes
+- **Forward-only database migration (`0033_mcp_events_and_agent_bus.sql`):** Strictly additive; existing workspaces, MCP clients, and self-hosted `.env` files continue working without modification.
+
 ## [macos-0.3.1] - 2026-12-12
 
 ### Fixed

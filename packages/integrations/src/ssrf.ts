@@ -29,6 +29,7 @@ function isBlockedIpv4(ip: string): boolean {
     inRange('172.16.0.0', 12) ||
     inRange('192.0.0.0', 24) ||
     inRange('192.0.2.0', 24) ||
+    inRange('192.88.99.0', 24) ||
     inRange('192.168.0.0', 16) ||
     inRange('198.18.0.0', 15) ||
     inRange('198.51.100.0', 24) ||
@@ -112,14 +113,14 @@ export function isBlockedIp(rawIp: string): boolean {
     if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
     // 100::/64 (RFC 6666 discard-only)
     if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
-    // 2001::/32 (Teredo tunneling)
-    if (g0 === 0x2001 && g1 === 0x0000) return true;
-    // 2001:2::/48 (RFC 5180 benchmarking)
-    if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return true;
+    // 2001::/23 (RFC 2928 / IETF protocol assignments; includes Teredo 2001::/32 & 2001:2::/48)
+    if (g0 === 0x2001 && (g1 & 0xfe00) === 0x0000) return true;
     // 2001:db8::/32 (RFC 3849 documentation)
     if (g0 === 0x2001 && g1 === 0x0db8) return true;
     // 2002::/16 (RFC 3056 / RFC 7526 deprecated 6to4 IPv4-embedding)
     if (g0 === 0x2002) return true;
+    // 3fff::/20 (RFC 9637 documentation)
+    if (g0 === 0x3fff && (g1 & 0xf000) === 0x0000) return true;
     // fc00::/7 (Unique Local Address)
     if ((g0 & 0xfe00) === 0xfc00) return true;
     // fe80::/10 (Link-Local)
@@ -150,6 +151,9 @@ export async function validateOutboundUrl(
   }
   if (url.username || url.password) {
     throw new SsrfBlockedError('URL credentials are not allowed');
+  }
+  if (url.hash) {
+    throw new SsrfBlockedError('URL fragments are not allowed');
   }
 
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();

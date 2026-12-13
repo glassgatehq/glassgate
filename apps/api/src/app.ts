@@ -15,6 +15,9 @@ import { registerConnectionOAuthRoutes } from './routes/connection-oauth-routes.
 import { registerFirewallRoutes } from './routes/firewall-routes.js';
 import { registerBackupRoutes } from './routes/backup-routes.js';
 import { registerPushSettingsRoutes } from './routes/push-settings-routes.js';
+import { registerEventsRoutes } from './routes/events-routes.js';
+import { closeAllActiveMcpEventStreams } from './routes/mcp-events-rpc.js';
+import { closeAllActiveInboxWaiters } from './event-bus.js';
 import { registerBrandAssetRoutes } from './brand-assets.js';
 import { FirewallService } from './firewall-service.js';
 import { buildOpenApiDocument, getGlassgateBuildInfo } from '@glassgate/contracts';
@@ -51,6 +54,10 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
         '*.relayBearerToken',
         '*.relayPrivateKeyPem',
         '*.password',
+        '*.secret',
+        '*.bearerToken',
+        'req.body.secret',
+        'req.body.params.delivery.secret',
       ],
     },
   });
@@ -121,7 +128,17 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
         cb(null, {
           origin: true,
           methods: ['GET', 'HEAD', 'POST', 'DELETE', 'OPTIONS'],
-          exposedHeaders: ['Mcp-Session-Id', 'WWW-Authenticate'],
+          allowedHeaders: [
+            'Content-Type',
+            'Authorization',
+            'Accept',
+            'Mcp-Session-Id',
+            'MCP-Protocol-Version',
+            'Mcp-Method',
+            'Mcp-Name',
+            'X-Glassgate-Tool-Mode',
+          ],
+          exposedHeaders: ['Mcp-Session-Id', 'WWW-Authenticate', 'MCP-Protocol-Version'],
           credentials: false,
         });
         return;
@@ -338,6 +355,8 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
   });
 
   app.addHook('onClose', async () => {
+    closeAllActiveMcpEventStreams();
+    closeAllActiveInboxWaiters();
     await telemetry.shutdown();
   });
 
@@ -349,6 +368,7 @@ export async function buildApp(overrides: Partial<ApiConfig> & { pool?: Pool } =
   registerFirewallRoutes(app, pool, firewallService, telemetry);
   registerBackupRoutes(app, pool, telemetry, config);
   registerPushSettingsRoutes(app, pool, config, telemetry);
+  registerEventsRoutes(app, pool, config);
   registerBrandAssetRoutes(app);
 
   return { app, pool, config, firewallService, telemetry };

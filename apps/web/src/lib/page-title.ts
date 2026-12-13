@@ -8,6 +8,7 @@ export const TAB_TITLES: Record<NavTab, string> = {
   profiles: 'Profiles',
   firewall: 'Firewall',
   agents: 'AI Agents',
+  events: 'Handoffs',
   memory: 'Memory',
   skills: 'Skills',
   approvals: 'Approvals',
@@ -21,6 +22,7 @@ export const TAB_TITLES: Record<NavTab, string> = {
 export function resolveTabTitle(tab?: string | null): string {
   if (!tab) return TAB_TITLES.overview;
   if (tab === 'privacy') return TAB_TITLES.activity;
+  if (tab === 'handoffs') return TAB_TITLES.events;
   return TAB_TITLES[tab as NavTab] ?? TAB_TITLES.overview;
 }
 

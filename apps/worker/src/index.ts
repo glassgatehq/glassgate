@@ -5,7 +5,7 @@ import path from 'node:path';
 import { importPKCS8, SignJWT } from 'jose';
 import type { Pool } from 'pg';
 import pino from 'pino';
-import { createPgPool } from '@glassgate/database';
+import { createPgPool, withWorkspaceTransaction } from '@glassgate/database';
 import {
   renewPushRelayCertificate,
   resolveEffectivePushConfig,
@@ -434,8 +434,45 @@ export async function runWorkerSweep(
        AND expires_at <= now()`,
   );
 
-  // 2. Purge retention-expired activity receipts
+  // 2. Purge retention-expired activity receipts & MCP event/bus expiry sweeps
   const purged = await pool.query('DELETE FROM access_receipts WHERE retain_until <= now()');
+
+  // Sweep expired MCP event subscriptions, callback verification caches, expired bus events & old deliveries (strictly per workspace with FORCE RLS)
+  try {
+    const wsRows = await pool.query<{ id: string }>('SELECT id FROM workspaces');
+    for (const ws of wsRows.rows) {
+      await withWorkspaceTransaction(
+        pool,
+        ws.id,
+        async (client) => {
+          await client.query(
+            `UPDATE mcp_event_subscriptions
+             SET status = 'expired', updated_at = now()
+             WHERE workspace_id = $1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= now()`,
+            [ws.id],
+          );
+          await client.query(
+            'DELETE FROM mcp_event_callback_verifications WHERE workspace_id = $1 AND verified_until <= now()',
+            [ws.id],
+          );
+          await client.query(
+            'DELETE FROM agent_bus_events WHERE workspace_id = $1 AND expires_at <= now()',
+            [ws.id],
+          );
+          await client.query(
+            `DELETE FROM mcp_event_deliveries
+             WHERE workspace_id = $1
+               AND status IN ('delivered', 'abandoned', 'blocked')
+               AND updated_at <= now() - interval '7 days'`,
+            [ws.id],
+          );
+        },
+        { role: 'glassgate_worker' },
+      );
+    }
+  } catch {
+    // non-fatal when migration 0033 is not yet applied
+  }
 
   // 3. Process queued jobs using FOR UPDATE SKIP LOCKED
   let processedJobs = 0;

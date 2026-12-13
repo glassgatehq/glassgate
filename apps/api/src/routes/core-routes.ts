@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { fetchExecutor } from '../executor-client.js';
+import { publishBusEvent } from '../event-bus.js';
 import { readApiPushSettings } from './push-settings-routes.js';
 import {
   ApprovalChallengeRequestSchema,
@@ -535,6 +536,53 @@ export function registerCoreRoutes(
   allowedOrigins?: ReadonlySet<string>,
 ) {
   const sseAllowedOrigins = allowedOrigins ?? new Set<string>([config.webOrigin]);
+
+  async function emitApprovalResolvedBusEvent(
+    workspaceId: string,
+    approvalId: string,
+    status: 'approved' | 'denied' | 'expired',
+    grantMode?: string,
+  ): Promise<void> {
+    try {
+      const meta = await withWorkspaceTransaction(
+        pool,
+        workspaceId,
+        async (client) => {
+          const r = await client.query<{
+            invocation_id: string | null;
+            subject_id: string | null;
+            action: string | null;
+          }>(
+            'SELECT invocation_id, subject_id, action FROM approvals WHERE id = $1 AND workspace_id = $2',
+            [approvalId, workspaceId],
+          );
+          return r.rows[0] ?? null;
+        },
+        { role: 'glassgate_app' },
+      );
+      await publishBusEvent(pool, {
+        workspaceId,
+        eventName: 'glassgate.approval.resolved',
+        targetAgentId: meta?.subject_id ?? null,
+        data: {
+          approvalId,
+          ...(meta?.invocation_id ? { invocationId: meta.invocation_id } : {}),
+          ...(meta?.subject_id ? { agentId: meta.subject_id } : {}),
+          status,
+          ...(grantMode ? { grantMode } : {}),
+          ...(meta?.action ? { action: meta.action } : {}),
+        },
+        executorConfig: {
+          executorUrl: config.executorUrl,
+          executorAuthToken: config.executorAuthToken,
+          allowLocalMcp: config.allowLocalMcp,
+        },
+      });
+    } catch {
+      // non-fatal best-effort bus notification
+    }
+  }
+
   // Workspaces
   app.get('/v1/workspaces', async (req, reply) => {
     const human = await requireHuman(pool, req, reply);
@@ -4181,6 +4229,7 @@ export function registerCoreRoutes(
           grant_mode: res.grantMode,
           auth_method: 'device_proof',
         });
+        void emitApprovalResolvedBusEvent(body.workspaceId, approvalId, 'approved', res.grantMode);
         return { ...res, execution };
       }
 
@@ -4335,6 +4384,7 @@ export function registerCoreRoutes(
         grant_mode: res.grantMode,
         auth_method: 'session_step_up',
       });
+      void emitApprovalResolvedBusEvent(body.workspaceId, approvalId, 'approved', res.grantMode);
       return { ...res, execution };
     } catch (err) {
       if (err instanceof ApprovalError) {
@@ -4439,6 +4489,7 @@ export function registerCoreRoutes(
         { role: 'glassgate_app' },
       ).catch(() => {});
       telemetry.capture('approval_decided', { decision: 'denied' });
+      void emitApprovalResolvedBusEvent(workspaceId, approvalId, 'denied');
       return res;
     } catch (err) {
       if (err instanceof ApprovalError) {

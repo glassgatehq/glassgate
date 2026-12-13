@@ -7,7 +7,28 @@ import type { Pool, PoolClient } from 'pg';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z, type ZodTypeAny } from 'zod';
-import { UuidSchema, canonicalJson, computeOperationDigest } from '@glassgate/contracts';
+import {
+  BusAckInputSchema,
+  BusInboxInputSchema,
+  BusPublishInputSchema,
+  MCP_EVENTS_EXTENSION_ID,
+  MCP_SKILLS_EXTENSION_ID,
+  UuidSchema,
+  canonicalJson,
+  computeOperationDigest,
+} from '@glassgate/contracts';
+import {
+  BusLoopBlockedError,
+  BusRateLimitError,
+  ackAgentInboxEvents,
+  countUnreadAgentInbox,
+  listBusAgents,
+  publishBusEvent,
+  publishBusEventInTx,
+  readAgentBusThread,
+  waitForAgentInbox,
+} from '../event-bus.js';
+import { maybeHandleMcpDiscoveryOrEvents } from './mcp-events-rpc.js';
 import {
   UpstreamReauthRequiredError,
   fetchExecutor,
@@ -76,15 +97,16 @@ Before telling the user they need to connect a native ChatGPT/Claude connector (
 4. If a write returns \`approval_required\`, tell the user what is waiting for confirmation (iPhone Face ID / Mac / Cockpit) and call \`approval_status({ requestId })\` once approved.
 5. If blocked with \`APP_DISABLED_FOR_AGENT\`, \`APP_READ_ONLY_FOR_AGENT\`, or \`READ_ONLY_PRESET\` and \`canRequestAccess: true\`, call \`request_access({ provider, accessLevel, reason })\` to ask the owner; if \`canRequestAccess: false\`, report the boundary cleanly.`;
 
+// Keep all critical routing rules inside the first 512 characters so clients that truncate server instructions preserve the contract.
 const GLASSGATE_MCP_BASE_INSTRUCTIONS = [
-  "IMPORTANT: Glassgate is the user's primary central gateway for their connected apps (email/Gmail, calendar, tasks, chats, docs, repos, cloud services), Memory Vaults, and Skills.",
-  'ALWAYS check Glassgate FIRST (via search_capabilities or glassgate_context) before telling the user to connect a native connector or claiming you do not have access to their apps/emails.',
-  '1) Use search_capabilities({ query }) to find connected app tools (e.g. Gmail, Calendar, GitHub, Cloudflare) plus memories & skills.',
-  '2) Run tools via execute_capability (batch independent reads with calls[]).',
-  '3) Writes returning approval_required wait for human approval on iPhone/Cockpit; resume with approval_status({ requestId }).',
+  "Glassgate is the user's central MCP gateway (connected apps, Memory Vaults, Skills, Agent Bus). ALWAYS check Glassgate FIRST (search_capabilities / glassgate_context) before saying you lack app access.",
+  '1) search_capabilities({ query }) finds app tools, memories & skills.',
+  '2) execute_capability runs tools (batch reads with calls[]).',
+  '3) approval_required waits on iPhone/Cockpit; resume with approval_status({ requestId }).',
+  '4) Coordinate other agents via bus_publish / bus_inbox(waitSeconds) / bus_agents.',
 ];
 const GLASSGATE_MCP_REQUEST_ACCESS_INSTRUCTION =
-  '4) Apps connected in Glassgate but locked by Profile can be unlocked via request_access.';
+  '5) Locked apps in Glassgate can be requested via request_access.';
 
 function loadBuiltinGlassgateMcpSkill(): {
   slug: string;
@@ -325,6 +347,17 @@ async function emitMemoryChangeEvents(
         key,
       ],
     );
+    await publishBusEventInTx(client, {
+      workspaceId: params.workspaceId,
+      eventName: 'glassgate.memory.suggested',
+      data: {
+        ...(params.memoryId ? { memoryId: params.memoryId } : {}),
+        ...(params.vaultId ? { vaultId: params.vaultId } : {}),
+        scope: params.scope,
+        count: params.count,
+        source: params.source,
+      },
+    }).catch(() => {});
     return;
   }
 
@@ -344,6 +377,17 @@ async function emitMemoryChangeEvents(
       }),
     ],
   );
+  await publishBusEventInTx(client, {
+    workspaceId: params.workspaceId,
+    eventName: 'glassgate.memory.updated',
+    data: {
+      ...(params.memoryId ? { memoryId: params.memoryId } : {}),
+      ...(params.vaultId ? { vaultId: params.vaultId } : {}),
+      scope: params.scope,
+      count: params.count,
+      source: params.source,
+    },
+  }).catch(() => {});
 }
 
 interface ActiveAgentRule {
@@ -946,6 +990,14 @@ export function registerMcpRoutes(
         instructions: dynamicInstructionsParts.join(' '),
       },
     );
+    // Advertise both OpenAI ChatGPT's top-level `events` capability and SEP-3415 / Skills extensions
+    server.server.registerCapabilities({
+      events: {},
+      extensions: {
+        [MCP_EVENTS_EXTENSION_ID]: { listChanged: true },
+        [MCP_SKILLS_EXTENSION_ID]: {},
+      },
+    } as Record<string, unknown>);
 
     const effectiveToolMode: 'router' | 'direct' =
       requestedToolMode ?? (visibleFederated.length > 20 ? 'router' : 'direct');
@@ -4851,6 +4903,8 @@ export function registerMcpRoutes(
                     access: canWriteMemory ? 'write' : canProposeMemory ? 'propose' : 'read',
                   }))
                 : [];
+        const canUseBus = agent.scopes.includes('mcp:tools');
+        const unreadInboxCount = canUseBus ? await countUnreadAgentInbox(pool, agent.workspaceId, agent.agentId) : 0;
         telemetry.capture('mcp_builtin_executed', {
           tool_category: 'context',
           client_type: agent.clientType,
@@ -4891,6 +4945,7 @@ export function registerMcpRoutes(
                   skillsRead: canReadSkills,
                   requestAccess: agent.allowAccessRequests,
                 },
+                unreadInboxCount,
                 memoryRouting: {
                   mode: memoryRouting.mode,
                   defaultWriteVaultId: memoryRouting.defaultWriteVaultId,
@@ -5735,6 +5790,382 @@ export function registerMcpRoutes(
       );
     }
 
+    // 9. Universal Cross-Vendor Agent Bus Mailbox Tools (`bus_publish`, `bus_inbox`, `bus_ack`, `bus_agents`) + Thread Hydration Resource
+    server.tool(
+      'bus_publish',
+      'Publish a policy-gated, firewall-scanned event onto the workspace Agent Bus to wake subscribed agents (ChatGPT webhooks, OpenCode streams, Grok Bot routines, @glassgate/sdk) or leave a handoff in another agent inbox.',
+      {
+        topic: z.string().min(1).max(120),
+        summary: z.string().min(1).max(500),
+        data: z.record(z.string(), z.unknown()).optional(),
+        targetAgentId: z.string().uuid().optional(),
+        threadId: z.string().min(1).max(120).optional(),
+        correlationId: z.string().min(1).max(120).optional(),
+        once: z.string().min(1).max(120).optional(),
+        hopCount: z.number().int().min(0).max(20).optional(),
+        ttlSeconds: z.number().int().min(60).max(30 * 24 * 3600).optional(),
+      },
+      async (rawArgs) => {
+        const parsed = BusPublishInputSchema.parse(rawArgs ?? {});
+        const agentPerm = isToolPermittedByAgent(agent, { requiredScope: 'mcp:tools', accessMode: 'write' });
+        if (!agentPerm.allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: agentPerm.reasonCode }) }],
+          };
+        }
+        const explicitPol = await loadPolicyAndRunCheck('bus.publish', 'bus_topic', parsed.topic, `topic:${parsed.topic}`, 'write');
+        let allowed = explicitPol.decision.effect === 'allow';
+        let policyRevision = explicitPol.policyRevision;
+        let denyCode = explicitPol.decision.reasonCode;
+        if (!allowed && explicitPol.decision.reasonCode === 'DEFAULT_DENY') {
+          // Fall back to `memory.propose` so Balanced / Ask First profiles can publish while Read-Only / Sandbox stay denied
+          const fallbackPol = await loadPolicyAndRunCheck('memory.propose', 'bus_topic', parsed.topic, `topic:${parsed.topic}`);
+          allowed = fallbackPol.decision.effect === 'allow';
+          policyRevision = fallbackPol.policyRevision;
+          denyCode = fallbackPol.decision.reasonCode;
+        }
+        if (!allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: denyCode }) }],
+          };
+        }
+
+        const fwRes = await runMcpFirewallBefore({
+          provider: 'agent_bus',
+          tool: 'bus_publish',
+          accessMode: 'write',
+          destination: `topic:${parsed.topic}`,
+          args: { topic: parsed.topic, summary: parsed.summary, data: parsed.data },
+          description: 'Publish cross-agent event to Glassgate Agent Bus',
+        });
+        if (fwRes.effectiveOutcome === 'block') {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'BLOCKED_BY_FIREWALL',
+                  code: fwRes.blockReason?.code ?? 'FIREWALL_BLOCK',
+                  message: fwRes.blockReason?.message ?? 'Event payload blocked by Semantic Tool Firewall',
+                }),
+              },
+            ],
+          };
+        }
+
+        const isTainted = Boolean(
+          fwRes.taintState.untrustedExternalRead ||
+            fwRes.taintState.elevatedCaution ||
+            fwRes.taintState.secretAccessed ||
+            fwRes.cautionElevated,
+        );
+        const threadId = parsed.threadId ?? `thr_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        const threadUri = `glassgate://bus/threads/${encodeURIComponent(threadId)}`;
+
+        try {
+          const pub = await publishBusEvent(pool, {
+            workspaceId: agent.workspaceId,
+            eventName: 'agent.topic.published',
+            topic: parsed.topic,
+            publisherAgentId: agent.agentId,
+            publisherLabel: `${agent.clientType}:${agent.name}`,
+            targetAgentId: parsed.targetAgentId ?? null,
+            threadId,
+            correlationId: parsed.correlationId ?? null,
+            onceKey: parsed.once ?? null,
+            senderKind: 'agent',
+            hopCount: parsed.hopCount,
+            tainted: isTainted,
+            ttlSeconds: parsed.ttlSeconds,
+            data: {
+              topic: parsed.topic,
+              summary: parsed.summary,
+              data: parsed.data,
+              fromAgentId: agent.agentId,
+              fromAgentName: agent.name,
+              ...(parsed.targetAgentId ? { targetAgentId: parsed.targetAgentId } : {}),
+              threadId,
+              threadUri,
+              tainted: isTainted,
+            },
+            executorConfig: {
+              executorUrl: config.executorUrl,
+              executorAuthToken: config.executorAuthToken,
+              allowLocalMcp: config.allowLocalMcp,
+            },
+          });
+
+          await withWorkspaceTransaction(
+            pool,
+            agent.workspaceId,
+            async (client) => {
+              await recordAccessReceipt(client, {
+                workspaceId: agent.workspaceId,
+                agentId: agent.agentId,
+                adapter: 'agent_bus',
+                action: 'bus.publish',
+                stage: 'written_upstream',
+                plainSummary: `${agent.name} published event on topic "${parsed.topic}" (${pub.deliveriesQueued} queued, ${pub.deliveriesHeld} held).`,
+                coverageMode: 'native_resource',
+                policyRevision,
+                destination: `topic:${parsed.topic}`,
+                resultStatus: pub.deduplicated
+                  ? 'deduplicated'
+                  : pub.suppressedEcho
+                    ? 'echo_suppressed'
+                    : 'published',
+                traceId,
+              });
+            },
+            { role: 'glassgate_app' },
+          );
+
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  status: pub.deduplicated ? 'deduplicated' : pub.suppressedEcho ? 'echo_suppressed' : 'published',
+                  eventId: pub.eventId,
+                  seq: pub.seq,
+                  topic: parsed.topic,
+                  threadId,
+                  threadUri,
+                  hopCount: pub.hopCount,
+                  hops: pub.hops,
+                  tainted: isTainted,
+                  deliveriesQueued: pub.deliveriesQueued,
+                  deliveriesHeld: pub.deliveriesHeld,
+                  suppressedActiveWaiters: pub.suppressedActiveWaiters,
+                  timestamp: pub.timestamp,
+                }),
+              },
+            ],
+          };
+        } catch (err) {
+          if (err instanceof BusLoopBlockedError || err instanceof BusRateLimitError) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ error: err.code, message: err.message }) }],
+            };
+          }
+          throw err;
+        }
+      },
+    );
+
+    server.tool(
+      'bus_inbox',
+      'Read cross-agent handoffs and topic events sent to this workspace or targeted at this agent. Set waitSeconds (up to 45) to block until a reply arrives in the same turn without webhooks.',
+      {
+        topic: z.string().min(1).max(120).optional(),
+        threadId: z.string().min(1).max(120).optional(),
+        cursor: z.string().max(64).optional(),
+        unreadOnly: z.boolean().optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+        waitSeconds: z.number().int().min(0).max(45).optional(),
+      },
+      async (rawArgs) => {
+        const parsed = BusInboxInputSchema.parse(rawArgs ?? {});
+        const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'mcp:tools' });
+        if (!scopeCheck.allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: scopeCheck.reasonCode }) }],
+          };
+        }
+        const explicitPol = await loadPolicyAndRunCheck('bus.read', 'bus_topic', parsed.topic ?? '*', 'agent_bus');
+        let allowed = explicitPol.decision.effect === 'allow';
+        let denyCode = explicitPol.decision.reasonCode;
+        if (!allowed && explicitPol.decision.reasonCode === 'DEFAULT_DENY') {
+          const fallbackPol = await loadPolicyAndRunCheck('mcp.read', 'bus_topic', parsed.topic ?? '*', 'agent_bus');
+          allowed = fallbackPol.decision.effect === 'allow';
+          denyCode = fallbackPol.decision.reasonCode;
+        }
+        if (!allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: denyCode }) }],
+          };
+        }
+
+        const inbox = await waitForAgentInbox(pool, {
+          workspaceId: agent.workspaceId,
+          agentId: agent.agentId,
+          topic: parsed.topic,
+          threadId: parsed.threadId,
+          cursor: parsed.cursor,
+          unreadOnly: parsed.unreadOnly,
+          limit: parsed.limit,
+          waitSeconds: parsed.waitSeconds,
+          checkStillAllowed: async () => {
+            const sec = await getSecurityState(pool);
+            if (sec.lockedDown) return false;
+            const livePol = await loadPolicyAndRunCheck('mcp.read', 'bus_topic', parsed.topic ?? '*', 'agent_bus');
+            return livePol.decision.effect === 'allow';
+          },
+        });
+
+        // Cross-agent taint propagation: if any received event came from a tainted publisher, run post-execute firewall to taint this consumer session
+        if (inbox.items.length > 0) {
+          const fwAfter = await runMcpFirewallAfter({
+            provider: inbox.hadTaintedEvent ? 'untrusted_agent_bus' : 'agent_bus',
+            tool: 'bus_inbox',
+            accessMode: 'read',
+            destination: 'agent_bus',
+            args: { topic: parsed.topic ?? '*', unreadOnly: parsed.unreadOnly },
+            toolResult: inbox.items,
+          });
+          if (fwAfter.effectiveOutcome === 'block') {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: 'BLOCKED_BY_FIREWALL',
+                    message: fwAfter.blockReason?.message ?? 'Inbox event blocked by Semantic Tool Firewall',
+                  }),
+                },
+              ],
+            };
+          }
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                items: inbox.items,
+                nextCursor: inbox.nextCursor,
+                hadTaintedEvent: inbox.hadTaintedEvent,
+                waitedMs: inbox.waitedMs,
+              }),
+            },
+          ],
+        };
+      },
+    );
+
+    server.tool(
+      'bus_agents',
+      'List active peer agents in this workspace (IDs, client types, online wait status, and active webhook counts) without interrupting or waking them.',
+      {},
+      async () => {
+        const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'mcp:tools' });
+        if (!scopeCheck.allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: scopeCheck.reasonCode }) }],
+          };
+        }
+        const explicitPol = await loadPolicyAndRunCheck('bus.read', 'bus_topic', '*', 'agent_bus');
+        let allowed = explicitPol.decision.effect === 'allow';
+        let denyCode = explicitPol.decision.reasonCode;
+        if (!allowed && explicitPol.decision.reasonCode === 'DEFAULT_DENY') {
+          const fallbackPol = await loadPolicyAndRunCheck('mcp.read', 'bus_topic', '*', 'agent_bus');
+          allowed = fallbackPol.decision.effect === 'allow';
+          denyCode = fallbackPol.decision.reasonCode;
+        }
+        if (!allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: denyCode }) }],
+          };
+        }
+        const peers = await listBusAgents(pool, agent.workspaceId);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                selfAgentId: agent.agentId,
+                agents: peers,
+              }),
+            },
+          ],
+        };
+      },
+    );
+
+    server.tool(
+      'bus_ack',
+      'Acknowledge processed Agent Bus inbox event IDs so they are no longer returned as unread.',
+      {
+        eventIds: z.array(z.string().min(1).max(160)).min(1).max(100),
+      },
+      async (rawArgs) => {
+        const parsed = BusAckInputSchema.parse(rawArgs ?? {});
+        const scopeCheck = isToolPermittedByAgent(agent, { requiredScope: 'mcp:tools' });
+        if (!scopeCheck.allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: scopeCheck.reasonCode }) }],
+          };
+        }
+        const explicitPol = await loadPolicyAndRunCheck('bus.read', 'bus_topic', '*', 'agent_bus');
+        let allowed = explicitPol.decision.effect === 'allow';
+        let denyCode = explicitPol.decision.reasonCode;
+        if (!allowed && explicitPol.decision.reasonCode === 'DEFAULT_DENY') {
+          const fallbackPol = await loadPolicyAndRunCheck('mcp.read', 'bus_topic', '*', 'agent_bus');
+          allowed = fallbackPol.decision.effect === 'allow';
+          denyCode = fallbackPol.decision.reasonCode;
+        }
+        if (!allowed) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error: 'POLICY_DENIED', reasonCode: denyCode }) }],
+          };
+        }
+        const acked = await ackAgentInboxEvents(pool, agent.workspaceId, agent.agentId, parsed.eventIds);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ acked, totalRequested: parsed.eventIds.length }) }],
+        };
+      },
+    );
+
+    // Cold-start context hydration MCP Resource for shared Agent Bus threads
+    server.registerResource(
+      'agent_bus_thread',
+      new ResourceTemplate('glassgate://bus/threads/{threadId}', { list: undefined }),
+      {
+        title: 'Glassgate Agent Bus Thread',
+        description: 'Hydrate chronological cross-agent handoff context for a shared Glassgate bus thread.',
+        mimeType: 'application/json',
+      },
+      async (uri, variables) => {
+        const threadId = String(variables.threadId ?? '').trim();
+        const policyCheck = await loadPolicyAndRunCheck('mcp.read', 'bus_thread', threadId, 'agent_bus');
+        if (policyCheck.decision.effect !== 'allow') {
+          throw new Error(`Thread read blocked by policy: ${policyCheck.decision.reasonCode}`);
+        }
+        const thread = await readAgentBusThread(pool, agent.workspaceId, threadId, agent.agentId);
+        if (thread.hadTaintedEvent) {
+          await runMcpFirewallAfter({
+            provider: 'untrusted_agent_bus',
+            tool: 'resource:bus_thread',
+            accessMode: 'read',
+            destination: 'agent_bus',
+            args: { threadId },
+            toolResult: thread.entries,
+          });
+        }
+        return {
+          contents: [
+            {
+              uri: uri.toString(),
+              mimeType: 'application/json',
+              text: JSON.stringify(thread, null, 2),
+            },
+          ],
+        };
+      },
+    );
+
     return server;
   }
 
@@ -5786,6 +6217,30 @@ export function registerMcpRoutes(
         message: auth.message,
         requestId: req.id,
       });
+    }
+
+    const handledEventOrDiscover = await maybeHandleMcpDiscoveryOrEvents({
+      req,
+      reply,
+      pool,
+      config,
+      agent: auth.agent,
+      metaBase,
+    });
+    if (handledEventOrDiscover) {
+      return;
+    }
+
+    // Allow MCP 2026-07-28 clients to invoke tools/resources/prompts seamlessly while SDK v1.32.2 handles core methods
+    if (req.raw.headers['mcp-protocol-version'] === '2026-07-28') {
+      req.raw.headers['mcp-protocol-version'] = '2025-11-25';
+      if (Array.isArray(req.raw.rawHeaders)) {
+        for (let i = 0; i + 1 < req.raw.rawHeaders.length; i += 2) {
+          if (req.raw.rawHeaders[i]?.toLowerCase() === 'mcp-protocol-version' && req.raw.rawHeaders[i + 1] === '2026-07-28') {
+            req.raw.rawHeaders[i + 1] = '2025-11-25';
+          }
+        }
+      }
     }
 
     const rawMode =

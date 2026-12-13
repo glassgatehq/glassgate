@@ -22,6 +22,7 @@ import {
   MIN_MCP_TOOL_TIMEOUT_MS,
   UpstreamInsufficientScopeError,
   UpstreamUnauthorizedError,
+  WebhookCallbackError,
   discoverMcpGatewaySnapshot,
   executeBuiltInRestMcpTool,
   executeGitHubOperation,
@@ -33,8 +34,14 @@ import {
   parseMcpToolTimeoutMs,
   readFederatedMcpResource,
   redactSensitiveOutput,
+  sendSignedWebhookVerification,
   validateOutboundUrl,
 } from '@glassgate/integrations';
+import {
+  deleteEventSubscriptionSecret,
+  runEventDeliverySweep,
+  sealEventSubscriptionSecret,
+} from './events-dispatcher.js';
 import { TelemetryClient, resolveTelemetryConfig } from '@glassgate/telemetry';
 import { CloudflareClefModelSchema, UuidSchema, getGlassgateBuildInfo } from '@glassgate/contracts';
 
@@ -155,6 +162,7 @@ export function buildExecutorApp(options?: {
         'req.body.plaintext',
         'req.body.apiToken',
         'req.body.clientSecret',
+        'req.body.secret',
         'req.body.code',
         'req.body.codeVerifier',
         'req.headers.authorization',
@@ -1888,8 +1896,96 @@ export function buildExecutorApp(options?: {
     }
   });
 
+  app.post('/internal/events/verify-and-seal', async (req, reply) => {
+    if (!keyring) {
+      return reply.code(503).send({
+        code: 'ROOT_KEY_UNCONFIGURED',
+        message: 'GLASSGATE_ROOT_WRAPPING_KEY is not configured in apps/executor.',
+      });
+    }
+    const body = z
+      .object({
+        workspaceId: UuidSchema,
+        subscriptionPk: UuidSchema,
+        subscriptionId: z.string().min(1).max(128),
+        callbackUrl: z.string().url().max(2048),
+        callbackHost: z.string().min(1).max(255),
+        secretKind: z.enum(['standard_webhook', 'bearer_token']).default('standard_webhook'),
+        secret: z.string().min(1).max(512),
+        verifyCallback: z.boolean().default(true),
+        allowInsecureLocal: z.boolean().optional(),
+      })
+      .parse(req.body);
+
+    const allowLocal = canUseInsecureLocal(body.allowInsecureLocal);
+    if (body.verifyCallback && body.secretKind === 'standard_webhook') {
+      try {
+        await sendSignedWebhookVerification(
+          {
+            subscriptionId: body.subscriptionId,
+            callbackUrl: body.callbackUrl,
+            secret: body.secret,
+          },
+          {
+            allowedHosts: [body.callbackHost],
+            allowInsecureLocalForTest: allowLocal,
+          },
+        );
+      } catch (err) {
+        const reason = err instanceof WebhookCallbackError ? err.reason : 'connection_refused';
+        return reply.code(422).send({
+          code: 'CALLBACK_VERIFICATION_FAILED',
+          reason,
+          message: err instanceof Error ? err.message : 'Callback verification failed',
+        });
+      }
+    }
+
+    const sealed = await sealEventSubscriptionSecret(pool, keyring, {
+      workspaceId: body.workspaceId,
+      subscriptionPk: body.subscriptionPk,
+      callbackHost: body.callbackHost,
+      secretKind: body.secretKind,
+      secretPlaintext: body.secret,
+    });
+    return {
+      verified: body.verifyCallback && body.secretKind === 'standard_webhook',
+      sealed: true,
+      keyVersion: sealed.keyVersion,
+      rotated: sealed.rotated,
+    };
+  });
+
+  app.post('/internal/events/delete-secret', async (req) => {
+    const body = z
+      .object({
+        workspaceId: UuidSchema,
+        subscriptionPk: UuidSchema,
+      })
+      .parse(req.body);
+    await deleteEventSubscriptionSecret(pool, body.workspaceId, body.subscriptionPk);
+    return { deleted: true };
+  });
+
+  app.post('/internal/events/dispatch-now', async (req) => {
+    const body = z
+      .object({
+        workspaceId: UuidSchema.optional(),
+        limitPerWorkspace: z.number().int().min(1).max(100).optional(),
+        allowInsecureLocal: z.boolean().optional(),
+      })
+      .parse(req.body ?? {});
+    return runEventDeliverySweep(pool, keyring, {
+      workspaceId: body.workspaceId,
+      limitPerWorkspace: body.limitPerWorkspace,
+      allowInsecureLocalForTest: canUseInsecureLocal(body.allowInsecureLocal),
+    });
+  });
+
   return { app, pool, telemetry, keyring };
 }
+
+export { runEventDeliverySweep } from './events-dispatcher.js';
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.EXECUTOR_PORT ?? 4002);
@@ -1906,7 +2002,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       `Refusing to listen on non-loopback host "${host}" without GLASSGATE_EXECUTOR_AUTH_TOKEN configured.`,
     );
   }
+  const eventDeliveryTimer = setInterval(() => {
+    runEventDeliverySweep(pool, keyring, {
+      allowInsecureLocalForTest: process.env.GLASSGATE_ALLOW_LOCAL_MCP === 'true' || process.env.NODE_ENV !== 'production',
+    }).catch((err) => {
+      app.log.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'MCP event delivery sweep failed');
+    });
+  }, 2_000);
   const shutdown = async () => {
+    clearInterval(eventDeliveryTimer);
     await app.close();
     await pool.end();
     process.exit(0);

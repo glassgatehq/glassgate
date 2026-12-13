@@ -62,6 +62,7 @@ export function CommandPalette({
       ['approvals', 'Approvals', 'Approve or decline sensitive actions'],
       ['activity', 'Activity Log', 'Live metadata-first audit log'],
       ['agents', 'Agents', 'Connected AI clients & profile routing'],
+      ['events', 'Handoffs', 'Watch your AIs pass work to each other & auto-wake'],
       ['connections', 'Connected Apps', 'Connected apps, custom tools & scope limits'],
       ['memory', 'Memory', 'Memory Vaults, grants, and stateless mode'],
       ['skills', 'Skills', 'Instructions, separate from Memory Vaults'],
