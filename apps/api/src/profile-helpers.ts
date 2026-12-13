@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg';
-import type { MemoryRoutingRule, MemoryVaultAccess } from '@glassgate/contracts';
+import type { HandoffRoutingRule, MemoryRoutingRule, MemoryVaultAccess } from '@glassgate/contracts';
 
 export interface PermissionProfileRow {
   id: string;
@@ -9,6 +9,7 @@ export interface PermissionProfileRow {
   base_preset: 'read-only' | 'balanced' | 'custom';
   allowed_scopes: string[];
   memory_routing: MemoryRoutingRule | null;
+  handoff_routing: HandoffRoutingRule | null;
   allow_access_requests: boolean;
   created_at: string;
   updated_at: string;
@@ -261,7 +262,7 @@ export async function listPermissionProfiles(
   workspaceId: string,
 ): Promise<PermissionProfileRow[]> {
   const res = await client.query<PermissionProfileRow>(
-    `SELECT id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, allow_access_requests, created_at, updated_at
+    `SELECT id, workspace_id, name, description, base_preset, allowed_scopes, memory_routing, handoff_routing, allow_access_requests, created_at, updated_at
      FROM permission_profiles
      WHERE workspace_id = $1
      ORDER BY created_at ASC`,

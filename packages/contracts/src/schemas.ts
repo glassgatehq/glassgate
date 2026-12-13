@@ -1,3 +1,4 @@
+import { HandoffRoutingRuleSchema } from './mcp-events.js';
 import { z } from 'zod';
 
 // Use z.guid() so Zod v4 preserves Zod v3 / PostgreSQL `uuid` acceptance (including
@@ -242,6 +243,7 @@ export const CreateAgentSchema = z.object({
   profileId: UuidSchema.optional(),
   allowedScopes: z.array(z.string().min(1)).default(['mcp:tools', 'memory:read']),
   memoryRouting: MemoryRoutingRuleSchema.nullable().optional(),
+  handoffRouting: HandoffRoutingRuleSchema.nullable().optional(),
   allowAccessRequests: z.boolean().optional(),
   expiryDisabled: z.boolean().optional(),
   expiresInDays: z.number().int().min(1).max(3650).optional(),
@@ -874,6 +876,7 @@ export const CreateProfileSchema = z.object({
     .array(z.string().min(1))
     .default(['mcp:tools', 'memory:read', 'memory:propose', 'skills:read']),
   memoryRouting: MemoryRoutingRuleSchema.nullable().optional(),
+  handoffRouting: HandoffRoutingRuleSchema.nullable().optional(),
   allowAccessRequests: z.boolean().default(true),
   agentIds: z.array(UuidSchema).optional(),
 });
@@ -886,6 +889,7 @@ export const UpdateProfileSchema = z.object({
   basePreset: PolicyPresetSchema.optional(),
   allowedScopes: z.array(z.string().min(1)).optional(),
   memoryRouting: MemoryRoutingRuleSchema.nullable().optional(),
+  handoffRouting: HandoffRoutingRuleSchema.nullable().optional(),
   allowAccessRequests: z.boolean().optional(),
   agentIds: z.array(UuidSchema).optional(),
 });
@@ -897,6 +901,7 @@ export const PreviewProfileImpactSchema = z.object({
   basePreset: PolicyPresetSchema,
   allowedScopes: z.array(z.string().min(1)),
   memoryRouting: MemoryRoutingRuleSchema.nullable().optional(),
+  handoffRouting: HandoffRoutingRuleSchema.nullable().optional(),
   allowAccessRequests: z.boolean().optional(),
   agentIds: z.array(UuidSchema).optional(),
 });
@@ -910,6 +915,7 @@ export const PermissionProfileSchema = z.object({
   base_preset: PolicyPresetSchema,
   allowed_scopes: z.array(z.string()),
   memory_routing: MemoryRoutingRuleSchema.nullable().optional(),
+  handoff_routing: HandoffRoutingRuleSchema.nullable().optional(),
   allow_access_requests: z.boolean().default(true),
   created_at: z.string().optional(),
   updated_at: z.string().optional(),

@@ -7,6 +7,7 @@ import type {
   CreateWorkspaceResponse,
   EnrollDeviceResponse,
   GrantMode,
+  HandoffRoutingRule,
   PolicyPreset,
   WorkspaceProfile,
 } from '@glassgate/contracts';
@@ -94,6 +95,7 @@ export interface GlassgateTestHarness {
       preset?: PolicyPreset;
       profileId?: string;
       allowedScopes?: string[];
+      handoffRouting?: HandoffRoutingRule | null;
       expiryDisabled?: boolean;
       expiresInDays?: number;
     },
@@ -234,6 +236,7 @@ export async function createGlassgateHarness(
           preset: input.preset ?? 'balanced',
           profileId: input.profileId,
           allowedScopes: input.allowedScopes ?? ['mcp:tools', 'memory:read', 'skills:read'],
+          handoffRouting: input.handoffRouting,
           expiryDisabled: input.expiryDisabled,
           expiresInDays: input.expiresInDays,
         },

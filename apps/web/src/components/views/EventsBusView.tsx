@@ -5,17 +5,20 @@ import {
   AlertTriangle,
   ArrowRight,
   Bell,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Code2,
   EyeOff,
+  Lock,
   MessageSquarePlus,
   Play,
   Plus,
   RefreshCw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -29,6 +32,9 @@ import type {
   BusAgentStatusItem,
   BusEventItem,
   EventSubscriptionItem,
+  HandoffMode,
+  HandoffPermissionsPayload,
+  HandoffRoutingRule,
   HeldDeliveryItem,
 } from '../types';
 import { AgentLogo } from '../ui/AgentLogo';
@@ -50,7 +56,31 @@ import { Alert } from '../ui/sheet';
 import { Switch } from '../ui/switch';
 import { Textarea } from '../ui/textarea';
 
-type HandoffsTab = 'conversations' | 'autowake' | 'guide';
+type HandoffsTab = 'conversations' | 'permissions' | 'autowake' | 'guide';
+
+function friendlyApprovalReason(reason: string | null | undefined): string {
+  switch (reason) {
+    case 'privilege_escalation_guard':
+      return 'Target has broader app or write access than sender';
+    case 'tainted_session_guard':
+      return 'Sender recently read untrusted external content';
+    case 'profile_ask_first':
+      return 'Sender profile is set to Ask first';
+    case 'route_ask_first':
+      return 'Route requires your approval';
+    case 'workspace_safety_ceiling':
+      return 'Account safety ceiling requires approval';
+    default:
+      return 'Waiting for your approval before target can read it';
+  }
+}
+
+const HANDOFF_MODE_LABELS: Record<HandoffMode, string> = {
+  off: 'Off',
+  receive_only: 'Receive only',
+  ask_first: 'Ask first',
+  allow: 'Allow',
+};
 
 const TRIGGER_OPTIONS = [
   { value: 'agent.topic.published', label: 'When an agent shares an update' },
@@ -73,14 +103,14 @@ const TRIGGER_SHORT_LABEL: Record<string, string> = {
 const QUICK_TRY_PROMPTS = [
   {
     title: 'Pass work between two AIs',
-    subtitle: 'Paste this into Claude or OpenCode — ChatGPT can pick it up automatically.',
-    prompt: 'Summarize our latest changes, then post a handoff on Glassgate for ChatGPT to draft release notes and wait for its reply.',
+    subtitle: 'After allowing the route in Permissions, paste this into Claude, OpenCode, or Grok.',
+    prompt: 'Check who I can hand off to on Glassgate, summarize our latest changes, and send a handoff to ChatGPT to draft release notes.',
     logos: ['claude', 'chatgpt'] as const,
   },
   {
-    title: 'Ask a coding agent to wait for review',
-    subtitle: 'Works inside ChatGPT, Claude, Gemini, or Grok with zero webhook setup.',
-    prompt: 'Check who is connected on Glassgate, send the open bug to OpenCode, and wait for its update in this same chat.',
+    title: 'Collaborate live without webhooks',
+    subtitle: 'Ask one AI to wait up to 45 seconds for a reply in the same turn while the other responds.',
+    prompt: 'Send the open bug to OpenCode on Glassgate and wait in your inbox for its reply in this same chat.',
     logos: ['chatgpt', 'opencode'] as const,
   },
   {
@@ -170,27 +200,38 @@ interface HandoffThread {
 
 export function EventsBusView({
   canManage = true,
+  isOwner = true,
   lockedDown = false,
   agents = [],
   busAgents = [],
   subscriptions = [],
   heldDeliveries = [],
   busEvents = [],
+  handoffPermissions = null,
   onRefresh,
   onCreateWakeTarget,
   onRevokeSubscription,
   onReleaseHeldDelivery,
   onDismissHeldDelivery,
   onSendOverseerBroadcast,
+  onApprovePendingHandoff,
+  onRejectPendingHandoff,
+  onDeleteThread,
+  onClearAllThreads,
+  onUpdateProfileHandoffRouting,
+  onUpsertHandoffRoute,
+  onDeleteHandoffRoute,
 }: {
   workspaceId: string;
   canManage?: boolean;
+  isOwner?: boolean;
   lockedDown?: boolean;
   agents?: AgentItem[];
   busAgents?: BusAgentStatusItem[];
   subscriptions: EventSubscriptionItem[];
   heldDeliveries: HeldDeliveryItem[];
   busEvents: BusEventItem[];
+  handoffPermissions?: HandoffPermissionsPayload | null;
   onRefresh: () => Promise<void> | void;
   onCreateWakeTarget: (input: {
     label: string;
@@ -216,6 +257,20 @@ export function EventsBusView({
     targetAgentId: string | null;
     threadId?: string;
   }) => Promise<void>;
+  onApprovePendingHandoff?: (eventId: string) => Promise<void>;
+  onRejectPendingHandoff?: (eventId: string) => Promise<void>;
+  onDeleteThread?: (threadId: string) => Promise<void>;
+  onClearAllThreads?: () => Promise<void>;
+  onUpdateProfileHandoffRouting?: (profileId: string, routing: HandoffRoutingRule) => Promise<void>;
+  onUpsertHandoffRoute?: (input: {
+    sourceKind: 'agent' | 'profile';
+    sourceId: string;
+    targetKind: 'agent' | 'profile';
+    targetId: string;
+    effect: 'allow' | 'ask' | 'deny';
+    allowEscalation?: boolean;
+  }) => Promise<void>;
+  onDeleteHandoffRoute?: (routeId: string) => Promise<void>;
 }) {
   const [activeTab, setActiveTab] = useState<HandoffsTab>('conversations');
   const [searchQuery, setSearchQuery] = useState('');
@@ -256,26 +311,46 @@ export function EventsBusView({
 
   const [showDevSdk, setShowDevSdk] = useState(false);
   const [confirmRemoveSub, setConfirmRemoveSub] = useState<EventSubscriptionItem | null>(null);
+  const [confirmDeleteThread, setConfirmDeleteThread] = useState<HandoffThread | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [busyProfileId, setBusyProfileId] = useState<string | null>(null);
+
+  // Route builder state (Permissions tab)
+  const [routeSource, setRouteSource] = useState('');
+  const [routeTarget, setRouteTarget] = useState('');
+  const [routeEffect, setRouteEffect] = useState<'ask' | 'allow' | 'deny'>('ask');
+  const [routeAllowEscalation, setRouteAllowEscalation] = useState(false);
+  const [savingRoute, setSavingRoute] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
 
   const activeAgents = useMemo(() => agents.filter((a) => a.status === 'active'), [agents]);
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const activeSubs = useMemo(() => subscriptions.filter((s) => s.status === 'active'), [subscriptions]);
   const inactiveSubs = useMemo(() => subscriptions.filter((s) => s.status !== 'active'), [subscriptions]);
+  const pendingApprovalEvents = useMemo(
+    () => busEvents.filter((e) => e.approvalStatus === 'pending_approval'),
+    [busEvents],
+  );
+  const allProfilesHandoffsOff = useMemo(() => {
+    const profs = handoffPermissions?.profiles ?? [];
+    return profs.length > 0 && profs.every((p) => p.handoffRouting.mode === 'off');
+  }, [handoffPermissions]);
+  const activeRouteCount = handoffPermissions?.routes.length ?? 0;
 
-  // Build "Ready to collaborate" collaborator chips combining active agents + custom wake targets (like Grok routines)
+  // Build "Connected" collaborator chips showing real pickup mode (Auto-wake / Listening live / On next turn / Handoffs off)
   const collaborators = useMemo(() => {
     const items: Array<{
       key: string;
       name: string;
       clientType: string;
-      status: 'waiting' | 'autowake' | 'ready';
+      profileName?: string | null;
+      status: 'waiting' | 'autowake' | 'ready' | 'off';
       statusLabel: string;
     }> = [];
     const seenNames = new Set<string>();
 
-    // First show agents that are actively waiting or subscribed, then recently seen active agents
-    const busAgentList = busAgents.length > 0
+    const busAgentList: BusAgentStatusItem[] = busAgents.length > 0
       ? busAgents
       : activeAgents.map((a) => ({
           agentId: a.id,
@@ -286,37 +361,47 @@ export function EventsBusView({
           lastSeenAt: a.last_seen_at,
           waitingInInbox: false,
           activeWebhookSubscriptions: activeSubs.filter((s) => s.agentId === a.id).length,
+          handoffMode: 'off',
+          pickupMode: 'off',
         }));
 
     const prioritized = [...busAgentList].sort((a, b) => {
       const score = (x: BusAgentStatusItem) =>
-        (x.waitingInInbox ? 4 : 0) + (x.activeWebhookSubscriptions > 0 ? 2 : 0) + (x.lastSeenAt ? 1 : 0);
+        (x.waitingInInbox || x.liveSseConnected ? 5 : 0) +
+        (x.activeWebhookSubscriptions > 0 ? 3 : 0) +
+        (x.handoffMode && x.handoffMode !== 'off' ? 2 : 0) +
+        (x.lastSeenAt ? 1 : 0);
       return score(b) - score(a);
     });
 
     for (const ag of prioritized) {
       if (seenNames.has(ag.name.toLowerCase())) continue;
       seenNames.add(ag.name.toLowerCase());
-      const status = ag.waitingInInbox
-        ? 'waiting'
-        : ag.activeWebhookSubscriptions > 0
-          ? 'autowake'
-          : 'ready';
+      const isOff = ag.handoffMode === 'off' || ag.pickupMode === 'off';
+      const status: 'waiting' | 'autowake' | 'ready' | 'off' = isOff
+        ? 'off'
+        : ag.waitingInInbox || ag.liveSseConnected
+          ? 'waiting'
+          : ag.activeWebhookSubscriptions > 0
+            ? 'autowake'
+            : 'ready';
       items.push({
         key: `agent:${ag.agentId}`,
         name: ag.name,
         clientType: ag.clientType,
+        profileName: ag.profileName,
         status,
         statusLabel:
-          status === 'waiting'
-            ? 'Waiting for reply'
-            : status === 'autowake'
-              ? 'Auto-wake on'
-              : 'Ready',
+          status === 'off'
+            ? 'Handoffs off'
+            : status === 'waiting'
+              ? 'Listening live'
+              : status === 'autowake'
+                ? 'Auto-wake'
+                : 'On next turn',
       });
     }
 
-    // Add standalone wake targets (e.g. Grok routines not tied to a single agent row)
     for (const sub of activeSubs) {
       if (sub.agentId) continue;
       const label = sub.label || sub.callbackHost;
@@ -327,11 +412,11 @@ export function EventsBusView({
         name: label,
         clientType: inferClientType(label, sub.targetKind),
         status: 'autowake',
-        statusLabel: 'Auto-wake on',
+        statusLabel: 'Auto-wake',
       });
     }
 
-    const rank = { waiting: 3, autowake: 2, ready: 1 } as const;
+    const rank = { waiting: 4, autowake: 3, ready: 2, off: 1 } as const;
     return items.sort((a, b) => rank[b.status] - rank[a.status]);
   }, [busAgents, activeAgents, activeSubs]);
 
@@ -529,6 +614,139 @@ gg.events.on(
   { mode: 'stream' },
 );`;
 
+  async function handleSaveRoute(e: React.FormEvent) {
+    e.preventDefault();
+    if (!onUpsertHandoffRoute || !routeSource || !routeTarget) return;
+    if (routeSource === routeTarget) {
+      setRouteError('Pick two different agents or profiles (for agents on the same profile, use the same-profile switch above).');
+      return;
+    }
+    const [sourceKind, sourceId] = routeSource.split(':') as ['agent' | 'profile', string];
+    const [targetKind, targetId] = routeTarget.split(':') as ['agent' | 'profile', string];
+    setRouteError(null);
+    setSavingRoute(true);
+    try {
+      await onUpsertHandoffRoute({
+        sourceKind,
+        sourceId,
+        targetKind,
+        targetId,
+        effect: routeEffect,
+        allowEscalation: routeEffect === 'allow' ? routeAllowEscalation : false,
+      });
+      setRouteSource('');
+      setRouteTarget('');
+      setRouteAllowEscalation(false);
+    } catch (err) {
+      setRouteError(err instanceof Error ? err.message : 'Could not save handoff route');
+    } finally {
+      setSavingRoute(false);
+    }
+  }
+
+  const pendingApprovalsBanner =
+    pendingApprovalEvents.length > 0 ? (
+      <div
+        data-testid="pending-handoff-approvals"
+        className="rounded-xl border border-amber-500/40 bg-amber-500/[0.06] p-3.5 sm:p-4"
+      >
+        <div className="flex items-start gap-2.5">
+          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-semibold text-foreground">
+              {pendingApprovalEvents.length === 1
+                ? '1 handoff waiting for your approval'
+                : `${pendingApprovalEvents.length} handoffs waiting for your approval`}
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              The target agent cannot see or wake on these messages until you approve them.
+            </p>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-col gap-2">
+          {pendingApprovalEvents.map((ev) => {
+            const fromName = ev.publisherAgentName ?? 'AI Agent';
+            const toName = ev.targetAgentName ?? 'Allowed peers';
+            const summary = extractSummary(ev);
+            const fromLogo = inferClientType(fromName, undefined, agentById, ev.publisherAgentId);
+            return (
+              <div
+                key={ev.eventId}
+                data-testid={`pending-handoff-${ev.eventId}`}
+                className="flex flex-col gap-2.5 rounded-lg border border-border bg-card px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex min-w-0 items-start gap-3">
+                  <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background">
+                    <AgentLogo clientType={fromLogo} className="size-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-medium text-foreground">{fromName}</span>
+                      <ArrowRight className="size-3 text-muted-foreground" />
+                      <span className="text-sm font-medium text-foreground">{toName}</span>
+                      <RowTag tone="warning">
+                        {ev.approvalReason === 'privilege_escalation_guard'
+                          ? 'Higher-privilege target'
+                          : ev.approvalReason === 'tainted_session_guard'
+                            ? 'External data guard'
+                            : 'Ask first'}
+                      </RowTag>
+                      <span className="text-xs text-muted-foreground">{formatRelative(ev.timestamp)}</span>
+                    </div>
+                    <p className="mt-1 text-xs text-foreground leading-snug">{summary}</p>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      {friendlyApprovalReason(ev.approvalReason)}
+                    </p>
+                  </div>
+                </div>
+                {canManage && onApprovePendingHandoff && onRejectPendingHandoff && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid={`approve-handoff-${ev.eventId}`}
+                      disabled={busyActionId === ev.eventId}
+                      onClick={async () => {
+                        setBusyActionId(ev.eventId);
+                        try {
+                          await onApprovePendingHandoff(ev.eventId);
+                        } finally {
+                          setBusyActionId(null);
+                        }
+                      }}
+                      className="h-8 gap-1 px-3 text-xs"
+                    >
+                      <Check className="size-3" />
+                      Approve &amp; send
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid={`reject-handoff-${ev.eventId}`}
+                      disabled={busyActionId === ev.eventId}
+                      onClick={async () => {
+                        setBusyActionId(ev.eventId);
+                        try {
+                          await onRejectPendingHandoff(ev.eventId);
+                        } finally {
+                          setBusyActionId(null);
+                        }
+                      }}
+                      className="h-8 gap-1 px-2.5 text-xs"
+                    >
+                      <X className="size-3" />
+                      Block
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
   const pausedBanner =
     heldDeliveries.length > 0 ? (
       <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.06] p-3.5 sm:p-4">
@@ -627,6 +845,15 @@ gg.events.on(
             <Badge variant="secondary" className="rounded-full px-2 py-0.5 text-[11px] font-medium">
               Beta
             </Badge>
+            {pendingApprovalEvents.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('conversations')}
+                className="inline-flex min-h-6 items-center rounded-full bg-amber-500/15 px-2.5 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400 cursor-pointer transition-colors"
+              >
+                {pendingApprovalEvents.length} needs approval
+              </button>
+            )}
             {heldDeliveries.length > 0 && (
               <button
                 type="button"
@@ -638,7 +865,7 @@ gg.events.on(
             )}
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
-            Watch your AIs pass work to each other, step in anytime, or wake an agent automatically.
+            Control which AI agents and security profiles can pass work to each other, approve cross-profile handoffs, or add automatic wake-ups.
           </p>
         </div>
 
@@ -684,10 +911,25 @@ gg.events.on(
                 onSelect: () => void onRefresh(),
               },
               {
-                label: 'How it works & prompts',
+                label: 'Who can talk to whom',
+                icon: <ShieldCheck />,
+                onSelect: () => setActiveTab('permissions'),
+              },
+              {
+                label: 'How it works & setup',
                 icon: <Sparkles />,
                 onSelect: () => setActiveTab('guide'),
               },
+              ...(isOwner && onClearAllThreads && threads.length > 0
+                ? [
+                    {
+                      label: 'Clear all conversations',
+                      icon: <Trash2 />,
+                      destructive: true,
+                      onSelect: () => setConfirmClearAll(true),
+                    },
+                  ]
+                : []),
             ]}
           />
         </div>
@@ -700,24 +942,59 @@ gg.events.on(
         </Alert>
       )}
 
-      {/* Live "Who can collaborate" strip — instantly shows which AIs are ready/listening */}
+      {/* Default-deny guidance banner when every profile still has Handoffs Off */}
+      {allProfilesHandoffsOff && activeTab !== 'permissions' && (
+        <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-muted/35 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Lock className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-foreground">
+                Agent-to-agent handoffs are off by default
+              </div>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                To keep Security Profiles isolated, agents cannot message each other until you turn on Handoffs and pick allowed routes.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="open-handoff-permissions-cta"
+            onClick={() => setActiveTab('permissions')}
+            className="shrink-0 self-start sm:self-auto"
+          >
+            <ShieldCheck className="size-3.5" />
+            Configure permissions
+          </Button>
+        </div>
+      )}
+
+      {/* Live "Connected" strip — shows real pickup mode per AI */}
       {collaborators.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-muted-foreground mr-1">Connected:</span>
-          {collaborators.slice(0, 4).map((col) => (
+          {collaborators.slice(0, 6).map((col) => (
             <div
               key={col.key}
               className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-2.5 py-1 text-xs shadow-2xs"
             >
               <AgentLogo clientType={col.clientType} className="size-3.5 shrink-0" />
               <span className="font-medium text-foreground max-w-[140px] truncate">{col.name}</span>
+              {col.profileName && (
+                <span className="hidden sm:inline text-[11px] text-muted-foreground max-w-[110px] truncate">
+                  · {col.profileName}
+                </span>
+              )}
               <span
                 className={`inline-flex items-center gap-1 text-[11px] ${
                   col.status === 'waiting'
                     ? 'text-primary font-medium'
                     : col.status === 'autowake'
                       ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-muted-foreground'
+                      : col.status === 'off'
+                        ? 'text-muted-foreground/70'
+                        : 'text-muted-foreground'
                 }`}
               >
                 <span
@@ -726,15 +1003,17 @@ gg.events.on(
                       ? 'bg-primary animate-pulse'
                       : col.status === 'autowake'
                         ? 'bg-emerald-500'
-                        : 'bg-muted-foreground/45'
+                        : col.status === 'off'
+                          ? 'bg-border'
+                          : 'bg-muted-foreground/50'
                   }`}
                 />
                 {col.statusLabel}
               </span>
             </div>
           ))}
-          {collaborators.length > 4 && (
-            <span className="text-xs text-muted-foreground">+{collaborators.length - 4} more</span>
+          {collaborators.length > 6 && (
+            <span className="text-xs text-muted-foreground">+{collaborators.length - 6} more</span>
           )}
         </div>
       )}
@@ -748,6 +1027,13 @@ gg.events.on(
             onClick={() => setActiveTab('conversations')}
           >
             Conversations{threads.length > 0 ? ` (${threads.length})` : ''}
+          </TabsTrigger>
+          <TabsTrigger
+            data-testid="events-subtab-permissions"
+            active={activeTab === 'permissions'}
+            onClick={() => setActiveTab('permissions')}
+          >
+            Permissions{activeRouteCount > 0 ? ` (${activeRouteCount})` : ''}
           </TabsTrigger>
           <TabsTrigger
             data-testid="events-subtab-subscriptions"
@@ -769,30 +1055,40 @@ gg.events.on(
       {/* TAB 1: Conversations (Grouped Master-Detail Threads + Inline Reply) */}
       {activeTab === 'conversations' && (
         <div className="flex flex-col gap-4">
+          {pendingApprovalsBanner}
           {pausedBanner}
 
           {threads.length === 0 ? (
-            /* Helpful First-Run Experience instead of a dead empty box */
+            /* Helpful First-Run Experience */
             <div className="flex flex-col gap-4">
               <div className="rounded-xl border border-border bg-card p-5">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
-                    <h2 className="text-base font-semibold text-foreground">Your AIs can already talk to each other</h2>
+                    <h2 className="text-base font-semibold text-foreground">No handoff conversations yet</h2>
                     <p className="mt-0.5 text-sm text-muted-foreground">
-                      No webhooks needed. Try pasting any of these into Claude, ChatGPT, Grok, Gemini, or OpenCode — handoffs will appear right here.
+                      First choose which profiles or agents may talk in <strong>Permissions</strong>, then try any prompt below or send a note directly.
                     </p>
                   </div>
-                  {canManage && (
+                  <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => setNewMsgOpen(true)}
-                      className="shrink-0 self-start sm:self-auto"
+                      onClick={() => setActiveTab('permissions')}
                     >
-                      <MessageSquarePlus className="size-3.5" />
-                      Send first note
+                      <ShieldCheck className="size-3.5" />
+                      Permissions
                     </Button>
-                  )}
+                    {canManage && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setNewMsgOpen(true)}
+                      >
+                        <MessageSquarePlus className="size-3.5" />
+                        Send first note
+                      </Button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -826,10 +1122,10 @@ gg.events.on(
             </div>
           ) : (
             /* Master-Detail Two-Pane Threads Card (matches SkillsView visual elegance!) */
-            <div className="grid min-h-[460px] grid-cols-1 overflow-hidden rounded-xl border border-border bg-card lg:grid-cols-[310px_minmax(0,1fr)]">
+            <div className="grid min-h-[460px] lg:h-[580px] grid-cols-1 overflow-hidden rounded-xl border border-border bg-card lg:grid-cols-[310px_minmax(0,1fr)]">
               {/* Left Pane: Thread List */}
-              <div className="flex flex-col border-b border-border lg:border-b-0 lg:border-r lg:bg-muted/25">
-                <div className="border-b border-border/70 p-3">
+              <div className="flex min-h-0 flex-col border-b border-border lg:border-b-0 lg:border-r lg:bg-muted/25">
+                <div className="shrink-0 border-b border-border/70 p-3">
                   <ResourceSearchInput
                     value={searchQuery}
                     onChange={setSearchQuery}
@@ -837,7 +1133,7 @@ gg.events.on(
                     ariaLabel="Search handoffs"
                   />
                 </div>
-                <div role="listbox" aria-label="Handoff conversations" className="flex flex-col divide-y divide-border/60">
+                <div role="listbox" aria-label="Handoff conversations" className="flex flex-1 flex-col divide-y divide-border/60 overflow-y-auto">
                   {filteredThreads.length === 0 ? (
                     <div className="px-4 py-8 text-center text-xs text-muted-foreground">
                       No matching conversations.
@@ -916,10 +1212,10 @@ gg.events.on(
 
               {/* Right Pane: Selected Conversation Timeline + Inline Reply */}
               {selectedThread ? (
-                <div className="flex flex-col justify-between min-w-0">
-                  <div>
+                <div className="flex min-h-0 flex-col justify-between min-w-0">
+                  <div className="flex min-h-0 flex-1 flex-col">
                     {/* Thread Header */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-5 py-3.5">
+                    <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-5 py-3.5">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h2 className="text-base font-semibold text-foreground">{selectedThread.title}</h2>
@@ -940,10 +1236,23 @@ gg.events.on(
                           {selectedThread.messages.length === 1 ? 'message' : 'messages'}
                         </p>
                       </div>
+                      {canManage && onDeleteThread && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          data-testid="delete-thread-btn"
+                          onClick={() => setConfirmDeleteThread(selectedThread)}
+                          className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-destructive"
+                        >
+                          <Trash2 className="size-3.5" />
+                          Delete
+                        </Button>
+                      )}
                     </div>
 
                     {/* Chronological Messages */}
-                    <div className="flex flex-col divide-y divide-border/60">
+                    <div className="flex flex-1 flex-col divide-y divide-border/60 overflow-y-auto">
                       {selectedThread.messages.map((ev) => {
                         const isYou = ev.senderKind === 'human_overseer';
                         const isSystem = ev.senderKind === 'system';
@@ -988,6 +1297,9 @@ gg.events.on(
                                       </span>
                                     )}
                                     {isUrgent && <RowTag tone="danger">Urgent</RowTag>}
+                                    {ev.approvalStatus === 'pending_approval' && (
+                                      <RowTag tone="warning">Waiting for approval</RowTag>
+                                    )}
                                     {ev.tainted && (
                                       <RowTag
                                         tone="warning"
@@ -1086,7 +1398,359 @@ gg.events.on(
         </div>
       )}
 
-      {/* TAB 2: Auto-wake (Background AI watchers + Paused triggers) */}
+      {/* TAB 2: Permissions (Zero-Trust Profile & Agent-to-Agent Handoff Rules) */}
+      {activeTab === 'permissions' && (
+        <div className="flex flex-col gap-5" data-testid="handoff-permissions-panel">
+          {/* Section A: Profile Handoff Access */}
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="border-b border-border/70 px-5 py-4">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="size-4 text-primary" />
+                <h2 className="text-sm font-semibold text-foreground">1. Security Profile handoff access</h2>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Every profile starts <strong>Off</strong> so restricted AIs cannot silently hand tasks off to higher-privilege profiles.
+                Turn on only the profiles that should participate in handoffs.
+              </p>
+            </div>
+
+            {!handoffPermissions || handoffPermissions.profiles.length === 0 ? (
+              <div className="px-5 py-6 text-xs text-muted-foreground">
+                No Security Profiles found in this account yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70">
+                {handoffPermissions.profiles.map((prof) => {
+                  const routing = prof.handoffRouting;
+                  const busy = busyProfileId === prof.id;
+                  const canSend = routing.mode === 'ask_first' || routing.mode === 'allow';
+                  const ceiling = handoffPermissions.safetyCeiling;
+                  return (
+                    <div
+                      key={prof.id}
+                      data-testid={`handoff-profile-row-${prof.id}`}
+                      className="flex flex-col gap-3 px-5 py-3.5"
+                    >
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-foreground">{prof.name}</span>
+                            <RowTag tone="neutral">
+                              {prof.agentCount} {prof.agentCount === 1 ? 'agent' : 'agents'}
+                            </RowTag>
+                            {prof.basePreset === 'read-only' && <RowTag tone="neutral">View Only</RowTag>}
+                          </div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {routing.mode === 'off'
+                              ? 'Isolated — cannot send, receive, or see other agents.'
+                              : routing.mode === 'receive_only'
+                                ? 'Can receive handoffs from allowed senders, but cannot initiate handoffs.'
+                                : routing.mode === 'ask_first'
+                                  ? 'Can propose handoffs on allowed routes — every handoff pauses for your approval.'
+                                  : 'Can send handoffs directly on allowed routes (higher-privilege targets still ask first).'}
+                          </p>
+                        </div>
+
+                        <div className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5 self-start sm:self-auto shrink-0">
+                          {(['off', 'receive_only', 'ask_first', 'allow'] as HandoffMode[]).map((modeVal) => {
+                            const active = routing.mode === modeVal;
+                            const blockedByCeiling =
+                              (ceiling === 'read_only' && (modeVal === 'ask_first' || modeVal === 'allow')) ||
+                              (ceiling === 'ask_writes' && modeVal === 'allow');
+                            return (
+                              <button
+                                key={modeVal}
+                                type="button"
+                                data-testid={`profile-handoff-mode-${prof.id}-${modeVal}`}
+                                disabled={!isOwner || busy || blockedByCeiling || !onUpdateProfileHandoffRouting}
+                                onClick={async () => {
+                                  if (!onUpdateProfileHandoffRouting) return;
+                                  setBusyProfileId(prof.id);
+                                  try {
+                                    await onUpdateProfileHandoffRouting(prof.id, {
+                                      mode: modeVal,
+                                      allowSameProfile:
+                                        modeVal === 'off' || modeVal === 'receive_only' ? false : routing.allowSameProfile,
+                                      allowBroadcast:
+                                        modeVal === 'off' || modeVal === 'receive_only' ? false : routing.allowBroadcast,
+                                    });
+                                  } finally {
+                                    setBusyProfileId(null);
+                                  }
+                                }}
+                                className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                  active
+                                    ? 'bg-background text-foreground shadow-2xs'
+                                    : 'text-muted-foreground hover:text-foreground'
+                                }`}
+                              >
+                                {HANDOFF_MODE_LABELS[modeVal]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {canSend && isOwner && onUpdateProfileHandoffRouting && (
+                        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2 text-xs">
+                          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                            <Switch
+                              checked={routing.allowSameProfile}
+                              disabled={busy}
+                              aria-label={`Allow handoffs within ${prof.name}`}
+                              onCheckedChange={async (checked) => {
+                                setBusyProfileId(prof.id);
+                                try {
+                                  await onUpdateProfileHandoffRouting(prof.id, {
+                                    ...routing,
+                                    allowSameProfile: checked,
+                                  });
+                                } finally {
+                                  setBusyProfileId(null);
+                                }
+                              }}
+                            />
+                            <span className="text-foreground/90">Allow agents in this same profile to message each other</span>
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Section B: Explicit Directed Routes (Who can talk to whom) */}
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="border-b border-border/70 px-5 py-4">
+              <div className="flex items-center gap-2">
+                <ArrowRight className="size-4 text-primary" />
+                <h2 className="text-sm font-semibold text-foreground">2. Who can talk to whom (explicit routes)</h2>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Agents on different profiles cannot hand off to each other unless you add a route below.
+                If the target has broader app or write permissions than the sender, Glassgate automatically asks for your approval first.
+              </p>
+            </div>
+
+            {isOwner && onUpsertHandoffRoute && handoffPermissions && (
+              <form
+                onSubmit={handleSaveRoute}
+                className="border-b border-border/70 bg-muted/20 px-5 py-4 flex flex-col gap-3"
+              >
+                {routeError && (
+                  <Alert variant="destructive" className="text-xs">
+                    {routeError}
+                  </Alert>
+                )}
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[1fr_auto_1fr_150px_auto] md:items-end">
+                  <div className="flex flex-col gap-1">
+                    <Label htmlFor="route-source" className="text-xs">
+                      From (sender)
+                    </Label>
+                    <Select
+                      id="route-source"
+                      data-testid="handoff-route-source"
+                      value={routeSource}
+                      onChange={(e) => setRouteSource(e.target.value)}
+                      required
+                    >
+                      <option value="">Choose agent or profile...</option>
+                      {handoffPermissions.agents.length > 0 && (
+                        <optgroup label="Specific agents">
+                          {handoffPermissions.agents.map((a) => (
+                            <option key={`agent:${a.agentId}`} value={`agent:${a.agentId}`}>
+                              {a.name} {a.profileName ? `(${a.profileName})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {handoffPermissions.profiles.length > 0 && (
+                        <optgroup label="Security Profiles">
+                          {handoffPermissions.profiles.map((p) => (
+                            <option key={`profile:${p.id}`} value={`profile:${p.id}`}>
+                              Profile: {p.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </Select>
+                  </div>
+
+                  <div className="hidden md:flex items-center justify-center pb-2 text-muted-foreground">
+                    <ArrowRight className="size-4" />
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <Label htmlFor="route-target" className="text-xs">
+                      To (recipient)
+                    </Label>
+                    <Select
+                      id="route-target"
+                      data-testid="handoff-route-target"
+                      value={routeTarget}
+                      onChange={(e) => setRouteTarget(e.target.value)}
+                      required
+                    >
+                      <option value="">Choose agent or profile...</option>
+                      {handoffPermissions.agents.length > 0 && (
+                        <optgroup label="Specific agents">
+                          {handoffPermissions.agents.map((a) => (
+                            <option key={`agent:${a.agentId}`} value={`agent:${a.agentId}`}>
+                              {a.name} {a.profileName ? `(${a.profileName})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {handoffPermissions.profiles.length > 0 && (
+                        <optgroup label="Security Profiles">
+                          {handoffPermissions.profiles.map((p) => (
+                            <option key={`profile:${p.id}`} value={`profile:${p.id}`}>
+                              Profile: {p.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </Select>
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <Label htmlFor="route-effect" className="text-xs">
+                      Rule
+                    </Label>
+                    <Select
+                      id="route-effect"
+                      data-testid="handoff-route-effect"
+                      value={routeEffect}
+                      onChange={(e) => setRouteEffect(e.target.value as 'ask' | 'allow' | 'deny')}
+                    >
+                      <option value="ask">Ask first</option>
+                      <option value="allow">Allow</option>
+                      <option value="deny">Block</option>
+                    </Select>
+                  </div>
+
+                  <Button
+                    type="submit"
+                    data-testid="handoff-route-add-btn"
+                    disabled={savingRoute || !routeSource || !routeTarget}
+                    className="h-9 gap-1.5"
+                  >
+                    <Plus className="size-3.5" />
+                    {savingRoute ? 'Saving...' : 'Add route'}
+                  </Button>
+                </div>
+
+                {routeEffect === 'allow' && (
+                  <label className="inline-flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none">
+                    <Switch
+                      checked={routeAllowEscalation}
+                      onCheckedChange={setRouteAllowEscalation}
+                      aria-label="Allow without approval even when target has higher privileges"
+                    />
+                    <span>Skip approval even if target profile has broader app/write access (not recommended)</span>
+                  </label>
+                )}
+              </form>
+            )}
+
+            {!handoffPermissions || handoffPermissions.routes.length === 0 ? (
+              <div className="px-5 py-6 text-center text-xs text-muted-foreground">
+                No explicit cross-agent routes yet. Agents can only talk if you add a route above or enable same-profile handoffs.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70">
+                {handoffPermissions.routes.map((route) => (
+                  <div
+                    key={route.id}
+                    data-testid={`handoff-route-row-${route.id}`}
+                    className="flex flex-col gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground">
+                        {route.sourceKind === 'agent' && route.sourceClientType ? (
+                          <AgentLogo clientType={route.sourceClientType} className="size-3.5" />
+                        ) : (
+                          <ShieldCheck className="size-3.5 text-muted-foreground" />
+                        )}
+                        <span>{route.sourceName}</span>
+                        {route.sourceKind === 'agent' && route.sourceProfileName && (
+                          <span className="text-[11px] font-normal text-muted-foreground">
+                            ({route.sourceProfileName})
+                          </span>
+                        )}
+                      </span>
+
+                      <ArrowRight className="size-3.5 text-muted-foreground shrink-0" />
+
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground">
+                        {route.targetKind === 'agent' && route.targetClientType ? (
+                          <AgentLogo clientType={route.targetClientType} className="size-3.5" />
+                        ) : (
+                          <ShieldCheck className="size-3.5 text-muted-foreground" />
+                        )}
+                        <span>{route.targetName}</span>
+                        {route.targetKind === 'agent' && route.targetProfileName && (
+                          <span className="text-[11px] font-normal text-muted-foreground">
+                            ({route.targetProfileName})
+                          </span>
+                        )}
+                      </span>
+
+                      <RowTag
+                        tone={
+                          route.effect === 'deny'
+                            ? 'danger'
+                            : route.effect === 'ask'
+                              ? 'warning'
+                              : 'accent'
+                        }
+                      >
+                        {route.effect === 'deny' ? 'Blocked' : route.effect === 'ask' ? 'Ask first' : 'Allow'}
+                      </RowTag>
+
+                      {route.effect === 'allow' && route.isEscalation && !route.allowEscalation && (
+                        <RowTag
+                          tone="warning"
+                          title="Target has broader access than sender, so Glassgate automatically holds these handoffs for your approval."
+                        >
+                          <ShieldAlert className="size-3" />
+                          Privilege check → asks first
+                        </RowTag>
+                      )}
+                    </div>
+
+                    {isOwner && onDeleteHandoffRoute && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        data-testid={`delete-handoff-route-${route.id}`}
+                        disabled={busyActionId === route.id}
+                        onClick={async () => {
+                          setBusyActionId(route.id);
+                          try {
+                            await onDeleteHandoffRoute(route.id);
+                          } finally {
+                            setBusyActionId(null);
+                          }
+                        }}
+                        className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:text-destructive self-start sm:self-auto"
+                      >
+                        <Trash2 className="size-3.5" />
+                        Remove
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: Auto-wake (Background AI watchers + Paused triggers) */}
       {activeTab === 'autowake' && (
         <div className="flex flex-col gap-4">
           {pausedBanner}
@@ -1221,15 +1885,67 @@ gg.events.on(
         </div>
       )}
 
-      {/* TAB 3: How it works (3 Copyable Prompts + Collapsible Developer SDK) */}
+      {/* TAB 4: How it works (Honest Per-App Setup + Copyable Prompts + Collapsible Developer SDK) */}
       {activeTab === 'guide' && (
         <div className="flex flex-col gap-4">
+          {/* Honest Per-App Setup & Pickup Reality */}
+          <div className="rounded-xl border border-border bg-card p-5">
+            <h2 className="text-base font-semibold text-foreground">How each AI picks up handoffs</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              First enable Handoffs and add allowed routes in <strong>Permissions</strong> (off by default for profile safety).
+              How fast an AI receives a message depends on whether that app supports push webhooks or only checks when active:
+            </p>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div className="rounded-xl border border-border bg-muted/25 p-3.5 flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex size-7 items-center justify-center rounded-lg border border-border bg-background">
+                    <AgentLogo clientType="chatgpt" className="size-4" />
+                  </span>
+                  <div className="text-sm font-medium text-foreground">ChatGPT &amp; Claude</div>
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  <strong>Picks up on your next turn.</strong> Whenever you use Glassgate in ChatGPT or Claude, Glassgate automatically surfaces unread handoffs.
+                  If ChatGPT was connected before <code className="font-mono">v0.5.0</code>, click <strong>Refresh</strong> once in ChatGPT&apos;s Glassgate connector settings so it sees the new handoff tools.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/25 p-3.5 flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex size-7 items-center justify-center rounded-lg border border-border bg-background">
+                    <AgentLogo clientType="grok" className="size-4" />
+                  </span>
+                  <div className="text-sm font-medium text-foreground">Grok (Auto-wake)</div>
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  <strong>Supports true background auto-wake.</strong> Paste your Grok Bot Routine webhook URL and bearer token in the <strong>Auto-wake</strong> tab so Grok wakes up automatically even while idle.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/25 p-3.5 flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex size-7 items-center justify-center rounded-lg border border-border bg-background">
+                    <AgentLogo clientType="opencode" className="size-4" />
+                  </span>
+                  <span className="flex size-7 items-center justify-center rounded-lg border border-border bg-background">
+                    <AgentLogo clientType="cursor" className="size-4" />
+                  </span>
+                  <div className="text-sm font-medium text-foreground">OpenCode &amp; Cursor</div>
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  <strong>Auto-picks up on next Glassgate call</strong> (or live via MCP stream / <code className="font-mono">waitSeconds: 45</code> while collaborating).
+                  An idle local editor tab cannot be woken cold from the internet without running a local watcher via <code className="font-mono">@glassgate/sdk</code>.
+                </p>
+              </div>
+            </div>
+          </div>
+
           <div className="rounded-xl border border-border bg-card p-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div>
                 <h2 className="text-base font-semibold text-foreground">Try a handoff in 10 seconds</h2>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  Every AI you connect in Agents can already hand off work and wait for replies — no extra setup needed.
+                  Once you allow a route in <strong>Permissions</strong>, paste any of these into your connected AI apps.
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1653,6 +2369,39 @@ gg.events.on(
           if (!confirmRemoveSub) return;
           await onRevokeSubscription(confirmRemoveSub.id);
           setConfirmRemoveSub(null);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteThread)}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDeleteThread(null);
+        }}
+        title="Delete this conversation?"
+        description={
+          confirmDeleteThread
+            ? `Permanently delete "${confirmDeleteThread.title}" (${confirmDeleteThread.messages.length} ${confirmDeleteThread.messages.length === 1 ? 'message' : 'messages'}) from this workspace.`
+            : ''
+        }
+        confirmLabel="Delete conversation"
+        onConfirm={async () => {
+          if (!confirmDeleteThread || !onDeleteThread) return;
+          const idToDelete = confirmDeleteThread.threadId ?? confirmDeleteThread.latest.eventId;
+          await onDeleteThread(idToDelete);
+          setConfirmDeleteThread(null);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmClearAll}
+        onOpenChange={setConfirmClearAll}
+        title="Clear all handoff conversations?"
+        description="This permanently removes all handoff messages and pending handoff approvals in this workspace. Your permissions and auto-wake rules stay intact."
+        confirmLabel="Clear all"
+        onConfirm={async () => {
+          if (!onClearAllThreads) return;
+          await onClearAllThreads();
+          setConfirmClearAll(false);
         }}
       />
     </section>

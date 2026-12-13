@@ -51,23 +51,38 @@ test.describe('Handoffs & MCP Events Full-Stack E2E', () => {
       'Content-Type': 'application/json',
     };
 
-    const createAgent = async (name: string, clientType: string) => {
+    const createAgent = async (name: string, clientType: string, handoffRouting?: Record<string, unknown>) => {
       const res = await fetch(`${API_BASE}/v1/agents`, {
         method: 'POST',
         headers: humanHeaders,
-        body: JSON.stringify({ workspaceId: DEMO_WORKSPACE_ID, name, clientType, preset: 'balanced' }),
+        body: JSON.stringify({
+          workspaceId: DEMO_WORKSPACE_ID,
+          name,
+          clientType,
+          preset: 'balanced',
+          ...(handoffRouting ? { handoffRouting } : {}),
+        }),
       });
       expect(res.status).toBe(201);
       return (await res.json()) as { id: string; accessToken: string };
     };
 
-    const claudeAgent = await createAgent(`E2E Claude ${runTag}`, 'claude');
-    const chatgptAgent = await createAgent(`E2E ChatGPT ${runTag}`, 'chatgpt');
+    const claudeAgent = await createAgent(`E2E Claude ${runTag}`, 'claude', {
+      mode: 'allow',
+      allowSameProfile: false,
+      allowBroadcast: true,
+    });
+    const chatgptAgent = await createAgent(`E2E ChatGPT ${runTag}`, 'chatgpt', {
+      mode: 'allow',
+      allowSameProfile: false,
+      allowBroadcast: false,
+    });
 
     const ggClaude = new Glassgate({ baseUrl: API_BASE, token: claudeAgent.accessToken, workspaceId: DEMO_WORKSPACE_ID });
     const ggChatGpt = new Glassgate({ baseUrl: API_BASE, token: chatgptAgent.accessToken, workspaceId: DEMO_WORKSPACE_ID });
 
     let createdSubId: string | null = null;
+    let createdRouteId: string | null = null;
     try {
       // 3. Sign in via real Web Cockpit UI & navigate to Handoffs
       await page.goto('/');
@@ -80,17 +95,57 @@ test.describe('Handoffs & MCP Events Full-Stack E2E', () => {
       await expect(page).toHaveURL(/\/events$/);
       await expect(page.getByRole('heading', { name: 'Handoffs', exact: true })).toBeVisible();
 
-      // 4. Real agent publishes a handoff over /mcp -> browser updates live via SSE!
+      // 3b. Default-deny: before adding an explicit route, Claude -> ChatGPT handoff fails closed!
+      await expect(
+        ggClaude.events.publish({ topic: 'pr.ready', summary: 'Must fail before route', targetAgentId: chatgptAgent.id }),
+      ).rejects.toThrow(/HANDOFF_ROUTE_NOT_ALLOWED|not allowed/i);
+
+      // 3c. Configure the explicit Claude -> ChatGPT route (`Ask first`) right inside the Permissions tab!
+      await page.getByTestId('events-subtab-permissions').click();
+      await expect(page.getByTestId('handoff-permissions-panel')).toBeVisible();
+      await page.getByRole('combobox', { name: 'From (sender)' }).click();
+      await page.getByRole('option', { name: new RegExp(`E2E Claude ${runTag}`) }).click();
+      await page.getByRole('combobox', { name: 'To (recipient)' }).click();
+      await page.getByRole('option', { name: new RegExp(`E2E ChatGPT ${runTag}`) }).click();
+      await page.getByTestId('handoff-route-add-btn').click();
+      await expect(page.getByText('Saved handoff route.')).toBeVisible({ timeout: 10_000 });
+      if (process.env.E2E_SCREENSHOT_DIR) {
+        await page.screenshot({ path: `${process.env.E2E_SCREENSHOT_DIR}/handoffs-permissions.png`, fullPage: false });
+      }
+
+      const permRes = await fetch(`${API_BASE}/v1/events/handoff-permissions?workspaceId=${DEMO_WORKSPACE_ID}`, {
+        headers: humanHeaders,
+      });
+      const permJson = (await permRes.json()) as {
+        routes: Array<{ id: string; sourceId: string; targetId: string }>;
+      };
+      createdRouteId =
+        permJson.routes.find((r) => r.sourceId === claudeAgent.id && r.targetId === chatgptAgent.id)?.id ?? null;
+      expect(createdRouteId).toBeTruthy();
+
+      // 4. Real agent publishes a handoff over /mcp -> pauses for owner approval (`Ask first`), then owner clicks "Approve & send"!
+      await page.getByTestId('events-subtab-bus').click();
       const threadId = `e2e_thr_${runTag}`;
       const handoffText = `E2E handoff ${runTag}: auth patch green, ready for release notes`;
-      const pub = await ggClaude.events.publish({
+      const pub = (await ggClaude.events.publish({
         topic: 'pr.ready',
         summary: handoffText,
         targetAgentId: chatgptAgent.id,
         threadId,
         once: `e2e-once-${runTag}`,
-      });
-      expect(pub.status).toBe('published');
+      })) as unknown as { status: string; eventId: string };
+      expect(pub.status).toBe('pending_approval');
+
+      // ChatGPT MUST NOT see it yet
+      expect((await ggChatGpt.inbox.list({ threadId, unreadOnly: true })).items).toHaveLength(0);
+
+      // Owner approves right in the Handoffs UI
+      await expect(page.getByTestId(`pending-handoff-${pub.eventId}`)).toBeVisible({ timeout: 10_000 });
+      if (process.env.E2E_SCREENSHOT_DIR) {
+        await page.screenshot({ path: `${process.env.E2E_SCREENSHOT_DIR}/handoffs-pending-approval.png`, fullPage: false });
+      }
+      await page.getByTestId(`approve-handoff-${pub.eventId}`).click();
+      await expect(page.getByText('Handoff approved and delivered.')).toBeVisible({ timeout: 10_000 });
 
       const threadItem = page.getByTestId(`thread-item-${threadId}`);
       await expect(threadItem).toBeVisible({ timeout: 10_000 });
@@ -105,6 +160,9 @@ test.describe('Handoffs & MCP Events Full-Stack E2E', () => {
 
       await expect(page.getByText(humanReply).first()).toBeVisible({ timeout: 10_000 });
       await expect(page.getByText('Your instruction — wakes active agents and resets loop limits').first()).toBeVisible();
+      if (process.env.E2E_SCREENSHOT_DIR) {
+        await page.screenshot({ path: `${process.env.E2E_SCREENSHOT_DIR}/handoffs-conversation-delete.png`, fullPage: false });
+      }
 
       // Verify ChatGPT actually receives both Claude's handoff AND our verified human reply over MCP
       const inbox = await ggChatGpt.inbox.list({ threadId, unreadOnly: true });
@@ -114,6 +172,27 @@ test.describe('Handoffs & MCP Events Full-Stack E2E', () => {
       expect(overseerItem?.data.summary).toBe(humanReply);
       expect(overseerItem?.hops).toEqual(['human:overseer']);
       await ggChatGpt.inbox.ack(inbox.items.map((i) => i.eventId));
+
+      // 5b. Delete the conversation cleanly via the Delete button + ConfirmDialog!
+      await page.getByTestId('delete-thread-btn').click();
+      await expect(page.getByRole('heading', { name: 'Delete this conversation?' })).toBeVisible();
+      await page.getByRole('button', { name: 'Delete conversation', exact: true }).click();
+      await expect(page.getByText('Conversation deleted.')).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByTestId(`thread-item-${threadId}`)).toHaveCount(0);
+
+      // Switch route to `allow` for the automated Auto-Wake turn-cap test
+      await fetch(`${API_BASE}/v1/events/handoff-routes`, {
+        method: 'PUT',
+        headers: humanHeaders,
+        body: JSON.stringify({
+          workspaceId: DEMO_WORKSPACE_ID,
+          sourceKind: 'agent',
+          sourceId: claudeAgent.id,
+          targetKind: 'agent',
+          targetId: chatgptAgent.id,
+          effect: 'allow',
+        }),
+      });
 
       // 6. Create an Opaque Auto-Wake Grok routine in the UI with safety cap = 1 per 10 min
       const wakeLabel = `E2E Grok Watcher ${runTag}`;
@@ -193,7 +272,13 @@ test.describe('Handoffs & MCP Events Full-Stack E2E', () => {
       expect(consoleErrors).toEqual([]);
     } finally {
       webhookServer.close();
-      // Best-effort cleanup of E2E agents & subscription
+      // Best-effort cleanup of E2E agents, route & subscription
+      if (createdRouteId) {
+        await fetch(`${API_BASE}/v1/events/handoff-routes/${createdRouteId}?workspaceId=${DEMO_WORKSPACE_ID}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${humanToken}` },
+        }).catch(() => {});
+      }
       if (createdSubId) {
         await fetch(`${API_BASE}/v1/events/subscriptions/${createdSubId}/revoke`, {
           method: 'POST',

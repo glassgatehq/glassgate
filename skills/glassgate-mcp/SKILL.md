@@ -64,6 +64,12 @@ If a call fails with `APP_DISABLED_FOR_AGENT`, `APP_READ_ONLY_FOR_AGENT`, or `RE
 - **Bulk extraction:** `memory_extract` always queues extracted facts as pending proposals for human approval (even under a `write` grant), filters out section headings/scaffolding, and generates descriptive titles. It returns `extractedCount` plus `totalCandidates`, `omittedCount`, `hasMore`, and `nextOffset`: when `hasMore` is `true`, re-call `memory_extract` with the same `text` and `offset: nextOffset` (raising `maxFacts` up to 200 if needed) until everything is imported, so no part of a large paste is silently dropped.
 - **Skills:** Built-in and custom skills (including `glassgate-mcp`) are exposed directly in server instructions, as MCP Resources (`glassgate://skills/<slug>`), and as MCP Prompts (`skill__<slug>`), as well as via `skill_get({ slug })` and `skill_list` (inert Markdown only)
 
+### 7. Cross-Agent Handoffs (Default-Deny, Profile-Scoped)
+
+- **Profile isolation:** Agent-to-agent handoffs are **disabled by default** (`off`) per Security Profile so lower-privilege agents cannot silently invoke higher-privilege agents. Check `handoffs` in `glassgate_context` or call `bus_agents` (or `execute_capability({ capability: "handoff__peers" })`) to see which peer agents your Security Profile is allowed to reach.
+- **Sending a handoff:** Use `bus_publish({ to, topic, summary, data?, threadId?, once? })` (or `execute_capability({ capability: "handoff__send", args: ... })`) where `to` accepts a peer agent's name (e.g. `"OpenCode"`, `"Grok"`, `"ChatGPT"`), client type, or UUID. Cross-profile privilege escalations and `Ask First` routes automatically pause for owner approval in Glassgate before the target agent can see them.
+- **Receiving & acknowledging:** Whenever `pendingHandoffs` appears in any Glassgate response (or when the user asks to check handoffs), call `bus_inbox` (with optional `waitSeconds: 0..45` to wait for a live reply in the same turn) and `bus_ack({ eventIds })` once handled.
+
 ## Recommended Flow
 
 1. **Orient** — Call `glassgate_context({ includeCoreMemory: true })` at task start if Memory Vault routing, Skills, or connected-app context isn't already known

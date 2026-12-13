@@ -24,9 +24,47 @@ export const MCP_SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills';
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   '2026-07-28',
   '2025-11-25',
+  '2025-06-18',
   '2025-03-26',
   '2024-11-05',
+  '2024-10-07',
 ] as const;
+
+export const HandoffModeSchema = z.enum(['off', 'receive_only', 'ask_first', 'allow']);
+export type HandoffMode = z.infer<typeof HandoffModeSchema>;
+
+export const HandoffRoutingRuleSchema = z.object({
+  mode: HandoffModeSchema.default('off'),
+  allowSameProfile: z.boolean().default(false),
+  allowBroadcast: z.boolean().default(false),
+});
+export type HandoffRoutingRule = z.infer<typeof HandoffRoutingRuleSchema>;
+
+export const DEFAULT_HANDOFF_ROUTING: HandoffRoutingRule = {
+  mode: 'off',
+  allowSameProfile: false,
+  allowBroadcast: false,
+};
+
+export const HandoffRouteEndpointKindSchema = z.enum(['agent', 'profile']);
+export type HandoffRouteEndpointKind = z.infer<typeof HandoffRouteEndpointKindSchema>;
+
+export const HandoffRouteEffectSchema = z.enum(['allow', 'ask', 'deny']);
+export type HandoffRouteEffect = z.infer<typeof HandoffRouteEffectSchema>;
+
+export const UpsertHandoffRouteSchema = z.object({
+  workspaceId: z.string().uuid(),
+  sourceKind: HandoffRouteEndpointKindSchema,
+  sourceId: z.string().uuid(),
+  targetKind: HandoffRouteEndpointKindSchema,
+  targetId: z.string().uuid(),
+  effect: HandoffRouteEffectSchema,
+  allowEscalation: z.boolean().optional().default(false),
+});
+export type UpsertHandoffRouteInput = z.infer<typeof UpsertHandoffRouteSchema>;
+
+export const HandoffApprovalStatusSchema = z.enum(['approved', 'pending_approval', 'rejected']);
+export type HandoffApprovalStatus = z.infer<typeof HandoffApprovalStatusSchema>;
 
 export const MCP_EVENT_ID_REGEX = /^[a-zA-Z0-9._:-]{1,160}$/;
 
@@ -186,6 +224,7 @@ export const BusPublishInputSchema = z.object({
     .regex(/^[a-zA-Z0-9._:/-]+$/, 'Topic may contain only alphanumeric characters and . _ : / -'),
   summary: z.string().min(1).max(500),
   data: z.record(z.string(), z.unknown()).optional().default({}),
+  to: z.string().min(1).max(160).optional(),
   targetAgentId: z.string().uuid().optional(),
   threadId: z
     .string()

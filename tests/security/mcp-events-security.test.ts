@@ -29,6 +29,25 @@ describe('MCP Events & Agent Bus Mandatory Security Regressions', () => {
       workspaceId: wsA.id,
       name: 'Agent A',
       preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    const agA2 = await harness.createAgent(human, {
+      workspaceId: wsA.id,
+      name: 'Agent A Peer',
+      preset: 'balanced',
+      handoffRouting: { mode: 'receive_only', allowSameProfile: false, allowBroadcast: false },
+    });
+    await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: wsA.id,
+        sourceKind: 'agent',
+        sourceId: agA.id,
+        targetKind: 'agent',
+        targetId: agA2.id,
+        effect: 'allow',
+      }),
     });
 
     const whSecret = `whsec_${crypto.randomBytes(32).toString('base64')}`;
@@ -113,9 +132,31 @@ describe('MCP Events & Agent Bus Mandatory Security Regressions', () => {
   it('halts queued webhook deliveries immediately on Global Lockdown and rejects SSRF callbacks & runaway loops', async () => {
     const human = await harness.loginDevSession();
     const ws = await harness.createWorkspace(human, { name: 'Events Lockdown WS' });
-    const agPub = await harness.createAgent(human, { workspaceId: ws.id, name: 'Pub Agent', preset: 'balanced' });
-    const agSub = await harness.createAgent(human, { workspaceId: ws.id, name: 'Sub Agent', preset: 'balanced' });
+    const agPub = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Pub Agent',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    const agSub = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Sub Agent',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
     const agRo = await harness.createAgent(human, { workspaceId: ws.id, name: 'RO Agent', preset: 'read-only' });
+    await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: ws.id,
+        sourceKind: 'agent',
+        sourceId: agPub.id,
+        targetKind: 'agent',
+        targetId: agSub.id,
+        effect: 'allow',
+      }),
+    });
 
     const whSecret = `whsec_${crypto.randomBytes(32).toString('base64')}`;
     let webhookHits = 0;
@@ -234,8 +275,35 @@ describe('MCP Events & Agent Bus Mandatory Security Regressions', () => {
   it('enforces server-side hop tracking (defeats forged hopCount: 0), MCP 2026-07-28 header validation (-32020/-32022), opaque wake zero-leak, URL scrubbing, and per-target turn-cap holding', async () => {
     const human = await harness.loginDevSession();
     const ws = await harness.createWorkspace(human, { name: 'Events Hardening WS' });
-    const agA = await harness.createAgent(human, { workspaceId: ws.id, name: 'Loop Agent A', preset: 'balanced' });
-    const agB = await harness.createAgent(human, { workspaceId: ws.id, name: 'Loop Agent B', preset: 'balanced' });
+    const agA = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Loop Agent A',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    const agB = await harness.createAgent(human, {
+      workspaceId: ws.id,
+      name: 'Loop Agent B',
+      preset: 'balanced',
+      handoffRouting: { mode: 'allow', allowSameProfile: true, allowBroadcast: true },
+    });
+    for (const [src, tgt] of [
+      [agA.id, agB.id],
+      [agB.id, agA.id],
+    ]) {
+      await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+        method: 'PUT',
+        headers: { ...human.headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspaceId: ws.id,
+          sourceKind: 'agent',
+          sourceId: src,
+          targetKind: 'agent',
+          targetId: tgt,
+          effect: 'allow',
+        }),
+      });
+    }
 
     const ggA = new Glassgate({ baseUrl: harness.apiBaseUrl, token: agA.accessToken, workspaceId: ws.id });
     const ggB = new Glassgate({ baseUrl: harness.apiBaseUrl, token: agB.accessToken, workspaceId: ws.id });
@@ -391,5 +459,156 @@ describe('MCP Events & Agent Bus Mandatory Security Regressions', () => {
     } finally {
       wakeSrv.close();
     }
+  });
+
+  it('enforces default-deny handoffs per profile, zero peer leakage, privilege-escalation approval guard, explicit deny override, and FORCE RLS on agent_handoff_routes', async () => {
+    const human = await harness.loginDevSession();
+    const wsA = await harness.createWorkspace(human, { name: 'Handoff Isolation WS A' });
+    const wsB = await harness.createWorkspace(human, { name: 'Handoff Isolation WS B' });
+
+    // 1. Default-deny: freshly created agents (no handoffRouting configured) CANNOT publish, read inbox, or enumerate peers!
+    const isolatedA = await harness.createAgent(human, { workspaceId: wsA.id, name: 'Isolated ChatGPT', clientType: 'chatgpt', preset: 'balanced' });
+    const isolatedB = await harness.createAgent(human, { workspaceId: wsA.id, name: 'Isolated OpenCode', clientType: 'opencode', preset: 'balanced' });
+    const ggIsoA = new Glassgate({ baseUrl: harness.apiBaseUrl, token: isolatedA.accessToken, workspaceId: wsA.id });
+    const ggIsoB = new Glassgate({ baseUrl: harness.apiBaseUrl, token: isolatedB.accessToken, workspaceId: wsA.id });
+
+    await expect(
+      ggIsoA.events.publish({ topic: 'handoff.test', summary: 'Should fail default-deny', targetAgentId: isolatedB.id }),
+    ).rejects.toThrow(/HANDOFFS_DISABLED_FOR_PROFILE|turned off/i);
+    await expect(ggIsoB.inbox.list()).rejects.toThrow(/HANDOFFS_DISABLED_FOR_PROFILE|turned off/i);
+    const isoPeers = await ggIsoA.inbox.agents();
+    expect(isoPeers.agents).toEqual([]);
+
+    // 2. Two distinct profiles: Narrow Profile (no memory:write) vs High-Privilege Profile (memory:write + broader access)
+    const createProfile = async (body: Record<string, unknown>) => {
+      const res = await fetch(`${harness.apiBaseUrl}/v1/profiles`, {
+        method: 'POST',
+        headers: { ...human.headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceId: wsA.id, ...body }),
+      });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { profile: { id: string } }).profile;
+    };
+
+    const lowProfile = await createProfile({
+      name: 'Research Only',
+      description: 'No direct memory writes',
+      basePreset: 'balanced',
+      allowedScopes: ['mcp:tools', 'memory:read', 'memory:propose', 'skills:read'],
+      handoffRouting: { mode: 'allow', allowSameProfile: false, allowBroadcast: false },
+    });
+    const highProfile = await createProfile({
+      name: 'Production Builder',
+      description: 'Direct memory write & production tools',
+      basePreset: 'balanced',
+      allowedScopes: ['mcp:tools', 'memory:read', 'memory:propose', 'memory:write', 'skills:read'],
+      handoffRouting: { mode: 'allow', allowSameProfile: false, allowBroadcast: false },
+    });
+
+    const agLow = await harness.createAgent(human, {
+      workspaceId: wsA.id,
+      name: 'Grok Triage',
+      clientType: 'grok',
+      profileId: lowProfile.id,
+    });
+    const agHigh = await harness.createAgent(human, {
+      workspaceId: wsA.id,
+      name: 'OpenCode Prod',
+      clientType: 'opencode',
+      profileId: highProfile.id,
+    });
+
+    const ggLow = new Glassgate({ baseUrl: harness.apiBaseUrl, token: agLow.accessToken, workspaceId: wsA.id });
+    const ggHigh = new Glassgate({ baseUrl: harness.apiBaseUrl, token: agHigh.accessToken, workspaceId: wsA.id });
+
+    // 3. Even with both profiles set to `allow`, cross-profile handoff STILL fails closed without an explicit route!
+    await expect(
+      ggLow.events.publish({ topic: 'deploy.run', summary: 'Deploy now', targetAgentId: agHigh.id }),
+    ).rejects.toThrow(/HANDOFF_ROUTE_NOT_ALLOWED|not allowed/i);
+    expect((await ggLow.inbox.agents()).agents).toEqual([]);
+
+    // 4. Add profile -> profile `allow` route (allowEscalation: false) -> MUST automatically tighten to `pending_approval`!
+    const routeRes = await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: wsA.id,
+        sourceKind: 'profile',
+        sourceId: lowProfile.id,
+        targetKind: 'profile',
+        targetId: highProfile.id,
+        effect: 'allow',
+        allowEscalation: false,
+      }),
+    });
+    expect(routeRes.status).toBe(200);
+
+    // Cross-workspace FORCE RLS on agent_handoff_routes: WS B sees 0 rows!
+    const routesSeenByB = await withWorkspaceTransaction(
+      harness.pool,
+      wsB.id,
+      async (client) => client.query('SELECT id FROM agent_handoff_routes'),
+      { role: 'glassgate_app' },
+    );
+    expect(routesSeenByB.rowCount).toBe(0);
+
+    // Now low-privilege agent sends handoff to high-privilege agent -> MUST pause as pending_approval!
+    const pausedPub = (await ggLow.events.publish({
+      topic: 'deploy.request',
+      summary: 'Please ship build 42',
+      targetAgentId: agHigh.id,
+    })) as unknown as { status: string; eventId: string; approvalStatus?: string; approvalReason?: string };
+    expect(pausedPub.status).toBe('pending_approval');
+    expect(pausedPub.approvalReason).toBe('privilege_escalation_guard');
+
+    // High-privilege agent MUST see ZERO unread messages before owner approves!
+    expect((await ggHigh.inbox.list({ unreadOnly: true })).items).toHaveLength(0);
+
+    // Owner approves the pending handoff -> immediately visible in High-privilege agent's inbox!
+    const approveRes = await fetch(`${harness.apiBaseUrl}/v1/events/bus/${pausedPub.eventId}/approve`, {
+      method: 'POST',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId: wsA.id }),
+    });
+    expect(approveRes.status).toBe(200);
+
+    const inboxAfterApprove = await ggHigh.inbox.list({ unreadOnly: true });
+    expect(inboxAfterApprove.items).toHaveLength(1);
+    expect(inboxAfterApprove.items[0]!.eventId).toBe(pausedPub.eventId);
+
+    // 5. Rejected pending handoff NEVER reaches target agent
+    const pausedPub2 = (await ggLow.events.publish({
+      topic: 'deploy.sneaky',
+      summary: 'Suspicious command',
+      targetAgentId: agHigh.id,
+    })) as unknown as { status: string; eventId: string };
+    expect(pausedPub2.status).toBe('pending_approval');
+
+    const rejectRes = await fetch(`${harness.apiBaseUrl}/v1/events/bus/${pausedPub2.eventId}/reject`, {
+      method: 'POST',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId: wsA.id }),
+    });
+    expect(rejectRes.status).toBe(200);
+    const inboxAfterReject = await ggHigh.inbox.list({ unreadOnly: false });
+    expect(inboxAfterReject.items.some((i) => i.eventId === pausedPub2.eventId)).toBe(false);
+
+    // 6. Explicit agent -> agent `deny` route overrides broader profile -> profile `allow` route!
+    const denyRes = await fetch(`${harness.apiBaseUrl}/v1/events/handoff-routes`, {
+      method: 'PUT',
+      headers: { ...human.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: wsA.id,
+        sourceKind: 'agent',
+        sourceId: agLow.id,
+        targetKind: 'agent',
+        targetId: agHigh.id,
+        effect: 'deny',
+      }),
+    });
+    expect(denyRes.status).toBe(200);
+    await expect(
+      ggLow.events.publish({ topic: 'deploy.blocked', summary: 'Should be blocked by explicit deny', targetAgentId: agHigh.id }),
+    ).rejects.toThrow(/HANDOFF_EXPLICITLY_DENIED|not allowed/i);
   });
 });

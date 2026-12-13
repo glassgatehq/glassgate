@@ -232,7 +232,7 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
       MCP_EVENT_ERROR_CODES.unsupportedProtocolVersion,
       `Unsupported MCP protocol version "${requestedVersion}"`,
       {
-        supported: ['2026-07-28', '2025-11-25', '2025-03-26'],
+        supported: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
         requested: requestedVersion,
       },
     );
@@ -260,7 +260,7 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
       reply,
       body.id,
       {
-        supportedVersions: ['2026-07-28', '2025-11-25', '2025-03-26'],
+        supportedVersions: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
         capabilities: {
           tools: { listChanged: true },
           resources: { listChanged: true },
@@ -365,6 +365,15 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
     const policy = await checkEventPolicy(pool, agent, 'mcp.events.subscribe', callbackHost);
     if (!policy.allowed) {
       jsonRpcError(reply, body.id, resolveMcpEventErrorCode('forbidden', era), `Forbidden (${policy.reasonCode})`);
+      return true;
+    }
+    if (input.name === 'agent.topic.published' && (agent.handoffRouting?.mode ?? 'off') === 'off') {
+      jsonRpcError(
+        reply,
+        body.id,
+        resolveMcpEventErrorCode('forbidden', era),
+        'Forbidden (HANDOFFS_DISABLED_FOR_PROFILE): enable Handoffs on this Security Profile in Glassgate -> Handoffs -> Permissions.',
+      );
       return true;
     }
 
