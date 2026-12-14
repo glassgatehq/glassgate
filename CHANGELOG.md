@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Full MCP `2026-07-28` Wire Compliance with Legacy Backward Compatibility (`apps/api`):**
+  - Added an era-aware MCP `2026-07-28` response decorator (`apps/api/src/routes/mcp-protocol-2026.ts`) so `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/templates/list`, `resources/read`, and `events/*` include required `resultType: "complete"` (SEP-2322), required `ttlMs` + `cacheScope: "private"` caching hints on cacheable operations (SEP-2549), `_meta["io.modelcontextprotocol/serverInfo"]` (SEP-2575), deterministic `tools/list` ordering, `Mcp-Name` header validation with SEP-2243 `=?base64?...?=` decoding (`-32020`), and SEP-2164 `-32602` error mapping for missing resources — while keeping legacy clients (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, `2024-10-07`) completely untouched.
+  - Included Glassgate's tenant- and profile-scoped dynamic `instructions` in `server/discover`, advertised accurate `tools`/`resources`/`prompts` capabilities without requiring `subscriptions/listen`, and always initialized core `McpServer` list handlers so restricted profiles return empty lists (`[]`) instead of `-32601 Method not found`.
+- **OAuth 2.1 / RFC 8252 §7.3 Dynamic Loopback Redirect URIs for CIMD & RFC 9207 Issuer Parameter (`apps/api`, `apps/web`):**
+  - Implemented RFC 8252 §7.3 loopback-port matching (`apps/api/src/oauth-redirect.ts`) across `/oauth/authorize`, `/v1/oauth/consent/info`, and `/v1/oauth/consent/decision` so native clients using static Client ID Metadata Documents (CIMD) with portless loopback URIs (such as OpenCode V2's `https://opencode.ai/oauth/opencode/client.json`) work with ephemeral ports while enforcing exact host/path/query matching, blocking non-loopback/dot-segment/fragment/credential abuse, and keeping exact `redirect_uri` verification at `/oauth/token`.
+  - Advertised `authorization_response_iss_parameter_supported: true` and emitted the RFC 9207 `iss` parameter on OAuth authorization responses (allow and deny) per MCP `2026-07-28` (SEP-2468).
+
 ## [0.5.1] - 2026-12-13
 
 ### Security

@@ -41,6 +41,11 @@ import {
 } from '../handoff-policy.js';
 import { maybeHandleMcpDiscoveryOrEvents } from './mcp-events-rpc.js';
 import {
+  collectJsonRpcMethodsById,
+  decorateTransportForMcp2026,
+  detectRequestProtocolEra,
+} from './mcp-protocol-2026.js';
+import {
   UpstreamReauthRequiredError,
   fetchExecutor,
   markConnectionReauthRequired,
@@ -778,12 +783,60 @@ export function registerMcpRoutes(
     }, { role: 'glassgate_app' });
   }
 
-  async function buildMcpServerForAgent(
+  async function loadActiveAgentRulesForAgent(
     agent: AgentAuthContext,
-    traceId: string,
-    requestedToolMode?: 'router' | 'direct',
-    iconBase?: string,
-  ) {
+    securityEpoch?: number,
+  ): Promise<ActiveAgentRule[]> {
+    const epoch =
+      typeof securityEpoch === 'number'
+        ? securityEpoch
+        : (await getSecurityState(pool)).securityEpoch;
+    return withWorkspaceTransaction(
+      pool,
+      agent.workspaceId,
+      async (client) => {
+        const res = await client.query<{
+          id: string;
+          target_kind: 'connection' | 'tool' | 'memory_vault';
+          target_id: string;
+          access_mode: 'read' | 'propose' | 'write';
+          effect: 'allow' | 'deny';
+          duration_kind: 'lease' | 'persistent';
+          remaining_uses: number | null;
+          security_epoch: string;
+          expires_at: Date | null;
+          created_at: Date;
+        }>(
+          `SELECT id, target_kind, target_id, access_mode, effect, duration_kind,
+                  remaining_uses, security_epoch, expires_at, created_at
+           FROM agent_permission_rules
+           WHERE workspace_id = $1
+             AND agent_id = $2
+             AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > now())
+             AND (remaining_uses IS NULL OR remaining_uses > 0)
+             AND (duration_kind = 'persistent' OR security_epoch = $3)
+           ORDER BY created_at DESC`,
+          [agent.workspaceId, agent.agentId, epoch],
+        );
+        return res.rows.map((r) => ({
+          id: r.id,
+          target_kind: r.target_kind,
+          target_id: r.target_id,
+          access_mode: r.access_mode,
+          effect: r.effect,
+          duration_kind: r.duration_kind,
+          remaining_uses: r.remaining_uses ?? null,
+          security_epoch: Number(r.security_epoch),
+          expires_at: r.expires_at ? r.expires_at.toISOString() : null,
+          created_at_ms: r.created_at.getTime(),
+        }));
+      },
+      { role: 'glassgate_app' },
+    );
+  }
+
+  async function loadAgentMcpBootstrapContext(agent: AgentAuthContext) {
     const [federatedTools, federatedResources, federatedPrompts, federatedConnections, allWorkspaceSkills, policyCtx, initialActiveRules] =
       await Promise.all([
         loadWorkspaceFederatedTools(agent.workspaceId),
@@ -792,7 +845,7 @@ export function registerMcpRoutes(
         loadWorkspaceFederatedConnections(agent.workspaceId),
         loadWorkspaceSkillsWithContent(agent.workspaceId),
         loadWorkspacePolicyContext(agent.workspaceId),
-        loadActiveAgentRules(),
+        loadActiveAgentRulesForAgent(agent),
       ]);
     const visibleFederated = federatedTools.filter((t) =>
       isToolPermittedByAgent(
@@ -1006,10 +1059,72 @@ export function registerMcpRoutes(
       }
     }
 
+    return {
+      federatedTools,
+      federatedResources,
+      federatedPrompts,
+      federatedConnections,
+      allWorkspaceSkills,
+      policyCtx,
+      initialActiveRules,
+      visibleFederated,
+      canReadSkills,
+      directlyVisibleSkills,
+      legacyGithubConn,
+      hasLegacyGithubConnection,
+      permittedConnections,
+      cleanConnectionInstructions,
+      connById,
+      formatConnectionBriefLabel,
+      authorizedConnIds,
+      authorizedAppNames,
+      lockedConnIds,
+      lockedConnections,
+      lockedAppNames,
+      dynamicInstructions: dynamicInstructionsParts.join(' '),
+    };
+  }
+
+  async function buildMcpServerForAgent(
+    agent: AgentAuthContext,
+    traceId: string,
+    requestedToolMode?: 'router' | 'direct',
+    iconBase?: string,
+  ) {
+    const {
+      federatedTools,
+      federatedResources,
+      federatedPrompts,
+      federatedConnections,
+      allWorkspaceSkills,
+      policyCtx,
+      initialActiveRules,
+      visibleFederated,
+      canReadSkills,
+      directlyVisibleSkills,
+      legacyGithubConn,
+      hasLegacyGithubConnection,
+      permittedConnections,
+      cleanConnectionInstructions,
+      connById,
+      formatConnectionBriefLabel,
+      authorizedConnIds,
+      authorizedAppNames,
+      lockedConnIds,
+      lockedConnections,
+      lockedAppNames,
+      dynamicInstructions,
+    } = await loadAgentMcpBootstrapContext(agent);
+
     const server = new McpServer(
       buildGlassgateMcpServerInfo(iconBase ?? config.publicUrl, config.webOrigin),
       {
-        instructions: dynamicInstructionsParts.join(' '),
+        instructions: dynamicInstructions,
+        capabilities: {
+          tools: {},
+          resources: {},
+          prompts: {},
+        },
       },
     );
     // Advertise both OpenAI ChatGPT's top-level `events` capability and SEP-3415 / Skills extensions
@@ -1322,53 +1437,7 @@ export function registerMcpRoutes(
     }
 
     async function loadActiveAgentRules(securityEpoch?: number): Promise<ActiveAgentRule[]> {
-      const epoch =
-        typeof securityEpoch === 'number'
-          ? securityEpoch
-          : (await getSecurityState(pool)).securityEpoch;
-      return withWorkspaceTransaction(
-        pool,
-        agent.workspaceId,
-        async (client) => {
-          const res = await client.query<{
-            id: string;
-            target_kind: 'connection' | 'tool' | 'memory_vault';
-            target_id: string;
-            access_mode: 'read' | 'propose' | 'write';
-            effect: 'allow' | 'deny';
-            duration_kind: 'lease' | 'persistent';
-            remaining_uses: number | null;
-            security_epoch: string;
-            expires_at: Date | null;
-            created_at: Date;
-          }>(
-            `SELECT id, target_kind, target_id, access_mode, effect, duration_kind,
-                    remaining_uses, security_epoch, expires_at, created_at
-             FROM agent_permission_rules
-             WHERE workspace_id = $1
-               AND agent_id = $2
-               AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > now())
-               AND (remaining_uses IS NULL OR remaining_uses > 0)
-               AND (duration_kind = 'persistent' OR security_epoch = $3)
-             ORDER BY created_at DESC`,
-            [agent.workspaceId, agent.agentId, epoch],
-          );
-          return res.rows.map((r) => ({
-            id: r.id,
-            target_kind: r.target_kind,
-            target_id: r.target_id,
-            access_mode: r.access_mode,
-            effect: r.effect,
-            duration_kind: r.duration_kind,
-            remaining_uses: r.remaining_uses ?? null,
-            security_epoch: Number(r.security_epoch),
-            expires_at: r.expires_at ? r.expires_at.toISOString() : null,
-            created_at_ms: r.created_at.getTime(),
-          }));
-        },
-        { role: 'glassgate_app' },
-      );
+      return loadActiveAgentRulesForAgent(agent, securityEpoch);
     }
 
     async function consumeCallLeaseUse(ruleId: string): Promise<boolean> {
@@ -7633,10 +7702,14 @@ export function registerMcpRoutes(
       config,
       agent: auth.agent,
       metaBase,
+      buildInstructions: async () => (await loadAgentMcpBootstrapContext(auth.agent)).dynamicInstructions,
     });
     if (handledEventOrDiscover) {
       return;
     }
+
+    // Detect protocol era BEFORE rewriting header for @modelcontextprotocol/sdk v1.32.2 compatibility
+    const protocolEra = detectRequestProtocolEra(req, req.body);
 
     // Allow MCP 2026-07-28 clients to invoke tools/resources/prompts seamlessly while SDK v1.32.2 handles core methods
     if (req.raw.headers['mcp-protocol-version'] === '2026-07-28') {
@@ -7659,6 +7732,12 @@ export function registerMcpRoutes(
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
+    if (protocolEra === '2026-07-28') {
+      decorateTransportForMcp2026(transport, {
+        requestMethodsById: collectJsonRpcMethodsById(req.body),
+        serverInfo: buildGlassgateMcpServerInfo(metaBase, config.webOrigin) as unknown as Record<string, unknown>,
+      });
+    }
     await server.connect(transport);
     await transport.handleRequest(req.raw, reply.raw, req.body);
     reply.hijack();
