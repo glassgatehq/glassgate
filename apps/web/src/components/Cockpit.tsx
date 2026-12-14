@@ -2523,6 +2523,8 @@ export function Cockpit({
                   connectionId?: string;
                   displayName?: string;
                   mcpUrl?: string;
+                  allowedResources?: string[];
+                  projectRef?: string | null;
                   clientId?: string;
                   clientSecret?: string;
                 }) => {
@@ -2593,12 +2595,20 @@ export function Cockpit({
                   return res.tool;
                 }}
                 onUpdateConnection={async (connectionId, input) => {
-                  await apiFetch(`/v1/connections/${connectionId}`, {
+                  const res = await apiFetch<{
+                    connection?: {
+                      id: string;
+                      display_name: string;
+                      base_url?: string | null;
+                      allowed_resources: string[];
+                    };
+                  }>(`/v1/connections/${connectionId}`, {
                     method: 'PATCH',
                     token,
                     body: JSON.stringify({ workspaceId, ...input }),
                   });
                   await refreshAll(token, workspaceId);
+                  return res;
                 }}
                 onSyncTools={async (connectionId) => {
                   try {
@@ -2630,6 +2640,7 @@ export function Cockpit({
                       secretValue: input.secretValue,
                       allowedScopes: ['read', 'write_with_approval'],
                       allowedResources: input.allowedResources,
+                      ...(input.projectRef !== undefined ? { projectRef: input.projectRef } : {}),
                     }),
                   });
                   if (created.connectionId && input.baseUrl) {

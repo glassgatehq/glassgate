@@ -56,7 +56,12 @@ import {
   rulesForWorkspaceCeiling,
   type WorkspaceSafetyCeiling,
 } from '@glassgate/policy';
-import { resolvePinnedHostsForProvider, recordAccessReceipt } from '@glassgate/integrations';
+import {
+  InvalidConnectorConfigError,
+  resolvePinnedHostsForProvider,
+  resolveProviderMcpConnectionConfig,
+  recordAccessReceipt,
+} from '@glassgate/integrations';
 import {
   ApprovalError,
   applyApprovalGrantRule,
@@ -3676,71 +3681,142 @@ export function registerCoreRoutes(
     const body = UpdateConnectionSchema.parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
-    const updated = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
-      const res = await client.query<{
-        id: string;
-        provider: string;
-        base_url: string | null;
-        display_name: string;
-        allowed_resources: string[];
-      }>(
-        `UPDATE connections
-         SET display_name = COALESCE($3, display_name),
-             allowed_resources = COALESCE($4::jsonb, allowed_resources),
-             status = CASE WHEN $5::boolean THEN 'active' ELSE status END,
-             revoked_at = CASE WHEN $5::boolean THEN NULL ELSE revoked_at END,
-             upstream_revocation_status = CASE WHEN $5::boolean THEN 'not_revoked' ELSE upstream_revocation_status END
-         WHERE id = $1 AND workspace_id = $2
-         RETURNING id, provider, base_url, display_name, allowed_resources`,
-        [
-          connId,
-          body.workspaceId,
-          body.displayName ?? null,
-          body.allowedResources ? JSON.stringify(body.allowedResources) : null,
-          Boolean(body.secretValue),
-        ],
-      );
-      const row = res.rows[0];
-      if (!row) return null;
-
-      let credentialRefId: string | null = null;
-      let pinnedHosts: string[] = [];
-      if (body.secretValue) {
-        pinnedHosts = resolvePinnedHostsForProvider(row.provider, row.base_url ?? undefined);
-        const existingRef = await client.query<{ id: string }>(
-          `SELECT id FROM credential_refs
-           WHERE connection_id = $1 AND workspace_id = $2
-           ORDER BY created_at DESC LIMIT 1`,
+    let updated:
+      | {
+          row: {
+            id: string;
+            provider: string;
+            base_url: string | null;
+            display_name: string;
+            allowed_resources: string[];
+          };
+          credentialRefId: string | null;
+          pinnedHosts: string[];
+        }
+      | null;
+    try {
+      updated = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
+        const existingRes = await client.query<{
+          id: string;
+          provider: string;
+          base_url: string | null;
+          display_name: string;
+          allowed_resources: string[];
+        }>(
+          'SELECT id, provider, base_url, display_name, allowed_resources FROM connections WHERE id = $1 AND workspace_id = $2',
           [connId, body.workspaceId],
         );
-        const nextKind = 'encrypted_secret';
-        if (existingRef.rows[0]) {
-          credentialRefId = existingRef.rows[0].id;
-          await client.query(
-            `UPDATE credential_refs
-             SET kind = $3,
-                 revoked_at = NULL,
-                 allowed_hosts = $4::jsonb
-             WHERE id = $1 AND workspace_id = $2`,
-            [credentialRefId, body.workspaceId, nextKind, JSON.stringify(pinnedHosts)],
-          );
-        } else {
-          const inserted = await client.query<{ id: string }>(
-            `INSERT INTO credential_refs (workspace_id, connection_id, kind, alias, allowed_hosts)
-             VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING id`,
-            [
-              body.workspaceId,
-              connId,
-              nextKind,
-              `${row.provider}_${connId.slice(0, 8)}`,
-              JSON.stringify(pinnedHosts),
-            ],
-          );
-          credentialRefId = inserted.rows[0]!.id;
+        const existing = existingRes.rows[0];
+        if (!existing) return null;
+
+        let nextAllowedResources: string[] | null = null;
+        if (body.allowedResources !== undefined || body.projectRef !== undefined) {
+          if (existing.provider.toLowerCase() === 'supabase') {
+            const currentCfg = resolveProviderMcpConnectionConfig({
+              provider: existing.provider,
+              mcpUrl: existing.base_url,
+              allowedResources: Array.isArray(existing.allowed_resources) ? existing.allowed_resources : [],
+              clearProjectRefWhenEmpty: false,
+            });
+            const requestedCfg = resolveProviderMcpConnectionConfig({
+              provider: existing.provider,
+              mcpUrl: existing.base_url,
+              allowedResources: body.allowedResources,
+              projectRef: body.projectRef,
+              clearProjectRefWhenEmpty: true,
+            });
+            if ((requestedCfg.projectRef ?? null) !== (currentCfg.projectRef ?? null)) {
+              throw new InvalidConnectorConfigError(
+                'SUPABASE_PROJECT_REF_IMMUTABLE',
+                'Supabase project scope can only be set when connecting so your sign-in and available actions stay in sync. Connect another Supabase account to use a different project.',
+              );
+            }
+          } else {
+            const resolvedCfg = resolveProviderMcpConnectionConfig({
+              provider: existing.provider,
+              mcpUrl: existing.base_url,
+              allowedResources: body.allowedResources,
+              projectRef: body.projectRef,
+              clearProjectRefWhenEmpty: true,
+            });
+            nextAllowedResources = resolvedCfg.allowedResources ?? [];
+          }
         }
+
+        const res = await client.query<{
+          id: string;
+          provider: string;
+          base_url: string | null;
+          display_name: string;
+          allowed_resources: string[];
+        }>(
+          `UPDATE connections
+           SET display_name = COALESCE($3, display_name),
+               allowed_resources = COALESCE($4::jsonb, allowed_resources),
+               status = CASE WHEN $5::boolean THEN 'active' ELSE status END,
+               revoked_at = CASE WHEN $5::boolean THEN NULL ELSE revoked_at END,
+               upstream_revocation_status = CASE WHEN $5::boolean THEN 'not_revoked' ELSE upstream_revocation_status END
+           WHERE id = $1 AND workspace_id = $2
+           RETURNING id, provider, base_url, display_name, allowed_resources`,
+          [
+            connId,
+            body.workspaceId,
+            body.displayName ?? null,
+            nextAllowedResources !== null ? JSON.stringify(nextAllowedResources) : null,
+            Boolean(body.secretValue),
+          ],
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+
+        let credentialRefId: string | null = null;
+        let pinnedHosts: string[] = [];
+        if (body.secretValue) {
+          pinnedHosts = resolvePinnedHostsForProvider(row.provider, row.base_url ?? undefined);
+          const existingRef = await client.query<{ id: string }>(
+            `SELECT id FROM credential_refs
+             WHERE connection_id = $1 AND workspace_id = $2
+             ORDER BY created_at DESC LIMIT 1`,
+            [connId, body.workspaceId],
+          );
+          const nextKind = 'encrypted_secret';
+          if (existingRef.rows[0]) {
+            credentialRefId = existingRef.rows[0].id;
+            await client.query(
+              `UPDATE credential_refs
+               SET kind = $3,
+                   revoked_at = NULL,
+                   allowed_hosts = $4::jsonb
+               WHERE id = $1 AND workspace_id = $2`,
+              [credentialRefId, body.workspaceId, nextKind, JSON.stringify(pinnedHosts)],
+            );
+          } else {
+            const inserted = await client.query<{ id: string }>(
+              `INSERT INTO credential_refs (workspace_id, connection_id, kind, alias, allowed_hosts)
+               VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING id`,
+              [
+                body.workspaceId,
+                connId,
+                nextKind,
+                `${row.provider}_${connId.slice(0, 8)}`,
+                JSON.stringify(pinnedHosts),
+              ],
+            );
+            credentialRefId = inserted.rows[0]!.id;
+          }
+        }
+        return { row, credentialRefId, pinnedHosts };
+      }, { role: 'glassgate_app' });
+    } catch (err) {
+      if (err instanceof InvalidConnectorConfigError) {
+        return reply.code(400).send({
+          code: err.code,
+          message: err.message,
+          requestId: req.id,
+        });
       }
-      return { row, credentialRefId, pinnedHosts };
-    }, { role: 'glassgate_app' });
+      throw err;
+    }
 
     if (!updated) {
       return reply.code(404).send({ code: 'NOT_FOUND', message: 'Connection not found', requestId: req.id });
@@ -3774,6 +3850,7 @@ export function registerCoreRoutes(
       connection: {
         id: updated.row.id,
         display_name: updated.row.display_name,
+        base_url: updated.row.base_url,
         allowed_resources: updated.row.allowed_resources,
       },
     };
@@ -3785,7 +3862,28 @@ export function registerCoreRoutes(
     const input = CreateConnectionSchema.parse(req.body);
     if (!(await requireWorkspaceRole(pool, human.userId, input.workspaceId, ['owner'], reply, req.id))) return;
 
-    const pinnedHosts = resolvePinnedHostsForProvider(input.provider, input.baseUrl);
+    let resolvedCfg;
+    try {
+      resolvedCfg = resolveProviderMcpConnectionConfig({
+        provider: input.provider,
+        mcpUrl: input.baseUrl,
+        allowedResources: input.allowedResources,
+        projectRef: input.projectRef,
+        clearProjectRefWhenEmpty: false,
+      });
+    } catch (err) {
+      if (err instanceof InvalidConnectorConfigError) {
+        return reply.code(400).send({
+          code: err.code,
+          message: err.message,
+          requestId: req.id,
+        });
+      }
+      throw err;
+    }
+    const resolvedBaseUrl = resolvedCfg.mcpUrl ?? input.baseUrl;
+    const resolvedAllowedResources = resolvedCfg.allowedResources ?? input.allowedResources;
+    const pinnedHosts = resolvePinnedHostsForProvider(input.provider, resolvedBaseUrl);
 
     const created = await withWorkspaceTransaction(pool, input.workspaceId, async (client) => {
       const connRes = await client.query<{ id: string }>(
@@ -3795,9 +3893,9 @@ export function registerCoreRoutes(
           input.workspaceId,
           input.provider,
           input.displayName,
-          input.baseUrl ?? null,
+          resolvedBaseUrl ?? null,
           JSON.stringify(input.allowedScopes),
-          JSON.stringify(input.allowedResources),
+          JSON.stringify(resolvedAllowedResources),
         ],
       );
       const connectionId = connRes.rows[0]!.id;
@@ -3805,7 +3903,7 @@ export function registerCoreRoutes(
         connectionId,
         provider: input.provider,
         displayName: input.displayName,
-        baseUrl: input.baseUrl ?? null,
+        baseUrl: resolvedBaseUrl ?? null,
       });
 
       const refRes = await client.query<{ id: string }>(

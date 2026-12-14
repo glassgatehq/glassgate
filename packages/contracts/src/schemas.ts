@@ -169,7 +169,22 @@ export const CreateConnectionSchema = z.object({
   baseUrl: z.string().url().optional(),
   allowedScopes: z.array(z.string().min(1)).default([]),
   allowedResources: z.array(z.string().min(1)).default([]),
+  projectRef: z.string().max(64).optional(),
 });
+
+/** Valid Supabase project ref format (e.g. `abcdefghijklmnopqrst`, local/branch refs). */
+export const SUPABASE_PROJECT_REF_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** Extracts a valid `project_ref` query parameter from a Supabase MCP URL, if present. */
+export function extractSupabaseProjectRefFromUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    const ref = new URL(rawUrl).searchParams.get('project_ref')?.trim() ?? '';
+    return ref && SUPABASE_PROJECT_REF_REGEX.test(ref) ? ref : null;
+  } catch {
+    return null;
+  }
+}
 
 export const MemoryVaultAccessSchema = z.enum(['ask_read', 'read', 'propose', 'write']);
 export type MemoryVaultAccess = z.infer<typeof MemoryVaultAccessSchema>;
@@ -945,6 +960,7 @@ export const UpdateConnectionSchema = z.object({
   workspaceId: UuidSchema.default(DEFAULT_DEMO_WORKSPACE_ID),
   displayName: z.string().min(1).max(120).optional(),
   allowedResources: z.array(z.string().min(1)).optional(),
+  projectRef: z.string().max(64).nullable().optional(),
   secretValue: z.string().min(1).optional(),
 });
 export type UpdateConnection = z.infer<typeof UpdateConnectionSchema>;

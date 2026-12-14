@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { SUPABASE_PROJECT_REF_REGEX, extractSupabaseProjectRefFromUrl } from '@glassgate/contracts';
 import { sanitizeOAuthAuthorizeUrl } from '../../lib/safe-url';
 import {
   AlertTriangle,
@@ -214,9 +215,9 @@ const CATALOG: CatalogItem[] = [
     domain: 'supabase.com',
     simpleIconSlug: 'supabase',
     defaultResources: 'default-project',
-    resourceLabel: 'Scope limit: Supabase projects (optional)',
-    resourceHelp: 'Choose which Supabase project refs AI clients can access.',
-    resourcePlaceholder: 'proj-ref',
+    resourceLabel: 'Project ref (optional)',
+    resourceHelp: 'Pin this connection to a single Supabase project via ?project_ref=. Leave blank for all projects.',
+    resourcePlaceholder: 'e.g. abcdefghijklmnopqrst',
     fallbackIcon: <Database className="size-4" />,
   },
   {
@@ -1214,6 +1215,42 @@ const OAUTH_APP_PROVIDERS = new Set([
   'spotify',
 ]);
 
+function getConnectionScopeEntries(conn: ConnectionItem): string[] {
+  const cleaned = (conn.allowed_resources ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => Boolean(entry) && !/^https?:\/\//i.test(entry));
+  if (cleaned.length > 0) return cleaned;
+  if (conn.provider.toLowerCase() === 'supabase') {
+    const urlRef = extractSupabaseProjectRefFromUrl(conn.base_url);
+    return urlRef ? [urlRef] : [];
+  }
+  return [];
+}
+
+function validateSupabaseProjectRefInput(raw: string): { ref: string | null; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ref: null, error: null };
+  const parts = trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length > 1) {
+    return {
+      ref: null,
+      error:
+        'Supabase MCP supports scoping a connection to one project ref (?project_ref=). Leave blank for all projects, or add a second Supabase connection.',
+    };
+  }
+  const candidate = parts[0] ?? trimmed;
+  if (!SUPABASE_PROJECT_REF_REGEX.test(candidate)) {
+    return {
+      ref: null,
+      error: 'Enter a valid Supabase Project ID (letters, numbers, hyphens, or underscores).',
+    };
+  }
+  return { ref: candidate, error: null };
+}
+
 function resolveConnectedBrand(c: ConnectionItem, meta?: CatalogItem): {
   domain?: string;
   simpleIconSlug?: string;
@@ -1459,6 +1496,7 @@ export function ConnectionsView({
     baseUrl?: string;
     secretValue?: string;
     allowedResources: string[];
+    projectRef?: string;
   }) => Promise<{ connectionId?: string } | void>;
   onRevoke: (id: string) => Promise<void>;
   onDiscoverMcp?: (input: {
@@ -1490,6 +1528,8 @@ export function ConnectionsView({
     connectionId?: string;
     displayName?: string;
     mcpUrl?: string;
+    allowedResources?: string[];
+    projectRef?: string | null;
     clientId?: string;
     clientSecret?: string;
   }) => Promise<{
@@ -1513,8 +1553,18 @@ export function ConnectionsView({
   ) => Promise<{ id: string; access_mode: string; access_mode_override?: string | null; approved_by_owner?: boolean }>;
   onUpdateConnection?: (
     connectionId: string,
-    input: { displayName?: string; allowedResources?: string[]; secretValue?: string },
-  ) => Promise<void>;
+    input: { displayName?: string; allowedResources?: string[]; projectRef?: string | null; secretValue?: string },
+  ) => Promise<
+    | {
+        connection?: {
+          id: string;
+          display_name: string;
+          base_url?: string | null;
+          allowed_resources: string[];
+        };
+      }
+    | void
+  >;
   onSyncTools?: (
     connectionId: string,
   ) => Promise<{ toolsCount: number; tools: Array<{ name: string; description?: string }> }>;
@@ -1578,6 +1628,16 @@ export function ConnectionsView({
   const [oauthClientId, setOauthClientId] = useState('');
   const [oauthClientSecret, setOauthClientSecret] = useState('');
   const [showOauthAppInputs, setShowOauthAppInputs] = useState(false);
+  const customOAuthSectionRef = useRef<HTMLDivElement | null>(null);
+
+  function openCustomOAuthAppInputs() {
+    setShowMoreConnectOptions(true);
+    setShowOauthAppInputs(true);
+    requestAnimationFrame(() => {
+      customOAuthSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      customOAuthSectionRef.current?.querySelector<HTMLInputElement>('input[data-custom-oauth-client-id]')?.focus();
+    });
+  }
   const [connectTab, setConnectTab] = useState<'oauth' | 'token'>('oauth');
   const [pendingAuthorizeUrl, setPendingAuthorizeUrl] = useState<string | null>(null);
   const [discoveredTools, setDiscoveredTools] = useState<Array<{ name: string; description?: string }> | null>(null);
@@ -1824,7 +1884,7 @@ export function ConnectionsView({
   async function openDetailsSheet(conn: ConnectionItem) {
     setDetailsConn(conn);
     setEditDisplayName(conn.display_name);
-    setEditResources(conn.allowed_resources.join(', '));
+    setEditResources(getConnectionScopeEntries(conn).join(', '));
     setDetailsMsg(null);
     setReconnectError(null);
     setReconnectAuthUrl(null);
@@ -1963,12 +2023,13 @@ export function ConnectionsView({
 
                 const appLabels = getConnectionAppLabels(c, meta?.name);
                 const rowTitle = isMultiAccount ? group.appName : c.display_name;
+                const singleScopeEntries = getConnectionScopeEntries(c);
                 const scopeText = isMultiAccount
                   ? profiles.length > 0
                     ? `${accountsInProfilesCount} of ${group.accounts.length} in profiles`
                     : `${group.accounts.length} accounts`
-                  : c.allowed_resources.length > 0 && !c.allowed_resources[0]?.startsWith('http')
-                    ? c.allowed_resources.join(', ')
+                  : singleScopeEntries.length > 0
+                    ? singleScopeEntries.join(', ')
                     : null;
 
                 return (
@@ -2363,9 +2424,17 @@ export function ConnectionsView({
           const isOpenPublicMcp =
             modalItem.provider === 'context7' ||
             modalItem.provider === 'deepwiki';
+          const isSupabaseModal = modalItem.provider === 'supabase';
+          const supabaseProjectValidation = isSupabaseModal
+            ? validateSupabaseProjectRefInput(resourceInput)
+            : { ref: null, error: null };
 
           async function triggerOAuthConnect() {
             if (!onStartOAuth || !modalItem) return;
+            if (isSupabaseModal && supabaseProjectValidation.error) {
+              setOauthError(supabaseProjectValidation.error);
+              return;
+            }
             setStartingOAuth(true);
             setOauthError(null);
             setPendingAuthorizeUrl(null);
@@ -2381,10 +2450,22 @@ export function ConnectionsView({
                 : baseUrlInput.trim() && baseUrlInput.trim() !== defaultProviderUrl
                   ? baseUrlInput.trim()
                   : undefined;
+              const parsedResources = isSupabaseModal
+                ? supabaseProjectValidation.ref
+                  ? [supabaseProjectValidation.ref]
+                  : []
+                : resourceInput
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
               const res = await onStartOAuth({
                 provider: modalItem.provider,
                 displayName: chosenDisplayName,
                 mcpUrl: customMcpUrl,
+                ...(parsedResources.length > 0 ? { allowedResources: parsedResources } : {}),
+                ...(isSupabaseModal && supabaseProjectValidation.ref
+                  ? { projectRef: supabaseProjectValidation.ref }
+                  : {}),
                 clientId: oauthClientId.trim() || undefined,
                 clientSecret: oauthClientSecret.trim() || undefined,
               });
@@ -2446,6 +2527,7 @@ export function ConnectionsView({
                 if (showOAuthAction) {
                   if (
                     startingOAuth ||
+                    (isSupabaseModal && Boolean(supabaseProjectValidation.error)) ||
                     (needsOneTimeOAuthSetup && !oauthClientId.trim()) ||
                     (!needsOneTimeOAuthSetup && needsManualUrl && !baseUrlInput.trim())
                   ) {
@@ -2454,20 +2536,32 @@ export function ConnectionsView({
                   void triggerOAuthConnect();
                   return;
                 }
+                if (isSupabaseModal && supabaseProjectValidation.error) {
+                  setOauthError(supabaseProjectValidation.error);
+                  return;
+                }
                 setSaving(true);
                 setOauthError(null);
                 try {
                   const chosenName = displayName.trim() || shortName;
                   const chosenUrl = baseUrlInput.trim() || defaultProviderUrl || undefined;
+                  const parsedResources = isSupabaseModal
+                    ? supabaseProjectValidation.ref
+                      ? [supabaseProjectValidation.ref]
+                      : []
+                    : resourceInput
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
                   const created = await onCreate({
                     provider: modalItem.provider,
                     displayName: chosenName,
                     baseUrl: chosenUrl,
                     secretValue: secretTokenInput.trim() || undefined,
-                    allowedResources: resourceInput
-                      .split(',')
-                      .map((s) => s.trim())
-                      .filter(Boolean),
+                    allowedResources: parsedResources,
+                    ...(isSupabaseModal && supabaseProjectValidation.ref
+                      ? { projectRef: supabaseProjectValidation.ref }
+                      : {}),
                   });
                   setModalItem(null);
                   if (created && typeof created === 'object' && created.connectionId) {
@@ -2822,6 +2916,97 @@ export function ConnectionsView({
                   </div>
                 )}
 
+                {!needsOneTimeOAuthSetup && isSupabaseModal && (
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="conn-supabase-project-ref" className="text-xs text-muted-foreground">
+                      Project ref (optional)
+                    </Label>
+                    <Input
+                      id="conn-supabase-project-ref"
+                      data-testid="supabase-project-ref-input"
+                      value={resourceInput}
+                      onChange={(e) => {
+                        setResourceInput(e.target.value);
+                        if (oauthError) setOauthError(null);
+                      }}
+                      placeholder={modalItem.resourcePlaceholder}
+                      className="h-9 rounded-xl font-mono text-xs"
+                    />
+                    {supabaseProjectValidation.error ? (
+                      <p className="text-[11px] leading-relaxed text-destructive">
+                        {supabaseProjectValidation.error}
+                      </p>
+                    ) : supabaseProjectValidation.ref ? (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Focuses this connection on one project by attaching{' '}
+                        <code className="whitespace-nowrap rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-foreground">
+                          ?project_ref={supabaseProjectValidation.ref}
+                        </code>
+                        .
+                      </p>
+                    ) : (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Leave blank for all projects, or paste one Project ID from Supabase Project Settings to focus this connection on a single project.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {!needsOneTimeOAuthSetup && isSupabaseModal && Boolean(onStartOAuth) && (
+                  <div
+                    data-testid="supabase-scoped-app-tip"
+                    className="flex flex-col gap-2 rounded-2xl border border-border/80 bg-muted/30 px-3.5 py-2.5 text-[11px] leading-relaxed text-muted-foreground"
+                  >
+                    <div className="flex items-start gap-2">
+                      <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                      <div className="min-w-0 flex-1">
+                        <span className="font-medium text-foreground">Want stricter project limits? </span>
+                        Quick sign-in grants access to your whole Supabase organization (even with a project ref above). For harder limits, create your own OAuth app in Supabase so you can choose exact projects and permissions when signing in.
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 pl-5.5">
+                      <button
+                        type="button"
+                        onClick={openCustomOAuthAppInputs}
+                        className="font-medium text-primary hover:underline cursor-pointer"
+                      >
+                        Use my own OAuth app
+                      </button>
+                      <a
+                        href={serverMeta?.oauthSetupUrl ?? 'https://supabase.com/dashboard/org/_/apps'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-muted-foreground hover:text-foreground hover:underline"
+                      >
+                        Create OAuth app in Supabase ↗
+                      </a>
+                    </div>
+                  </div>
+                )}
+
+                {!needsOneTimeOAuthSetup &&
+                  isDirectOAuth &&
+                  !isOpenPublicMcp &&
+                  !isSupabaseModal &&
+                  Boolean(onStartOAuth) && (
+                    <div
+                      data-testid="scoped-app-general-tip"
+                      className="flex items-start gap-2 rounded-xl border border-border/70 bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground"
+                    >
+                      <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/90" />
+                      <p className="min-w-0 flex-1">
+                        Want narrower access? If {shortName} lets you create your own OAuth app, you can connect with limited permissions instead of a general sign-in.{' '}
+                        <button
+                          type="button"
+                          onClick={openCustomOAuthAppInputs}
+                          className="font-medium text-foreground underline underline-offset-2 hover:text-primary cursor-pointer"
+                        >
+                          Use your own OAuth app
+                        </button>
+                      </p>
+                    </div>
+                  )}
+
                 {!needsOneTimeOAuthSetup && (() => {
                   const isAdvancedOpen = showMoreConnectOptions || showOauthAppInputs;
                   return (
@@ -2843,7 +3028,11 @@ export function ConnectionsView({
                 })()}
 
                 {!needsOneTimeOAuthSetup && (showMoreConnectOptions || showOauthAppInputs) && (
-                  <div className="flex flex-col gap-2.5 rounded-2xl border border-border/80 bg-muted/20 p-3 max-h-[38vh] overflow-y-auto">
+                  <div
+                    className={`flex flex-col gap-2.5 rounded-2xl border border-border/80 bg-muted/20 p-3 overflow-y-auto ${
+                      isSupabaseModal ? 'max-h-[28vh]' : 'max-h-[38vh]'
+                    }`}
+                  >
                     <div className="flex flex-col gap-1">
                       <Label htmlFor="conn-name" className="text-xs">Name (optional)</Label>
                       <Input
@@ -2882,10 +3071,28 @@ export function ConnectionsView({
                     </div>
 
                     {Boolean(onStartOAuth) && (
-                      <div className="flex flex-col gap-1.5 pt-1.5 border-t border-border/60">
-                        <span className="text-xs font-medium text-muted-foreground">
-                          Custom OAuth credentials (optional)
-                        </span>
+                      <div
+                        ref={customOAuthSectionRef}
+                        className="flex flex-col gap-1.5 pt-1.5 border-t border-border/60"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-foreground">
+                            Use your own OAuth app (optional)
+                          </span>
+                          {serverMeta?.oauthSetupUrl && (
+                            <a
+                              href={serverMeta.oauthSetupUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[11px] font-medium text-primary hover:underline shrink-0"
+                            >
+                              Open {shortName} OAuth apps ↗
+                            </a>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          Paste credentials from an OAuth app you created in {shortName} to limit which projects or permissions are shared.
+                        </p>
                         <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-1">
                           <span className="text-[11px] text-muted-foreground shrink-0">Redirect URL</span>
                           <code className="flex-1 truncate font-mono text-[11px] select-all">
@@ -2895,6 +3102,7 @@ export function ConnectionsView({
                         </div>
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           <Input
+                            data-custom-oauth-client-id="true"
                             value={oauthClientId}
                             onChange={(e) => setOauthClientId(e.target.value)}
                             placeholder="Client ID"
@@ -2911,18 +3119,20 @@ export function ConnectionsView({
                       </div>
                     )}
 
-                    <div className="flex flex-col gap-1">
-                      <Label htmlFor="conn-res" className="text-xs">
-                        Scope limit (optional)
-                      </Label>
-                      <Input
-                        id="conn-res"
-                        value={resourceInput}
-                        onChange={(e) => setResourceInput(e.target.value)}
-                        placeholder={modalItem.resourcePlaceholder}
-                        className="h-8 rounded-lg text-xs"
-                      />
-                    </div>
+                    {!isSupabaseModal && (
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="conn-res" className="text-xs">
+                          Scope limit (optional)
+                        </Label>
+                        <Input
+                          id="conn-res"
+                          value={resourceInput}
+                          onChange={(e) => setResourceInput(e.target.value)}
+                          placeholder={modalItem.resourcePlaceholder}
+                          className="h-8 rounded-lg text-xs"
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2934,6 +3144,7 @@ export function ConnectionsView({
                     className="h-11 w-full rounded-xl font-medium"
                     disabled={
                       startingOAuth ||
+                      (isSupabaseModal && Boolean(supabaseProjectValidation.error)) ||
                       (needsOneTimeOAuthSetup && !oauthClientId.trim()) ||
                       (!needsOneTimeOAuthSetup && needsManualUrl && !baseUrlInput.trim())
                     }
@@ -2962,6 +3173,7 @@ export function ConnectionsView({
                     className="h-11 w-full rounded-xl font-medium"
                     disabled={
                       saving ||
+                      (isSupabaseModal && Boolean(supabaseProjectValidation.error)) ||
                       (needsOneTimeOAuthSetup && connectTab === 'token' && !secretTokenInput.trim()) ||
                       (!needsOneTimeOAuthSetup && needsManualUrl && !baseUrlInput.trim())
                     }
@@ -3564,30 +3776,45 @@ export function ConnectionsView({
                 );
               })()}
 
-              {onUpdateConnection && showAccountSettings && (
+              {onUpdateConnection && showAccountSettings && (() => {
+                const isSupabaseEdit = detailsConn.provider.toLowerCase() === 'supabase';
+                const currentSupabaseRefs = isSupabaseEdit ? getConnectionScopeEntries(detailsConn) : [];
+                return (
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
                     setSavingDetails(true);
                     setDetailsMsg(null);
+                    setReconnectError(null);
                     try {
-                      const nextResources = editResources
-                        .split(',')
-                        .map((s) => s.trim())
-                        .filter(Boolean);
-                      await onUpdateConnection(detailsConn.id, {
+                      const nextResources = isSupabaseEdit
+                        ? undefined
+                        : editResources
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                      const updated = await onUpdateConnection(detailsConn.id, {
                         displayName: editDisplayName.trim() || detailsConn.display_name,
-                        allowedResources: nextResources,
+                        ...(nextResources !== undefined ? { allowedResources: nextResources } : {}),
                       });
+                      const nextDisplayName =
+                        updated?.connection?.display_name ?? (editDisplayName.trim() || detailsConn.display_name);
+                      const nextAllowedResources =
+                        updated?.connection?.allowed_resources ?? nextResources ?? detailsConn.allowed_resources;
+                      const nextBaseUrl =
+                        updated?.connection && 'base_url' in updated.connection
+                          ? (updated.connection.base_url ?? null)
+                          : detailsConn.base_url;
                       setDetailsConn({
                         ...detailsConn,
-                        display_name: editDisplayName.trim() || detailsConn.display_name,
-                        allowed_resources: nextResources,
+                        display_name: nextDisplayName,
+                        base_url: nextBaseUrl,
+                        allowed_resources: nextAllowedResources,
                       });
                       setShowAccountSettings(false);
                       setDetailsMsg('Saved changes.');
                     } catch (err) {
-                      setDetailsMsg(err instanceof Error ? err.message : 'Save failed');
+                      setReconnectError(err instanceof Error ? err.message : 'Save failed');
                     } finally {
                       setSavingDetails(false);
                     }
@@ -3604,16 +3831,33 @@ export function ConnectionsView({
                       className="h-8 text-xs"
                     />
                   </div>
-                  <div className="flex flex-col gap-1">
-                    <Label htmlFor="det-res" className="text-xs">Limit to specific items (optional)</Label>
-                    <Input
-                      id="det-res"
-                      value={editResources}
-                      onChange={(e) => setEditResources(e.target.value)}
-                      placeholder={detailsCatalogItem?.resourcePlaceholder ?? 'Leave blank for full access'}
-                      className="h-8 text-xs"
-                    />
-                  </div>
+                  {isSupabaseEdit ? (
+                    <div
+                      data-testid="supabase-project-scope-readonly"
+                      className="flex flex-col gap-1 rounded-lg border border-border/70 bg-muted/25 px-3 py-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-foreground">Project scope</span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {currentSupabaseRefs[0] ?? 'All projects'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Set when connecting so your sign-in and available actions stay in sync. To use a different project, add another Supabase connection.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <Label htmlFor="det-res" className="text-xs">Limit to specific items (optional)</Label>
+                      <Input
+                        id="det-res"
+                        value={editResources}
+                        onChange={(e) => setEditResources(e.target.value)}
+                        placeholder={detailsCatalogItem?.resourcePlaceholder ?? 'Leave blank for full access'}
+                        className="h-8 text-xs"
+                      />
+                    </div>
+                  )}
                   <div className="flex items-center justify-end gap-2">
                     <Button type="button" size="sm" variant="ghost" onClick={() => setShowAccountSettings(false)}>
                       Cancel
@@ -3623,7 +3867,8 @@ export function ConnectionsView({
                     </Button>
                   </div>
                 </form>
-              )}
+                );
+              })()}
 
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -3864,9 +4109,10 @@ export function ConnectionsView({
                     )}
                     <div>
                       access_limit:{' '}
-                      {detailsConn.allowed_resources.length > 0 && !detailsConn.allowed_resources[0]?.startsWith('http')
-                        ? detailsConn.allowed_resources.join(', ')
-                        : 'full account'}
+                      {(() => {
+                        const scopeEntries = getConnectionScopeEntries(detailsConn);
+                        return scopeEntries.length > 0 ? scopeEntries.join(', ') : 'full account';
+                      })()}
                     </div>
                     {detailsConn.base_url && <div className="break-all">endpoint: {detailsConn.base_url}</div>}
                     {detailsConn.alias && <div>vault_alias: {detailsConn.alias}</div>}

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Supabase Optional `project_ref` Attachment at Connect Time & Scoped-App Guidance (`@glassgate/contracts`, `@glassgate/integrations`, `@glassgate/database`, `apps/api`, `apps/web`):**
+  - Added additive forward-only migration `0036_upstream_oauth_allowed_resources.sql` persisting `allowed_resources` on `upstream_oauth_states` so OAuth connections preserve user-configured scope limits across the redirect/callback flow.
+  - Added `resolveProviderMcpConnectionConfig` (`@glassgate/integrations`) to automatically attach `?project_ref=<ref>` to the Supabase MCP endpoint (`https://mcp.supabase.com/mcp`) whenever an optional project ref is supplied at connect time (via general OAuth sign-in, custom OAuth app sign-in, or token creation), while preserving other query parameters (such as `read_only=true`), rejecting invalid or multi-project values fail-closed (`INVALID_SUPABASE_PROJECT_REF`), and preventing post-connect project-ref mutation on `PATCH /v1/connections/:id` (`SUPABASE_PROJECT_REF_IMMUTABLE`) so OAuth resource bindings and discovered tools stay in sync.
+  - Surfaced **Project ref (optional)** directly in the **Connect Supabase** modal (kept read-only after connecting in **Manage App → Edit**) and added plain-language guidance in the Connect modal recommending a custom scoped app on Supabase (and noting custom-app support for other OAuth providers) so users know they can limit access at the provider instead of granting broad account-wide sign-in.
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed

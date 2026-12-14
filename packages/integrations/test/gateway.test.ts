@@ -4,6 +4,7 @@ import {
   CONNECTOR_CATALOG,
   DEFAULT_MCP_TOOL_TIMEOUT_MS,
   GMAIL_REST_BASE_URL,
+  InvalidConnectorConfigError,
   MAX_MCP_TOOL_TIMEOUT_MS,
   MCP_PROTOCOL_2025_11,
   MCP_PROTOCOL_2026,
@@ -17,6 +18,7 @@ import {
   clearClientIdMetadataCache,
   discoverMcpGatewaySnapshot,
   discoverUpstreamMcpOAuth,
+  extractSupabaseProjectRefFromUrl,
   fetchClientIdMetadataDocument,
   isGoogleWorkspaceMcpUrl,
   isValidCimdClientIdUrl,
@@ -26,6 +28,7 @@ import {
   redactSensitiveOutput,
   renderUrlTemplate,
   resolvePinnedHostsForProvider,
+  resolveProviderMcpConnectionConfig,
   getBuiltInRestToolsForProvider,
   executeBuiltInRestMcpTool,
   discoverMcpGatewayTools,
@@ -1061,5 +1064,139 @@ describe('Connector catalog & built-in REST tools', () => {
     } finally {
       server.close();
     }
+  });
+
+  it('attaches, updates, clears, and validates Supabase ?project_ref= query parameters', () => {
+    // 1. General connection without project_ref leaves default URL untouched
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp',
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp',
+      allowedResources: undefined,
+      projectRef: null,
+    });
+
+    // 2. General connection + optional project ref via allowedResources attaches ?project_ref=
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp',
+        allowedResources: ['abcdefghijklmnopqrst'],
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp?project_ref=abcdefghijklmnopqrst',
+      allowedResources: ['abcdefghijklmnopqrst'],
+      projectRef: 'abcdefghijklmnopqrst',
+    });
+
+    // 3. Explicit projectRef with omitted mcpUrl defaults to official Supabase MCP endpoint
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        projectRef: 'proj_staging-1',
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp?project_ref=proj_staging-1',
+      allowedResources: ['proj_staging-1'],
+      projectRef: 'proj_staging-1',
+    });
+
+    // 4. Preserves existing query params (e.g. read_only=true, features=database,docs)
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp?read_only=true&features=database,docs',
+        allowedResources: ['abcdefghijklmnopqrst'],
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp?read_only=true&features=database%2Cdocs&project_ref=abcdefghijklmnopqrst',
+      allowedResources: ['abcdefghijklmnopqrst'],
+      projectRef: 'abcdefghijklmnopqrst',
+    });
+
+    // 5. Preserves ?project_ref= already in mcpUrl on create when allowedResources defaults to []
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp?project_ref=urlref12345',
+        allowedResources: [],
+        clearProjectRefWhenEmpty: false,
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp?project_ref=urlref12345',
+      allowedResources: ['urlref12345'],
+      projectRef: 'urlref12345',
+    });
+    expect(extractSupabaseProjectRefFromUrl('https://mcp.supabase.com/mcp?project_ref=urlref12345')).toBe(
+      'urlref12345',
+    );
+
+    // 6. Clearing allowedResources on edit removes ?project_ref= while preserving other params
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp?read_only=true&project_ref=oldref',
+        allowedResources: [],
+        clearProjectRefWhenEmpty: true,
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp?read_only=true',
+      allowedResources: [],
+      projectRef: null,
+    });
+
+    // 7. Legacy OAuth allowed_resources containing the self-URL normalizes cleanly
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp',
+        allowedResources: ['https://mcp.supabase.com/mcp'],
+        clearProjectRefWhenEmpty: true,
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.supabase.com/mcp',
+      allowedResources: [],
+      projectRef: null,
+    });
+
+    // 8. Fails closed on multiple project refs or query-injection / arbitrary URL values
+    expect(() =>
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp',
+        allowedResources: ['proj-one', 'proj-two'],
+      }),
+    ).toThrow(InvalidConnectorConfigError);
+
+    expect(() =>
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp',
+        allowedResources: ['abc&read_only=false'],
+      }),
+    ).toThrow(InvalidConnectorConfigError);
+
+    expect(() =>
+      resolveProviderMcpConnectionConfig({
+        provider: 'supabase',
+        mcpUrl: 'https://mcp.supabase.com/mcp',
+        allowedResources: ['https://evil.example/mcp?project_ref=abc'],
+      }),
+    ).toThrow(InvalidConnectorConfigError);
+
+    // 9. Non-Supabase providers pass through untouched
+    expect(
+      resolveProviderMcpConnectionConfig({
+        provider: 'linear',
+        mcpUrl: 'https://mcp.linear.app/mcp',
+        allowedResources: ['ENG', 'PRODUCT'],
+      }),
+    ).toEqual({
+      mcpUrl: 'https://mcp.linear.app/mcp',
+      allowedResources: ['ENG', 'PRODUCT'],
+    });
   });
 });
