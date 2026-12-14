@@ -426,4 +426,356 @@ describe('MCP OAuth 2.1 Discovery, Form-Encoded Token Exchange & Space Scoping',
       await new Promise<void>((r) => cimdServer.close(() => r()));
     }
   });
+
+  it('supports RFC 8252 §7.3 dynamic loopback ports for CIMD, RFC 9207 iss, and dual-era MCP 2026-07-28 + legacy clients', async () => {
+    function parseRpcEnvelope(text: string): { result?: Record<string, unknown>; error?: { code?: number; message?: string; data?: Record<string, unknown> } } {
+      const trimmed = text.trim();
+      if (trimmed.startsWith('{')) {
+        return JSON.parse(trimmed) as { result?: Record<string, unknown>; error?: { code?: number; message?: string; data?: Record<string, unknown> } };
+      }
+      const dataLines = trimmed
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .filter((l) => l.length > 0);
+      return JSON.parse(dataLines[dataLines.length - 1]!) as {
+        result?: Record<string, unknown>;
+        error?: { code?: number; message?: string; data?: Record<string, unknown> };
+      };
+    }
+
+    // 1. Metadata advertises both CIMD and RFC 9207 authorization_response_iss_parameter_supported
+    const metaRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    expect(metaRes.status).toBe(200);
+    const meta = (await metaRes.json()) as {
+      issuer: string;
+      client_id_metadata_document_supported?: boolean;
+      authorization_response_iss_parameter_supported?: boolean;
+    };
+    expect(meta.client_id_metadata_document_supported).toBe(true);
+    expect(meta.authorization_response_iss_parameter_supported).toBe(true);
+
+    // 2. Host a static native-app CIMD document with portless loopback URIs (just like OpenCode V2)
+    let cimdPort = 0;
+    const cimdServer = http.createServer((req, res) => {
+      if (req.url === '/oauth/opencode/client.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            client_id: `http://127.0.0.1:${cimdPort}/oauth/opencode/client.json`,
+            client_name: 'opencode',
+            application_type: 'native',
+            redirect_uris: ['http://127.0.0.1/callback', 'http://localhost/callback'],
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            token_endpoint_auth_method: 'none',
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      cimdServer.listen(0, '127.0.0.1', () => {
+        cimdPort = (cimdServer.address() as { port: number }).port;
+        resolve();
+      });
+    });
+
+    const cimdClientId = `http://127.0.0.1:${cimdPort}/oauth/opencode/client.json`;
+    const ephemeralRedirectUri = 'http://127.0.0.1:62263/callback';
+
+    try {
+      const userRes = await pool.query<{ id: string }>(
+        `INSERT INTO users (email, display_name) VALUES ($1, 'MCP 2026 User') RETURNING id`,
+        [`mcp2026-${Date.now()}@example.com`],
+      );
+      const userId = userRes.rows[0]!.id;
+      const hs = generateOpaqueToken('gg_hs');
+      await pool.query(
+        `INSERT INTO human_sessions (user_id, token_hash, step_up_verified_at, expires_at)
+         VALUES ($1, $2, now(), now() + interval '1 day')`,
+        [userId, hashToken(hs)],
+      );
+      const wsCreateRes = await fetch(`${baseUrl}/v1/workspaces`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hs}` },
+        body: JSON.stringify({
+          slug: `mcp2026-space-${Date.now()}`,
+          name: 'MCP 2026 Space',
+          profile: 'personal',
+        }),
+      });
+      expect(wsCreateRes.status).toBe(201);
+      const wsBody = (await wsCreateRes.json()) as { id?: string; workspace?: { id: string } };
+      const wsId = wsBody.id ?? wsBody.workspace!.id;
+
+      // Deny paths: wrong path and wrong loopback host fail closed
+      const badPathAuth = await fetch(
+        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:62263/evil')}&code_challenge=abc123&code_challenge_method=S256`,
+        { redirect: 'manual' },
+      );
+      expect(badPathAuth.status).toBe(400);
+
+      const badHostAuth = await fetch(
+        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent('http://[::1]:62263/callback')}&code_challenge=abc123&code_challenge_method=S256`,
+        { redirect: 'manual' },
+      );
+      expect(badHostAuth.status).toBe(400);
+
+      // Ephemeral loopback port succeeds through authorize -> consent/info -> consent/decision
+      const verifier = `mcp2026-pkce-verifier-${crypto.randomBytes(16).toString('hex')}`;
+      const challenge = sha256Base64Url(verifier);
+
+      const authRes = await fetch(
+        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent(ephemeralRedirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=st2026`,
+        { redirect: 'manual' },
+      );
+      expect(authRes.status).toBe(302);
+
+      const infoRes = await fetch(
+        `${baseUrl}/v1/oauth/consent/info?client_id=${encodeURIComponent(cimdClientId)}&redirect_uri=${encodeURIComponent(ephemeralRedirectUri)}`,
+        { headers: { Authorization: `Bearer ${hs}` } },
+      );
+      expect(infoRes.status).toBe(200);
+
+      // Deny decision also carries RFC 9207 `iss`
+      const denyDecRes = await fetch(`${baseUrl}/v1/oauth/consent/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hs}` },
+        body: JSON.stringify({
+          client_id: cimdClientId,
+          redirect_uri: ephemeralRedirectUri,
+          code_challenge: challenge,
+          state: 'st2026',
+          decision: 'deny',
+          workspaceId: wsId,
+        }),
+      });
+      expect(denyDecRes.status).toBe(200);
+      const denyUrl = new URL(((await denyDecRes.json()) as { redirectTo: string }).redirectTo);
+      expect(denyUrl.searchParams.get('error')).toBe('access_denied');
+      expect(denyUrl.searchParams.get('iss')).toBe(meta.issuer);
+
+      // Allow decision returns code + exact RFC 9207 `iss`
+      const allowDecRes = await fetch(`${baseUrl}/v1/oauth/consent/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hs}` },
+        body: JSON.stringify({
+          client_id: cimdClientId,
+          redirect_uri: ephemeralRedirectUri,
+          code_challenge: challenge,
+          state: 'st2026',
+          decision: 'allow',
+          workspaceId: wsId,
+          preset: 'balanced',
+        }),
+      });
+      expect(allowDecRes.status).toBe(200);
+      const allowUrl = new URL(((await allowDecRes.json()) as { redirectTo: string }).redirectTo);
+      expect(allowUrl.searchParams.get('iss')).toBe(meta.issuer);
+      const code = allowUrl.searchParams.get('code')!;
+      expect(code).toMatch(/^gg_code_/);
+
+      // Deny path at /oauth/token: redeeming with a DIFFERENT port MUST fail closed (RFC 6749 §4.1.3)
+      const wrongPortTok = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: 'http://127.0.0.1:62264/callback',
+          client_id: cimdClientId,
+          code_verifier: verifier,
+        }).toString(),
+      });
+      expect(wrongPortTok.status).toBe(400);
+
+      // Issue a fresh code (previous code was atomically consumed on the failed attempt) and redeem with exact port
+      const allowDecRes2 = await fetch(`${baseUrl}/v1/oauth/consent/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hs}` },
+        body: JSON.stringify({
+          client_id: cimdClientId,
+          redirect_uri: ephemeralRedirectUri,
+          code_challenge: challenge,
+          state: 'st2026-2',
+          decision: 'allow',
+          workspaceId: wsId,
+          preset: 'balanced',
+        }),
+      });
+      const code2 = new URL(((await allowDecRes2.json()) as { redirectTo: string }).redirectTo).searchParams.get('code')!;
+
+      const tokRes = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: code2,
+          redirect_uri: ephemeralRedirectUri,
+          client_id: cimdClientId,
+          code_verifier: verifier,
+        }).toString(),
+      });
+      expect(tokRes.status).toBe(200);
+      const { access_token: accessToken } = (await tokRes.json()) as { access_token: string };
+
+      const postMcp2026 = async (
+        id: number,
+        method: string,
+        params: Record<string, unknown> = {},
+        extraHeaders: Record<string, string> = {},
+      ) => {
+        const res = await fetch(`${baseUrl}/w/${wsId}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: `Bearer ${accessToken}`,
+            'MCP-Protocol-Version': '2026-07-28',
+            'Mcp-Method': method,
+            ...extraHeaders,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method,
+            params: {
+              ...params,
+              _meta: {
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                'io.modelcontextprotocol/clientInfo': { name: 'opencode', version: '2.0.0' },
+                'io.modelcontextprotocol/clientCapabilities': {},
+              },
+            },
+          }),
+        });
+        expect(res.status).toBe(200);
+        return parseRpcEnvelope(await res.text());
+      };
+
+      // 3. MCP 2026-07-28 server/discover returns resultType, private caching hints, instructions, and serverInfo
+      const disc = await postMcp2026(1, 'server/discover');
+      expect(disc.result?.resultType).toBe('complete');
+      expect(disc.result?.cacheScope).toBe('private');
+      expect(typeof disc.result?.ttlMs).toBe('number');
+      expect(disc.result?.supportedVersions).toContain('2026-07-28');
+      expect(disc.result?.supportedVersions).toContain('2025-11-25');
+      expect(typeof disc.result?.instructions).toBe('string');
+      expect((disc.result?.instructions as string).length).toBeGreaterThan(20);
+      expect((disc.result?._meta as Record<string, unknown>)?.['io.modelcontextprotocol/serverInfo']).toBeDefined();
+
+      // 4. MCP 2026-07-28 tools/list, prompts/list, resources/list, resources/templates/list, resources/read, tools/call
+      const tools2026 = await postMcp2026(2, 'tools/list');
+      expect(tools2026.result?.resultType).toBe('complete');
+      expect(tools2026.result?.cacheScope).toBe('private');
+      expect(tools2026.result?.ttlMs).toBe(30_000);
+      expect((tools2026.result?._meta as Record<string, unknown>)?.['io.modelcontextprotocol/serverInfo']).toBeDefined();
+      const toolNames = ((tools2026.result?.tools as Array<{ name: string }>) ?? []).map((t) => t.name);
+      expect(toolNames.length).toBeGreaterThan(0);
+      expect(toolNames).toEqual([...toolNames].sort((a, b) => a.localeCompare(b)));
+
+      const prompts2026 = await postMcp2026(3, 'prompts/list');
+      expect(prompts2026.result?.resultType).toBe('complete');
+      expect(prompts2026.result?.cacheScope).toBe('private');
+      expect(typeof prompts2026.result?.ttlMs).toBe('number');
+
+      const resources2026 = await postMcp2026(4, 'resources/list');
+      expect(resources2026.result?.resultType).toBe('complete');
+      expect(resources2026.result?.cacheScope).toBe('private');
+      expect(typeof resources2026.result?.ttlMs).toBe('number');
+
+      const templates2026 = await postMcp2026(5, 'resources/templates/list');
+      expect(templates2026.result?.resultType).toBe('complete');
+      expect(templates2026.result?.cacheScope).toBe('private');
+      expect(typeof templates2026.result?.ttlMs).toBe('number');
+
+      const read2026 = await postMcp2026(
+        6,
+        'resources/read',
+        { uri: 'glassgate://skills/glassgate-mcp' },
+        { 'Mcp-Name': 'glassgate://skills/glassgate-mcp' },
+      );
+      expect(read2026.result?.resultType).toBe('complete');
+      expect(read2026.result?.cacheScope).toBe('private');
+      expect(read2026.result?.ttlMs).toBe(0);
+
+      // SEP-2164: missing resource returns -32602 (Invalid Params) in 2026-07-28
+      const missingRead2026 = await postMcp2026(
+        61,
+        'resources/read',
+        { uri: 'glassgate://skills/nonexistent-skill-xyz' },
+        { 'Mcp-Name': 'glassgate://skills/nonexistent-skill-xyz' },
+      );
+      expect(missingRead2026.error?.code).toBe(-32602);
+
+      const call2026 = await postMcp2026(
+        7,
+        'tools/call',
+        { name: 'glassgate_context', arguments: {} },
+        { 'Mcp-Name': 'glassgate_context' },
+      );
+      expect(call2026.result?.resultType).toBe('complete');
+      expect(call2026.result?.ttlMs).toBeUndefined();
+      expect((call2026.result?._meta as Record<string, unknown>)?.['io.modelcontextprotocol/serverInfo']).toBeDefined();
+
+      // Deny path: Mcp-Name mismatch fails closed with -32020
+      const badNameCall = await postMcp2026(
+        8,
+        'tools/call',
+        { name: 'glassgate_context', arguments: {} },
+        { 'Mcp-Name': 'wrong_tool_name' },
+      );
+      expect(badNameCall.error?.code).toBe(-32020);
+
+      // 5. Legacy clients (2025-11-25 and 2025-06-18) keep receiving classic responses without 2026-only fields
+      for (const legacyVersion of ['2025-11-25', '2025-06-18'] as const) {
+        const initRes = await fetch(`${baseUrl}/w/${wsId}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 10,
+            method: 'initialize',
+            params: {
+              protocolVersion: legacyVersion,
+              capabilities: {},
+              clientInfo: { name: 'legacy-client', version: '1.0.0' },
+            },
+          }),
+        });
+        expect(initRes.status).toBe(200);
+        const initEnv = parseRpcEnvelope(await initRes.text());
+        expect(initEnv.result?.protocolVersion).toBe(legacyVersion);
+        expect(initEnv.result?.resultType).toBeUndefined();
+
+        const legacyToolsRes = await fetch(`${baseUrl}/w/${wsId}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: `Bearer ${accessToken}`,
+            'MCP-Protocol-Version': legacyVersion,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} }),
+        });
+        expect(legacyToolsRes.status).toBe(200);
+        const legacyToolsEnv = parseRpcEnvelope(await legacyToolsRes.text());
+        expect(Array.isArray(legacyToolsEnv.result?.tools)).toBe(true);
+        expect(legacyToolsEnv.result?.resultType).toBeUndefined();
+        expect(legacyToolsEnv.result?.ttlMs).toBeUndefined();
+        expect(legacyToolsEnv.result?.cacheScope).toBeUndefined();
+      }
+    } finally {
+      cimdServer.closeAllConnections();
+      await new Promise<void>((r) => cimdServer.close(() => r()));
+    }
+  });
 });

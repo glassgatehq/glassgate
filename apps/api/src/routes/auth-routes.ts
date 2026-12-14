@@ -42,6 +42,7 @@ import {
   type HumanAuthMethod,
 } from '../auth-middleware.js';
 import { ensureStarterProfiles, rulesForWorkspaceProfile, type PermissionProfileRow } from '../profile-helpers.js';
+import { isAllowedOAuthRedirectUri, matchesRegisteredRedirectUri } from '../oauth-redirect.js';
 
 interface EphemeralChallenge {
   intent: 'signup' | 'invite_signup' | 'register' | 'login' | 'step_up' | 'delete_workspace';
@@ -81,19 +82,6 @@ function inferClientType(
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
-}
-
-function isAllowedOAuthRedirectUri(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    if (u.protocol === 'https:') return true;
-    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true;
-    if (raw === 'cursor://anysphere.cursor-mcp/oauth/callback') return true;
-    if (u.protocol === 'vscode:' || u.protocol === 'vscode-insiders:') return true;
-    return false;
-  } catch {
-    return false;
-  }
 }
 
 export function registerAuthRoutes(
@@ -326,6 +314,7 @@ export function registerAuthRoutes(
       token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       scopes_supported: ['mcp:tools', 'memory:read', 'memory:propose', 'memory:write', 'skills:read', 'git:sign'],
       client_id_metadata_document_supported: true,
+      authorization_response_iss_parameter_supported: true,
     };
   };
 
@@ -542,7 +531,7 @@ export function registerAuthRoutes(
     );
     const hoc = hocRes.rows[0];
     if (hoc) {
-      if (hoc.revoked_at || hoc.harness_revoked_at || !hoc.redirect_uris.includes(q.redirect_uri)) {
+      if (hoc.revoked_at || hoc.harness_revoked_at || !matchesRegisteredRedirectUri(hoc.redirect_uris, q.redirect_uri)) {
         return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
       }
     } else {
@@ -557,7 +546,7 @@ export function registerAuthRoutes(
       );
       const oc = ocRes.rows[0];
       if (oc) {
-        if (oc.revoked_at || !oc.redirect_uris.includes(q.redirect_uri)) {
+        if (oc.revoked_at || !matchesRegisteredRedirectUri(oc.redirect_uris, q.redirect_uri)) {
           return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
         }
         if (paramWorkspaceId && oc.workspace_id !== UuidSchema.parse(paramWorkspaceId)) {
@@ -565,7 +554,7 @@ export function registerAuthRoutes(
         }
       } else {
         const cimdDoc = await resolveCimdClient(q.client_id);
-        if (!cimdDoc || !cimdDoc.redirect_uris.includes(q.redirect_uri)) {
+        if (!cimdDoc || !matchesRegisteredRedirectUri(cimdDoc.redirect_uris, q.redirect_uri)) {
           return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
         }
       }
@@ -645,11 +634,11 @@ export function registerAuthRoutes(
             'This OAuth client belongs to a different Glassgate account. Switch accounts, or clear cached OAuth credentials in your app and reconnect.',
           requestId: req.id,
           details: {
-            canReturnToApp: Boolean(q.redirect_uri && hRow.redirect_uris.includes(q.redirect_uri)),
+            canReturnToApp: Boolean(q.redirect_uri && matchesRegisteredRedirectUri(hRow.redirect_uris, q.redirect_uri)),
           },
         });
       }
-      if (q.redirect_uri && !hRow.redirect_uris.includes(q.redirect_uri)) {
+      if (q.redirect_uri && !matchesRegisteredRedirectUri(hRow.redirect_uris, q.redirect_uri)) {
         return reply.code(400).send({ code: 'INVALID_REDIRECT_URI', message: 'Redirect URI mismatch', requestId: req.id });
       }
       if (userWorkspaces.length === 0) {
@@ -835,7 +824,7 @@ export function registerAuthRoutes(
       if (!row) {
         const cimdDoc = await resolveCimdClient(q.client_id);
         if (cimdDoc) {
-          if (q.redirect_uri && !cimdDoc.redirect_uris.includes(q.redirect_uri)) {
+          if (q.redirect_uri && !matchesRegisteredRedirectUri(cimdDoc.redirect_uris, q.redirect_uri)) {
             return reply.code(400).send({ code: 'INVALID_REDIRECT_URI', message: 'Redirect URI mismatch', requestId: req.id });
           }
           if (userWorkspaces.length === 0) {
@@ -908,11 +897,11 @@ export function registerAuthRoutes(
           'This OAuth client belongs to a different Glassgate account. Switch accounts, or clear cached OAuth credentials in your app and reconnect.',
         requestId: req.id,
         details: {
-          canReturnToApp: Boolean(q.redirect_uri && row.redirect_uris.includes(q.redirect_uri)),
+          canReturnToApp: Boolean(q.redirect_uri && matchesRegisteredRedirectUri(row.redirect_uris, q.redirect_uri)),
         },
       });
     }
-    if (q.redirect_uri && !row.redirect_uris.includes(q.redirect_uri)) {
+    if (q.redirect_uri && !matchesRegisteredRedirectUri(row.redirect_uris, q.redirect_uri)) {
       return reply.code(400).send({ code: 'INVALID_REDIRECT_URI', message: 'Redirect URI mismatch', requestId: req.id });
     }
 
@@ -985,6 +974,7 @@ export function registerAuthRoutes(
       scope?: string;
       resource?: string;
       decision?: 'allow' | 'deny';
+      authorizationWorkspaceId?: string;
       workspaceId?: string;
       activeWorkspaceId?: string;
       harnessName?: string;
@@ -1013,6 +1003,10 @@ export function registerAuthRoutes(
         requestId: req.id,
       });
     }
+    // RFC 9207: Authorization response `iss` MUST exactly match the authorization server metadata `issuer`
+    const responseIssuer = body.authorizationWorkspaceId
+      ? `${config.publicUrl}/w/${UuidSchema.parse(body.authorizationWorkspaceId)}`
+      : config.publicUrl;
 
     // 1. Account-level Harness consent decision
     const hocRes = await pool.query<{
@@ -1038,7 +1032,7 @@ export function registerAuthRoutes(
         hoc.revoked_at ||
         hoc.harness_revoked_at ||
         hoc.harness_status === 'revoked' ||
-        !hoc.redirect_uris.includes(body.redirect_uri) ||
+        !matchesRegisteredRedirectUri(hoc.redirect_uris, body.redirect_uri) ||
         (hoc.user_id !== null && hoc.user_id !== human.userId)
       ) {
         return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
@@ -1052,6 +1046,7 @@ export function registerAuthRoutes(
         });
         redirect.searchParams.set('error', 'access_denied');
         if (body.state) redirect.searchParams.set('state', body.state);
+        redirect.searchParams.set('iss', responseIssuer);
         return { redirectTo: redirect.toString() };
       }
 
@@ -1333,6 +1328,7 @@ export function registerAuthRoutes(
 
       redirect.searchParams.set('code', code);
       if (body.state) redirect.searchParams.set('state', body.state);
+      redirect.searchParams.set('iss', responseIssuer);
       telemetry.capture('oauth_consent_decided', {
         decision: 'allow',
         client_type: hoc.client_type,
@@ -1374,7 +1370,7 @@ export function registerAuthRoutes(
 
     if (!oc) {
       const cimdDoc = await resolveCimdClient(body.client_id);
-      if (!cimdDoc || !cimdDoc.redirect_uris.includes(body.redirect_uri)) {
+      if (!cimdDoc || !matchesRegisteredRedirectUri(cimdDoc.redirect_uris, body.redirect_uri)) {
         return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
       }
       let targetWorkspaceId: string;
@@ -1408,6 +1404,7 @@ export function registerAuthRoutes(
         });
         redirect.searchParams.set('error', 'access_denied');
         if (body.state) redirect.searchParams.set('state', body.state);
+        redirect.searchParams.set('iss', responseIssuer);
         return { redirectTo: redirect.toString() };
       }
 
@@ -1527,6 +1524,7 @@ export function registerAuthRoutes(
 
       redirect.searchParams.set('code', code);
       if (body.state) redirect.searchParams.set('state', body.state);
+      redirect.searchParams.set('iss', responseIssuer);
       telemetry.capture('oauth_consent_decided', {
         decision: 'allow',
         client_type: cimdClientType,
@@ -1535,7 +1533,7 @@ export function registerAuthRoutes(
       return { redirectTo: redirect.toString() };
     }
 
-    if (oc.revoked_at || !oc.redirect_uris.includes(body.redirect_uri) || (!oc.is_member && !isUnclaimedPending)) {
+    if (oc.revoked_at || !matchesRegisteredRedirectUri(oc.redirect_uris, body.redirect_uri) || (!oc.is_member && !isUnclaimedPending)) {
       return reply.code(400).send({ code: 'INVALID_CLIENT', message: 'Invalid client_id or redirect_uri', requestId: req.id });
     }
 
@@ -1574,6 +1572,7 @@ export function registerAuthRoutes(
       });
       redirect.searchParams.set('error', 'access_denied');
       if (body.state) redirect.searchParams.set('state', body.state);
+      redirect.searchParams.set('iss', responseIssuer);
       return { redirectTo: redirect.toString() };
     }
 
@@ -1740,6 +1739,7 @@ export function registerAuthRoutes(
 
     redirect.searchParams.set('code', code);
     if (body.state) redirect.searchParams.set('state', body.state);
+    redirect.searchParams.set('iss', responseIssuer);
     telemetry.capture('oauth_consent_decided', {
       decision: 'allow',
       client_type: oc.client_type,

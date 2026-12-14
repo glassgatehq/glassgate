@@ -576,6 +576,9 @@ function ConsentContent() {
                   ...(customHasNoAccess ? { allowAccessRequests: false } : {}),
                 };
       }
+      if (initialWorkspaceParam) {
+        payload.authorizationWorkspaceId = initialWorkspaceParam;
+      }
 
       const res = await apiFetch<{ redirectTo: string }>('/v1/oauth/consent/decision', {
         method: 'POST',

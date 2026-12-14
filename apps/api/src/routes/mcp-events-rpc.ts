@@ -32,6 +32,7 @@ import {
   pollBusEvents,
   validateEventArguments,
 } from '../event-bus.js';
+import { detectRequestProtocolEra, validateMcp2026RequestHeaders } from './mcp-protocol-2026.js';
 
 const MAX_SUBSCRIPTIONS_PER_AGENT = 50;
 const MAX_CONCURRENT_STREAMS_PER_AGENT = 10;
@@ -56,14 +57,7 @@ export interface JsonRpcRequestBody {
 }
 
 export function detectMcpProtocolEra(req: FastifyRequest, body: JsonRpcRequestBody): McpEventErrorEra {
-  const hdr = String(req.headers['mcp-protocol-version'] ?? '').trim();
-  if (hdr === '2026-07-28') return '2026-07-28';
-  const meta = body.params?._meta as Record<string, unknown> | undefined;
-  if (meta && meta['io.modelcontextprotocol/protocolVersion'] === '2026-07-28') {
-    return '2026-07-28';
-  }
-  if (body.method === 'server/discover') return '2026-07-28';
-  return 'legacy';
+  return detectRequestProtocolEra(req, body);
 }
 
 function jsonRpcError(
@@ -90,13 +84,30 @@ function jsonRpcResult(
   result: Record<string, unknown>,
   era: McpEventErrorEra,
   cacheable?: { ttlMs: number; cacheScope: 'private' | 'public' },
+  serverInfo?: Record<string, unknown>,
 ) {
+  if (era === '2026-07-28') {
+    reply.header('MCP-Protocol-Version', '2026-07-28');
+  }
+  const existingMeta =
+    result._meta && typeof result._meta === 'object' && !Array.isArray(result._meta)
+      ? (result._meta as Record<string, unknown>)
+      : {};
   const payload =
     era === '2026-07-28'
       ? {
+          ...result,
           resultType: 'complete',
           ...(cacheable ? { ttlMs: cacheable.ttlMs, cacheScope: cacheable.cacheScope } : {}),
-          ...result,
+          ...(serverInfo
+            ? {
+                _meta: {
+                  ...existingMeta,
+                  'io.modelcontextprotocol/serverInfo':
+                    existingMeta['io.modelcontextprotocol/serverInfo'] ?? serverInfo,
+                },
+              }
+            : {}),
         }
       : result;
   return reply.code(200).send({
@@ -193,49 +204,18 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
   config: ApiConfig;
   agent: AgentAuthContext;
   metaBase: string;
+  buildInstructions?: () => Promise<string>;
 }): Promise<boolean> {
-  const { req, reply, pool, config, agent, metaBase } = params;
+  const { req, reply, pool, config, agent, metaBase, buildInstructions } = params;
   const body = req.body as JsonRpcRequestBody | undefined;
   if (!body || typeof body !== 'object' || typeof body.method !== 'string') {
     return false;
   }
 
   // Strict MCP 2026-07-28 header & protocol version validation (applies across all /mcp methods)
-  const mcpMethodHeader = typeof req.headers['mcp-method'] === 'string' ? req.headers['mcp-method'].trim() : '';
-  if (mcpMethodHeader && mcpMethodHeader !== body.method) {
-    jsonRpcError(
-      reply,
-      body.id,
-      MCP_EVENT_ERROR_CODES.methodHeaderMismatch,
-      `Mcp-Method header "${mcpMethodHeader}" does not match JSON-RPC method "${body.method}"`,
-      { headerMethod: mcpMethodHeader, bodyMethod: body.method },
-    );
-    return true;
-  }
-
-  const hdrVersion =
-    typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : '';
-  const metaVersion =
-    body.params?._meta &&
-    typeof body.params._meta === 'object' &&
-    typeof (body.params._meta as Record<string, unknown>)['io.modelcontextprotocol/protocolVersion'] === 'string'
-      ? String((body.params._meta as Record<string, unknown>)['io.modelcontextprotocol/protocolVersion']).trim()
-      : '';
-  const requestedVersion = metaVersion || hdrVersion;
-  if (
-    requestedVersion &&
-    !(SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(requestedVersion)
-  ) {
-    jsonRpcError(
-      reply,
-      body.id,
-      MCP_EVENT_ERROR_CODES.unsupportedProtocolVersion,
-      `Unsupported MCP protocol version "${requestedVersion}"`,
-      {
-        supported: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
-        requested: requestedVersion,
-      },
-    );
+  const headerErr = validateMcp2026RequestHeaders(req, body);
+  if (headerErr) {
+    jsonRpcError(reply, body.id, headerErr.code, headerErr.message, headerErr.data);
     return true;
   }
 
@@ -252,31 +232,34 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
   }
 
   const era = detectMcpProtocolEra(req, body);
+  const serverInfo = buildGlassgateMcpServerInfo(metaBase, config.webOrigin) as unknown as Record<string, unknown>;
 
   // 1. MCP 2026-07-28 stateless discovery
   if (method === 'server/discover') {
-    const serverInfo = buildGlassgateMcpServerInfo(metaBase, config.webOrigin);
+    const instructions = buildInstructions ? await buildInstructions() : undefined;
     jsonRpcResult(
       reply,
       body.id,
       {
         supportedVersions: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
         capabilities: {
-          tools: { listChanged: true },
-          resources: { listChanged: true },
-          prompts: { listChanged: true },
+          tools: {},
+          resources: {},
+          prompts: {},
           events: {},
           extensions: {
             [MCP_EVENTS_EXTENSION_ID]: { listChanged: true },
             [MCP_SKILLS_EXTENSION_ID]: {},
           },
         },
+        ...(instructions ? { instructions } : {}),
         _meta: {
           'io.modelcontextprotocol/serverInfo': serverInfo,
         },
       },
       '2026-07-28',
       { ttlMs: 30_000, cacheScope: 'private' },
+      serverInfo,
     );
     return true;
   }
@@ -308,6 +291,7 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
       },
       era,
       { ttlMs: 30_000, cacheScope: 'private' },
+      serverInfo,
     );
     return true;
   }
@@ -604,6 +588,8 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
         ...(deliveryStatus ? { deliveryStatus } : {}),
       },
       era,
+      undefined,
+      serverInfo,
     );
     return true;
   }
@@ -665,7 +651,7 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
     }
 
     // Per OpenAI spec: unsubscribe is idempotent and returns empty result `{}`
-    jsonRpcResult(reply, body.id, {}, era);
+    jsonRpcResult(reply, body.id, {}, era, undefined, serverInfo);
     return true;
   }
 
@@ -714,6 +700,8 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
         nextPollMs: pollRes.nextPollMs,
       },
       era,
+      undefined,
+      serverInfo,
     );
     return true;
   }
@@ -832,8 +820,12 @@ export async function maybeHandleMcpDiscoveryOrEvents(params: {
             },
           });
           if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+            const termResult =
+              era === '2026-07-28'
+                ? { resultType: 'complete', _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo } }
+                : { _meta: {} };
             reply.raw.write(
-              `data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, result: { _meta: {} } })}\n\n`,
+              `data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, result: termResult })}\n\n`,
             );
             reply.raw.end();
           }
