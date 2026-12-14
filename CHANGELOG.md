@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-14
+
 ### Fixed
 - **Full MCP `2026-07-28` Wire Compliance with Legacy Backward Compatibility (`apps/api`):**
   - Added an era-aware MCP `2026-07-28` response decorator (`apps/api/src/routes/mcp-protocol-2026.ts`) so `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/templates/list`, `resources/read`, and `events/*` include required `resultType: "complete"` (SEP-2322), required `ttlMs` + `cacheScope: "private"` caching hints on cacheable operations (SEP-2549), `_meta["io.modelcontextprotocol/serverInfo"]` (SEP-2575), deterministic `tools/list` ordering, `Mcp-Name` header validation with SEP-2243 `=?base64?...?=` decoding (`-32020`), and SEP-2164 `-32602` error mapping for missing resources — while keeping legacy clients (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, `2024-10-07`) completely untouched.
