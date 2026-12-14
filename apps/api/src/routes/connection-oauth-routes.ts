@@ -9,6 +9,7 @@ import { generateOpaqueToken, hashToken } from '@glassgate/auth';
 import { fetchExecutor, markConnectionReauthRequired } from '../executor-client.js';
 import {
   CONNECTOR_CATALOG,
+  InvalidConnectorConfigError,
   UpstreamUnauthorizedError,
   assertAllowedMcpUrl,
   assertSafeBrowserAuthorizeUrl,
@@ -16,6 +17,7 @@ import {
   discoverUpstreamMcpOAuth,
   getBuiltInRestToolsForProvider,
   resolvePinnedHostsForProvider,
+  resolveProviderMcpConnectionConfig,
   type FederatedMcpPrompt,
   type FederatedMcpResource,
   type FederatedMcpTool,
@@ -831,13 +833,23 @@ export function registerConnectionOAuthRoutes(
       connectionId: UuidSchema.optional(),
       displayName: z.string().min(1).max(120).optional(),
       mcpUrl: z.string().url().optional(),
+      allowedResources: z.array(z.string().min(1)).optional(),
+      projectRef: z.string().max(64).nullable().optional(),
       clientId: z.string().min(1).optional(),
       clientSecret: z.string().optional(),
       allowInsecureLocal: z.boolean().optional(),
     }).parse(req.body ?? {});
     if (!(await requireWorkspaceRole(pool, human.userId, body.workspaceId, ['owner'], reply, req.id))) return;
 
-    let existingConn: { id: string; provider: string; display_name: string; base_url: string | null } | undefined;
+    let existingConn:
+      | {
+          id: string;
+          provider: string;
+          display_name: string;
+          base_url: string | null;
+          allowed_resources: string[];
+        }
+      | undefined;
     if (body.connectionId) {
       existingConn = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
         const res = await client.query<{
@@ -845,8 +857,9 @@ export function registerConnectionOAuthRoutes(
           provider: string;
           display_name: string;
           base_url: string | null;
+          allowed_resources: string[];
         }>(
-          'SELECT id, provider, display_name, base_url FROM connections WHERE id = $1 AND workspace_id = $2',
+          'SELECT id, provider, display_name, base_url, allowed_resources FROM connections WHERE id = $1 AND workspace_id = $2',
           [body.connectionId, body.workspaceId],
         );
         return res.rows[0];
@@ -863,7 +876,30 @@ export function registerConnectionOAuthRoutes(
     const effectiveProvider = existingConn?.provider ?? body.provider;
     const template = CONNECTOR_CATALOG.find((c) => c.provider === effectiveProvider);
     const displayName = body.displayName?.trim() || existingConn?.display_name || template?.name || effectiveProvider;
-    const mcpUrl = body.mcpUrl ?? existingConn?.base_url ?? template?.defaultMcpUrl;
+    const rawMcpUrl = body.mcpUrl ?? existingConn?.base_url ?? template?.defaultMcpUrl;
+    let resolvedMcpCfg;
+    try {
+      resolvedMcpCfg = resolveProviderMcpConnectionConfig({
+        provider: effectiveProvider,
+        mcpUrl: rawMcpUrl,
+        allowedResources: body.allowedResources,
+        projectRef: body.projectRef,
+        clearProjectRefWhenEmpty: Boolean(existingConn) && body.allowedResources !== undefined,
+      });
+    } catch (err) {
+      if (err instanceof InvalidConnectorConfigError) {
+        return reply.code(400).send({
+          code: err.code,
+          message: err.message,
+          requestId: req.id,
+        });
+      }
+      throw err;
+    }
+    const mcpUrl = resolvedMcpCfg.mcpUrl;
+    const resolvedAllowedResources =
+      resolvedMcpCfg.allowedResources ??
+      (Array.isArray(existingConn?.allowed_resources) ? existingConn.allowed_resources : []);
     const allowLocal = config.allowLocalMcp && (body.allowInsecureLocal ?? true);
     const oauthKey = resolveOAuthAppKey(effectiveProvider, template?.oauthGroup, mcpUrl);
     const lookupKeys =
@@ -1009,8 +1045,8 @@ export function registerConnectionOAuthRoutes(
           `INSERT INTO upstream_oauth_states (
              state_hash, tx_hash, workspace_id, user_id, provider, display_name, mcp_url,
              authorization_endpoint, token_endpoint, client_id, oauth_app_id,
-             target_connection_id, code_verifier, redirect_uri, scopes, expires_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16)`,
+             target_connection_id, code_verifier, redirect_uri, scopes, allowed_resources, expires_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17)`,
           [
             hashToken(state),
             hashToken(txToken),
@@ -1027,6 +1063,7 @@ export function registerConnectionOAuthRoutes(
             verifier,
             callbackUrl,
             JSON.stringify(scopes),
+            JSON.stringify(resolvedAllowedResources),
             expiresAt,
           ],
         );
@@ -1123,19 +1160,44 @@ export function registerConnectionOAuthRoutes(
       const connectionId = await withWorkspaceTransaction(pool, body.workspaceId, async (client) => {
         let cid: string;
         if (existingConn) {
+          const baseUrlChanged = existingConn.base_url !== mcpUrl;
           await client.query(
             `UPDATE connections
-             SET status = 'active', revoked_at = NULL, upstream_revocation_status = 'not_revoked', base_url = $3
+             SET status = 'active',
+                 revoked_at = NULL,
+                 upstream_revocation_status = 'not_revoked',
+                 base_url = $3,
+                 allowed_resources = CASE WHEN $4::boolean THEN $5::jsonb ELSE allowed_resources END
              WHERE id = $1 AND workspace_id = $2`,
-            [existingConn.id, body.workspaceId, mcpUrl],
+            [
+              existingConn.id,
+              body.workspaceId,
+              mcpUrl,
+              body.allowedResources !== undefined || body.projectRef !== undefined || baseUrlChanged,
+              JSON.stringify(resolvedAllowedResources),
+            ],
           );
+          if (baseUrlChanged) {
+            await client.query('DELETE FROM tools WHERE workspace_id = $1 AND connection_id = $2', [
+              body.workspaceId,
+              existingConn.id,
+            ]);
+            await client.query('DELETE FROM connection_resources WHERE workspace_id = $1 AND connection_id = $2', [
+              body.workspaceId,
+              existingConn.id,
+            ]);
+            await client.query('DELETE FROM connection_prompts WHERE workspace_id = $1 AND connection_id = $2', [
+              body.workspaceId,
+              existingConn.id,
+            ]);
+          }
           cid = existingConn.id;
         } else {
           const cRes = await client.query<{ id: string }>(
             `INSERT INTO connections (workspace_id, provider, display_name, base_url, allowed_scopes, allowed_resources)
              VALUES ($1,$2,$3,$4,'["mcp:read","mcp:write"]'::jsonb,$5::jsonb)
              RETURNING id`,
-            [body.workspaceId, effectiveProvider, displayName, mcpUrl, JSON.stringify([mcpUrl])],
+            [body.workspaceId, effectiveProvider, displayName, mcpUrl, JSON.stringify(resolvedAllowedResources)],
           );
           cid = cRes.rows[0]!.id;
           await ensureConnectedAppForConnection(client, body.workspaceId, {
@@ -1300,9 +1362,9 @@ export function registerConnectionOAuthRoutes(
         `INSERT INTO upstream_oauth_states (
            state_hash, tx_hash, workspace_id, user_id, provider, display_name, mcp_url,
            authorization_endpoint, token_endpoint, client_id, oauth_app_id,
-           target_connection_id, code_verifier, redirect_uri, scopes,
+           target_connection_id, code_verifier, redirect_uri, scopes, allowed_resources,
            resource, token_endpoint_auth_method, expires_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18)`,
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17,$18,$19)`,
         [
           hashToken(state),
           hashToken(txToken),
@@ -1319,6 +1381,7 @@ export function registerConnectionOAuthRoutes(
           verifier,
           callbackUrl,
           JSON.stringify(discovery.scopesSupported),
+          JSON.stringify(resolvedAllowedResources),
           discovery.resource ?? null,
           discovery.tokenEndpointAuthMethod ?? null,
           expiresAt,
@@ -1389,6 +1452,7 @@ export function registerConnectionOAuthRoutes(
       code_verifier: string;
       redirect_uri: string;
       scopes: string[];
+      allowed_resources: string[] | null;
       resource: string | null;
       token_endpoint_auth_method: string | null;
       expires_at: Date;
@@ -1398,7 +1462,7 @@ export function registerConnectionOAuthRoutes(
        WHERE state_hash = $1 AND consumed_at IS NULL
        RETURNING tx_hash, workspace_id, provider, display_name, mcp_url, token_endpoint,
                  client_id, oauth_app_id, target_connection_id, code_verifier, redirect_uri, scopes,
-                 resource, token_endpoint_auth_method, expires_at`,
+                 allowed_resources, resource, token_endpoint_auth_method, expires_at`,
       [hashToken(q.state)],
     );
     const st = stateRes.rows[0];
@@ -1413,23 +1477,67 @@ export function registerConnectionOAuthRoutes(
     }
 
     const template = CONNECTOR_CATALOG.find((c) => c.provider === st.provider);
-    const pinnedHosts = resolvePinnedHostsForProvider(st.provider, st.mcp_url);
+    const rawStateResources = Array.isArray(st.allowed_resources) ? st.allowed_resources : [];
+    let callbackMcpUrl = st.mcp_url;
+    let callbackAllowedResources = rawStateResources;
+    try {
+      const resolvedCb = resolveProviderMcpConnectionConfig({
+        provider: st.provider,
+        mcpUrl: st.mcp_url,
+        allowedResources: rawStateResources,
+        clearProjectRefWhenEmpty: false,
+      });
+      callbackMcpUrl = resolvedCb.mcpUrl ?? st.mcp_url;
+      callbackAllowedResources = resolvedCb.allowedResources ?? rawStateResources;
+    } catch {
+      // Keep already-validated state values if normalization fails unexpectedly
+    }
+    const pinnedHosts = resolvePinnedHostsForProvider(st.provider, callbackMcpUrl);
 
     const { connectionId, credentialRefId, isReconnect } = await withWorkspaceTransaction(pool, st.workspace_id, async (client) => {
       if (st.target_connection_id) {
-        const upd = await client.query<{ id: string }>(
-          `UPDATE connections
-           SET status = 'active',
-               revoked_at = NULL,
-               upstream_revocation_status = 'not_revoked',
-               base_url = COALESCE(base_url, $3),
-               allowed_scopes = $4::jsonb
-           WHERE id = $1 AND workspace_id = $2
-           RETURNING id`,
-          [st.target_connection_id, st.workspace_id, st.mcp_url, JSON.stringify(st.scopes)],
+        const prevRes = await client.query<{ id: string; base_url: string | null }>(
+          'SELECT id, base_url FROM connections WHERE id = $1 AND workspace_id = $2',
+          [st.target_connection_id, st.workspace_id],
         );
-        if (upd.rows[0]) {
-          const cid = upd.rows[0].id;
+        const prev = prevRes.rows[0];
+        if (prev) {
+          const nextBaseUrl = callbackMcpUrl || prev.base_url;
+          const baseUrlChanged = Boolean(prev.base_url && nextBaseUrl && prev.base_url !== nextBaseUrl);
+          const shouldUpdateResources = callbackAllowedResources.length > 0 || baseUrlChanged;
+          await client.query(
+            `UPDATE connections
+             SET status = 'active',
+                 revoked_at = NULL,
+                 upstream_revocation_status = 'not_revoked',
+                 base_url = COALESCE($3, base_url),
+                 allowed_scopes = $4::jsonb,
+                 allowed_resources = CASE WHEN $5::boolean THEN $6::jsonb ELSE allowed_resources END
+             WHERE id = $1 AND workspace_id = $2`,
+            [
+              st.target_connection_id,
+              st.workspace_id,
+              nextBaseUrl,
+              JSON.stringify(st.scopes),
+              shouldUpdateResources,
+              JSON.stringify(callbackAllowedResources),
+            ],
+          );
+          if (baseUrlChanged) {
+            await client.query('DELETE FROM tools WHERE workspace_id = $1 AND connection_id = $2', [
+              st.workspace_id,
+              prev.id,
+            ]);
+            await client.query('DELETE FROM connection_resources WHERE workspace_id = $1 AND connection_id = $2', [
+              st.workspace_id,
+              prev.id,
+            ]);
+            await client.query('DELETE FROM connection_prompts WHERE workspace_id = $1 AND connection_id = $2', [
+              st.workspace_id,
+              prev.id,
+            ]);
+          }
+          const cid = prev.id;
           const existingRef = await client.query<{ id: string }>(
             `SELECT id FROM credential_refs
              WHERE connection_id = $1 AND workspace_id = $2
@@ -1465,9 +1573,9 @@ export function registerConnectionOAuthRoutes(
           st.workspace_id,
           st.provider,
           st.display_name,
-          st.mcp_url,
+          callbackMcpUrl,
           JSON.stringify(st.scopes),
-          JSON.stringify([st.mcp_url]),
+          JSON.stringify(callbackAllowedResources),
         ],
       );
       const cid = cRes.rows[0]!.id;
@@ -1475,7 +1583,7 @@ export function registerConnectionOAuthRoutes(
         connectionId: cid,
         provider: st.provider,
         displayName: st.display_name,
-        baseUrl: st.mcp_url,
+        baseUrl: callbackMcpUrl,
       });
       const rRes = await client.query<{ id: string }>(
         `INSERT INTO credential_refs (workspace_id, connection_id, kind, alias, allowed_hosts)
@@ -1586,14 +1694,14 @@ export function registerConnectionOAuthRoutes(
     let toolsCount = 0;
     let discoveredIconUrl: string | undefined;
     let discoveredWebsiteUrl: string | undefined;
-    if (st.mcp_url.startsWith('http')) {
+    if (callbackMcpUrl.startsWith('http')) {
       try {
         const discRes = await fetchExecutor(config, '/internal/execute/mcp-discover', {
           method: 'POST',
           body: {
             workspaceId: st.workspace_id,
             connectionId,
-            mcpUrl: st.mcp_url,
+            mcpUrl: callbackMcpUrl,
             credentialRefId,
             traceId: req.id,
             allowInsecureLocal: config.allowLocalMcp,
@@ -1627,7 +1735,7 @@ export function registerConnectionOAuthRoutes(
     const builtIn = getBuiltInRestToolsForProvider(st.provider);
     if (toolsCount === 0 && builtIn) {
       toolsCount = await persistDiscoveredTools(pool, st.workspace_id, connectionId, builtIn.tools);
-      if (st.mcp_url !== builtIn.baseUrl) {
+      if (callbackMcpUrl !== builtIn.baseUrl) {
         await withWorkspaceTransaction(pool, st.workspace_id, async (client) => {
           await client.query(
             'UPDATE connections SET base_url = $3 WHERE id = $1 AND workspace_id = $2',
@@ -1666,7 +1774,7 @@ export function registerConnectionOAuthRoutes(
           toolsCount,
           reconnected: isReconnect,
           ...(discoveredIconUrl ? { iconUrl: discoveredIconUrl } : {}),
-          ...(discoveredWebsiteUrl || st.mcp_url ? { mcpUrl: discoveredWebsiteUrl ?? st.mcp_url } : {}),
+          ...(discoveredWebsiteUrl || callbackMcpUrl ? { mcpUrl: discoveredWebsiteUrl ?? callbackMcpUrl } : {}),
         },
       ),
     );

@@ -1,3 +1,10 @@
+import {
+  SUPABASE_PROJECT_REF_REGEX,
+  extractSupabaseProjectRefFromUrl,
+} from '@glassgate/contracts';
+
+export { SUPABASE_PROJECT_REF_REGEX, extractSupabaseProjectRefFromUrl };
+
 export interface ConnectorTemplate {
   provider: string;
   name: string;
@@ -103,6 +110,7 @@ export const CONNECTOR_CATALOG: ConnectorTemplate[] = [
     defaultMcpUrl: 'https://mcp.supabase.com/mcp',
     defaultAllowedHosts: ['mcp.supabase.com', 'api.supabase.com'],
     defaultResources: 'default-project',
+    oauthSetupUrl: 'https://supabase.com/dashboard/org/_/apps',
   },
   {
     provider: 'stripe',
@@ -961,4 +969,202 @@ export function getCatalogVerifiedHostsByProvider(): Record<string, string[]> {
     }
   }
   return out;
+}
+
+export class InvalidConnectorConfigError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'InvalidConnectorConfigError';
+    this.code = code;
+  }
+}
+
+export interface ProviderMcpConfigInput {
+  provider: string;
+  mcpUrl?: string | null;
+  allowedResources?: string[];
+  projectRef?: string | null;
+  /**
+   * When true (e.g. PATCH /v1/connections/:id), an explicitly provided empty
+   * `allowedResources: []` removes `?project_ref=` from the Supabase MCP URL.
+   * When false (e.g. POST /v1/connections where schemas default allowedResources to []),
+   * a `?project_ref=` already present in `mcpUrl` is preserved.
+   */
+  clearProjectRefWhenEmpty?: boolean;
+}
+
+export interface ResolvedProviderMcpConfig {
+  mcpUrl?: string;
+  allowedResources?: string[];
+  projectRef?: string | null;
+}
+
+const SUPABASE_SINGLE_PROJECT_MSG =
+  'Supabase MCP only supports scoping a connection to a single project ref (?project_ref=<ref>). Leave it blank for all projects, or add a separate Supabase connection for another project.';
+const SUPABASE_INVALID_REF_MSG =
+  'Supabase project ref must be a single project ID (letters, numbers, hyphens, or underscores, e.g. abcdefghijklmnopqrst).';
+
+function isLegacySupabaseSelfUrl(candidate: URL, parsedBaseUrl: URL | null): boolean {
+  const candOrigin = candidate.origin.toLowerCase();
+  const candPath = candidate.pathname.replace(/\/+$/, '');
+  if (parsedBaseUrl) {
+    const baseOrigin = parsedBaseUrl.origin.toLowerCase();
+    const basePath = parsedBaseUrl.pathname.replace(/\/+$/, '');
+    if (candOrigin === baseOrigin && candPath === basePath) {
+      return true;
+    }
+  }
+  return candOrigin === 'https://mcp.supabase.com' && candPath === '/mcp';
+}
+
+/**
+ * Resolves provider-specific MCP URL query parameters and `allowedResources`.
+ *
+ * For Supabase (`https://mcp.supabase.com/mcp`), attaches/updates/clears the
+ * official `?project_ref=<ref>` query parameter per the Supabase MCP docs so
+ * both OAuth and token connections can opt into project-scoped mode while
+ * preserving any other query parameters (such as `read_only=true` or `features`).
+ */
+export function resolveProviderMcpConnectionConfig(
+  input: ProviderMcpConfigInput,
+): ResolvedProviderMcpConfig {
+  const providerKey = input.provider.trim().toLowerCase();
+  const rawUrl = typeof input.mcpUrl === 'string' && input.mcpUrl.trim() ? input.mcpUrl.trim() : undefined;
+
+  if (providerKey !== 'supabase') {
+    const cleanedResources =
+      input.allowedResources !== undefined
+        ? Array.from(new Set(input.allowedResources.map((s) => s.trim()).filter(Boolean)))
+        : undefined;
+    return {
+      mcpUrl: rawUrl,
+      allowedResources: cleanedResources,
+    };
+  }
+
+  const defaultSupabaseUrl =
+    CONNECTOR_CATALOG.find((c) => c.provider === 'supabase')?.defaultMcpUrl ?? 'https://mcp.supabase.com/mcp';
+
+  let parsedBaseUrl: URL | null = null;
+  if (rawUrl) {
+    try {
+      parsedBaseUrl = new URL(rawUrl);
+    } catch {
+      throw new InvalidConnectorConfigError('INVALID_MCP_URL', 'Invalid Supabase MCP URL.');
+    }
+  }
+
+  let urlProjectRef: string | null = null;
+  if (parsedBaseUrl) {
+    const rawUrlRef = parsedBaseUrl.searchParams.get('project_ref');
+    if (rawUrlRef !== null) {
+      const trimmedUrlRef = rawUrlRef.trim();
+      if (trimmedUrlRef.length > 0) {
+        if (!SUPABASE_PROJECT_REF_REGEX.test(trimmedUrlRef)) {
+          throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_INVALID_REF_MSG);
+        }
+        urlProjectRef = trimmedUrlRef;
+      }
+    }
+  }
+
+  let extractedRefs: string[] | undefined;
+  if (input.allowedResources !== undefined) {
+    const refs: string[] = [];
+    for (const rawEntry of input.allowedResources) {
+      const entry = rawEntry.trim();
+      if (!entry) continue;
+      if (/^https?:\/\//i.test(entry)) {
+        let parsedEntry: URL;
+        try {
+          parsedEntry = new URL(entry);
+        } catch {
+          throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_INVALID_REF_MSG);
+        }
+        if (!isLegacySupabaseSelfUrl(parsedEntry, parsedBaseUrl)) {
+          throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_INVALID_REF_MSG);
+        }
+        const legacyRef = parsedEntry.searchParams.get('project_ref')?.trim() ?? '';
+        if (legacyRef) {
+          if (!SUPABASE_PROJECT_REF_REGEX.test(legacyRef)) {
+            throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_INVALID_REF_MSG);
+          }
+          refs.push(legacyRef);
+        }
+        continue;
+      }
+      if (!SUPABASE_PROJECT_REF_REGEX.test(entry)) {
+        throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_INVALID_REF_MSG);
+      }
+      refs.push(entry);
+    }
+    extractedRefs = Array.from(new Set(refs));
+    if (extractedRefs.length > 1) {
+      throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_SINGLE_PROJECT_MSG);
+    }
+  }
+
+  const explicitProjectRefProvided = input.projectRef !== undefined;
+  let effectiveRef: string | null;
+
+  if (explicitProjectRefProvided) {
+    const trimmedExplicit = typeof input.projectRef === 'string' ? input.projectRef.trim() : '';
+    if (trimmedExplicit.length > 0) {
+      if (!SUPABASE_PROJECT_REF_REGEX.test(trimmedExplicit)) {
+        throw new InvalidConnectorConfigError('INVALID_SUPABASE_PROJECT_REF', SUPABASE_INVALID_REF_MSG);
+      }
+      if (extractedRefs && extractedRefs.length === 1 && extractedRefs[0] !== trimmedExplicit) {
+        throw new InvalidConnectorConfigError(
+          'INVALID_SUPABASE_PROJECT_REF',
+          'Conflicting Supabase project refs provided.',
+        );
+      }
+      effectiveRef = trimmedExplicit;
+    } else {
+      if (extractedRefs && extractedRefs.length === 1) {
+        throw new InvalidConnectorConfigError(
+          'INVALID_SUPABASE_PROJECT_REF',
+          'Conflicting Supabase project ref configuration.',
+        );
+      }
+      effectiveRef = null;
+    }
+  } else if (extractedRefs !== undefined) {
+    if (extractedRefs.length === 1) {
+      effectiveRef = extractedRefs[0]!;
+    } else {
+      effectiveRef = input.clearProjectRefWhenEmpty ? null : urlProjectRef;
+    }
+  } else {
+    effectiveRef = urlProjectRef;
+  }
+
+  if (effectiveRef) {
+    const targetUrl = new URL(parsedBaseUrl ? parsedBaseUrl.toString() : defaultSupabaseUrl);
+    targetUrl.searchParams.set('project_ref', effectiveRef);
+    return {
+      mcpUrl: targetUrl.toString(),
+      allowedResources: [effectiveRef],
+      projectRef: effectiveRef,
+    };
+  }
+
+  const explicitClearOrEmpty = explicitProjectRefProvided || input.allowedResources !== undefined;
+  if (parsedBaseUrl) {
+    const targetUrl = new URL(parsedBaseUrl.toString());
+    targetUrl.searchParams.delete('project_ref');
+    return {
+      mcpUrl: targetUrl.toString(),
+      allowedResources: explicitClearOrEmpty ? [] : undefined,
+      projectRef: null,
+    };
+  }
+
+  return {
+    mcpUrl: undefined,
+    allowedResources: explicitClearOrEmpty ? [] : undefined,
+    projectRef: null,
+  };
 }
