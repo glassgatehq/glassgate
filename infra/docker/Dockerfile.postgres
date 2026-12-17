@@ -2,7 +2,7 @@
 # Built directly on postgres:17.4-alpine so existing self-hosted pg_data volumes
 # upgrade cleanly with ZERO musl <-> glibc collation mismatch and ZERO reindexing.
 
-FROM postgres:17.4-alpine AS builder
+FROM postgres:18.6-alpine AS builder
 ARG PGVECTOR_VERSION=v0.8.0
 RUN apk add --no-cache build-base git clang19 llvm19 \
   && git clone --branch "${PGVECTOR_VERSION}" --depth 1 https://github.com/pgvector/pgvector.git /tmp/pgvector \
@@ -11,6 +11,6 @@ RUN apk add --no-cache build-base git clang19 llvm19 \
   && make install \
   && rm -rf /tmp/pgvector
 
-FROM postgres:17.4-alpine
+FROM postgres:18.6-alpine
 COPY --from=builder /usr/local/lib/postgresql/vector.so /usr/local/lib/postgresql/
 COPY --from=builder /usr/local/share/postgresql/extension/vector* /usr/local/share/postgresql/extension/
