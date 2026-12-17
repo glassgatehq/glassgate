@@ -20,7 +20,7 @@
     "@glassgate/database": "workspace:*",
     "@glassgate/integrations": "workspace:*",
     "@glassgate/telemetry": "workspace:*",
-    "fastify": "5.12.8",
+    "fastify": "5.12.9",
     "pg": "8.23.1",
     "pino": "10.4.0",
     "zod": "4.6.7"
