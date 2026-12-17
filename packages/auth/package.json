@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@glassgate/contracts": "workspace:*",
-    "@simplewebauthn/server": "14.1.0",
+    "@simplewebauthn/server": "14.2.0",
     "jose": "6.3.0",
     "zod": "4.6.7"
   },
