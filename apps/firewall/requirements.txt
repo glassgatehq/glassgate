@@ -1,5 +1,5 @@
 fastapi>=0.167.0
-uvicorn[standard]>=0.56.0
+uvicorn[standard]>=0.58.0
 onnxruntime>=1.32.0
 transformers>=5.27.0
 huggingface-hub>=2.7.0
