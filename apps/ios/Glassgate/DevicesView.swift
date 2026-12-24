@@ -6,6 +6,7 @@ struct DeviceView: View {
     @Binding var showPairingSheet: Bool
     @State private var confirmDisconnect = false
     @State private var confirmPause = false
+    @State private var anonymousTelemetryEnabled = !GlassgateTelemetry.shared.localOptOut
 
     private var deviceName: String {
         client.currentUserDevice?.name ?? UIDevice.current.name
@@ -245,6 +246,30 @@ struct DeviceView: View {
                     Text(emergencyFooter)
                 }
 
+                // Privacy & Telemetry Preference
+                Section {
+                    Toggle(isOn: $anonymousTelemetryEnabled) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Anonymous Telemetry")
+                                Text("Metadata-only launch and approval counts")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "hand.raised.shield.fill")
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                    .onChange(of: anonymousTelemetryEnabled) { _, enabled in
+                        GlassgateTelemetry.shared.localOptOut = !enabled
+                    }
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("Never sends server URLs, emails, prompts, secrets, or personal data. You can turn this off anytime.")
+                }
+
                 // Technical Diagnostics tucked neatly into a detail screen
                 Section {
                     NavigationLink {
@@ -449,7 +474,7 @@ struct DeviceDiagnosticsView: View {
                     Text("Push Notifications (APNs)")
                 } footer: {
                     if client.serverPushStatus?.apnsConfigured == false {
-                        Text("Apple only delivers push for an app when the server signs with that app publisher's APNs key. The App Store app gets push from the hosted glassgate service. A self-hosted server needs its own build of the app with its own bundle ID and APNs key. Without push, approvals still arrive live while the app is open.")
+                        Text("Push notifications are off on this server. Enable iPhone Push Relay in your Glassgate Web Cockpit under Settings → General → iPhone Push Notifications, or configure Direct APNs. Without push, approvals still arrive live while the app is open.")
                     }
                 }
             }

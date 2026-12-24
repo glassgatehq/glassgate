@@ -1331,7 +1331,7 @@ private struct StatusResponse: Decodable {
     let ok: Bool?
 }
 
-public let glassgateIOSFallbackVersion = "0.3.0"
+public let glassgateIOSFallbackVersion = "0.4.0"
 
 public enum GlassgateAppVersion {
     /// Marketing version of the running iOS build (reads `CFBundleShortVersionString` from Info.plist when bundled).

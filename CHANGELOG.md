@@ -12,6 +12,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `resolveProviderMcpConnectionConfig` (`@glassgate/integrations`) to automatically attach `?project_ref=<ref>` to the Supabase MCP endpoint (`https://mcp.supabase.com/mcp`) whenever an optional project ref is supplied at connect time (via general OAuth sign-in, custom OAuth app sign-in, or token creation), while preserving other query parameters (such as `read_only=true`), rejecting invalid or multi-project values fail-closed (`INVALID_SUPABASE_PROJECT_REF`), and preventing post-connect project-ref mutation on `PATCH /v1/connections/:id` (`SUPABASE_PROJECT_REF_IMMUTABLE`) so OAuth resource bindings and discovered tools stay in sync.
   - Surfaced **Project ref (optional)** directly in the **Connect Supabase** modal (kept read-only after connecting in **Manage App → Edit**) and added plain-language guidance in the Connect modal recommending a custom scoped app on Supabase (and noting custom-app support for other OAuth providers) so users know they can limit access at the provider instead of granting broad account-wide sign-in.
 
+## [ios-0.4.0] - 2026-12-24
+
+### Added
+- **App Store Privacy Manifest & Compliance Hardening (`apps/ios`, `.github/workflows/release-ios.yml`):**
+  - Added Apple Privacy Manifest (`apps/ios/Glassgate/PrivacyInfo.xcprivacy`) bundled into `Glassgate.app`, declaring `NSPrivacyTracking = false`, Required Reason API `NSPrivacyAccessedAPICategoryUserDefaults` (`CA92.1`), and unlinked non-tracking analytics data types (`NSPrivacyCollectedDataTypeProductInteraction`, `NSPrivacyCollectedDataTypeDeviceID`), with a fail-closed archive check in `.github/workflows/release-ios.yml` and unit tests verifying the bundled manifest and `Info.plist`.
+  - Added `ITSAppUsesNonExemptEncryption = false` (standard Apple OS HTTPS/TLS and CryptoKit digital signatures only) and `NSLocalNetworkUsageDescription` to `apps/ios/project.yml` / `apps/ios/Glassgate/Info.plist`.
+  - Added an on-device **Privacy → Anonymous Telemetry** opt-out toggle in **Device** (`DevicesView.swift`).
+
+### Fixed
+- **iOS App Review Readiness (`apps/ios`):**
+  - Removed the alpha channel from `apps/ios/Glassgate/Assets.xcassets/AppIcon.appiconset/AppIcon.png` (`1024x1024` opaque sRGB RGB PNG) to prevent `ITMS-90717` icon rejections.
+  - Updated `NSFaceIDUsageDescription` (removing the retired Git commit signing reference) and clarified `NSCameraUsageDescription`.
+  - Handled explicit `AVCaptureDevice.authorizationStatus(for: .video)` states in `QRScannerView.swift` with an optional **Open iOS Settings** action when camera access is denied, while keeping manual pairing accessible and hiding the viewfinder reticle when the camera is unavailable.
+  - Updated the Diagnostics push-notification hint in `DevicesView.swift` to reflect the 1-click self-hosted iPhone Push Relay.
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed
