@@ -20,6 +20,7 @@
 		B266A6776C8616C09C7EA427 /* DeviceCryptoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AABADB3D393E89144647D9E /* DeviceCryptoStore.swift */; };
 		B76ED7ED08637591C452CB95 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50122EF52194F3AEEAB950EA /* QRScannerView.swift */; };
 		E228C67D629A2BEB30C02408 /* GlassgateTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */; };
+		E26E2506072B413695F0911F /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = FCD1AA5555BCA79E2499A5EC /* PrivacyInfo.xcprivacy */; };
 		EF331F484BB526DD63C52B34 /* BrandLogos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79728D65B5156B3BFA6A282E /* BrandLogos.swift */; };
 		FF064A1B16BEC0C72396776D /* GlassgateClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A7B4E8E5DA5CE1357B1E92F /* GlassgateClient.swift */; };
 /* End PBXBuildFile section */
@@ -53,6 +54,7 @@
 		B0003DAD624849C02E5B6902 /* LogsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsView.swift; sourceTree = "<group>"; };
 		C6095136F089AB0ABF980B8D /* GlassgateDemoMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateDemoMode.swift; sourceTree = "<group>"; };
 		EDEC663F14694FF23541844D /* GlassgateTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = GlassgateTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FCD1AA5555BCA79E2499A5EC /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		FE73A291D0AA067AEA0E0B59 /* GlassgateTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassgateTelemetry.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -75,6 +77,7 @@
 				1182C9D9C4C832331605E747 /* GlassgateTheme.swift */,
 				39ABDEB300068979F22BF6B5 /* Info.plist */,
 				B0003DAD624849C02E5B6902 /* LogsView.swift */,
+				FCD1AA5555BCA79E2499A5EC /* PrivacyInfo.xcprivacy */,
 				50122EF52194F3AEEAB950EA /* QRScannerView.swift */,
 			);
 			path = Glassgate;
@@ -185,6 +188,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0793DB9867CBC3E07105CEC8 /* Assets.xcassets in Resources */,
+				E26E2506072B413695F0911F /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -239,12 +243,12 @@
 				CODE_SIGN_ENTITLEMENTS = Glassgate/Glassgate.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Glassgate/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = glassgate;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Scan glassgate pairing QR codes.";
-				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Glassgate uses the camera to scan pairing QR codes from your Glassgate web cockpit so you can securely link this iPhone.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Glassgate uses Face ID to cryptographically authorize sensitive AI actions, security changes, and emergency pause or resume.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -254,7 +258,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.glassgate.companion;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;
@@ -390,12 +394,12 @@
 				CODE_SIGN_ENTITLEMENTS = Glassgate/Glassgate.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Glassgate/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = glassgate;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Scan glassgate pairing QR codes.";
-				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authorize sensitive AI actions and Git commit signing requests with Face ID in glassgate.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Glassgate uses the camera to scan pairing QR codes from your Glassgate web cockpit so you can securely link this iPhone.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Glassgate uses Face ID to cryptographically authorize sensitive AI actions, security changes, and emergency pause or resume.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -405,7 +409,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.3.0;
+				MARKETING_VERSION = 0.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.glassgate.companion;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;

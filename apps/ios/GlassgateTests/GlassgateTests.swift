@@ -687,4 +687,72 @@ final class GlassgateTests: XCTestCase {
         client.exitDemoMode()
         XCTAssertTrue(client.memorySuggestions.isEmpty)
     }
+
+    func testAppStoreCompliancePrivacyManifestAndInfoPlist() throws {
+        let appBundle = Bundle(for: GlassgateClient.self)
+
+        // 1. PrivacyInfo.xcprivacy must be bundled and declare Required Reason APIs + non-tracking telemetry
+        let manifestURL = try XCTUnwrap(
+            appBundle.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"),
+            "PrivacyInfo.xcprivacy must be bundled in Glassgate.app"
+        )
+        let manifestData = try Data(contentsOf: manifestURL)
+        let manifest = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: manifestData, format: nil) as? [String: Any],
+            "PrivacyInfo.xcprivacy must be a valid property list dictionary"
+        )
+        XCTAssertEqual(manifest["NSPrivacyTracking"] as? Bool, false)
+        XCTAssertEqual(manifest["NSPrivacyTrackingDomains"] as? [String], [])
+
+        let accessedAPIs = try XCTUnwrap(manifest["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let userDefaultsDecl = accessedAPIs.first {
+            ($0["NSPrivacyAccessedAPIType"] as? String) == "NSPrivacyAccessedAPICategoryUserDefaults"
+        }
+        let userDefaultsReasons = try XCTUnwrap(userDefaultsDecl?["NSPrivacyAccessedAPITypeReasons"] as? [String])
+        XCTAssertTrue(userDefaultsReasons.contains("CA92.1"))
+
+        let collectedData = try XCTUnwrap(manifest["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
+        let productInteraction = collectedData.first {
+            ($0["NSPrivacyCollectedDataType"] as? String) == "NSPrivacyCollectedDataTypeProductInteraction"
+        }
+        XCTAssertEqual(productInteraction?["NSPrivacyCollectedDataTypeLinked"] as? Bool, false)
+        XCTAssertEqual(productInteraction?["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+        XCTAssertEqual(
+            productInteraction?["NSPrivacyCollectedDataTypePurposes"] as? [String],
+            ["NSPrivacyCollectedDataTypePurposeAnalytics"]
+        )
+
+        // 2. Info.plist export compliance, purpose strings, URL scheme, and ATS hardening
+        let info = try XCTUnwrap(appBundle.infoDictionary)
+        XCTAssertEqual(info["ITSAppUsesNonExemptEncryption"] as? Bool, false)
+
+        let faceIDUsage = try XCTUnwrap(info["NSFaceIDUsageDescription"] as? String)
+        XCTAssertFalse(faceIDUsage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertFalse(faceIDUsage.localizedCaseInsensitiveContains("git commit"))
+
+        let cameraUsage = try XCTUnwrap(info["NSCameraUsageDescription"] as? String)
+        XCTAssertFalse(cameraUsage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        let localNetworkUsage = try XCTUnwrap(info["NSLocalNetworkUsageDescription"] as? String)
+        XCTAssertFalse(localNetworkUsage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        let ats = try XCTUnwrap(info["NSAppTransportSecurity"] as? [String: Any])
+        XCTAssertEqual(ats["NSAllowsLocalNetworking"] as? Bool, true)
+        XCTAssertNotEqual(ats["NSAllowsArbitraryLoads"] as? Bool, true)
+
+        let urlTypes = try XCTUnwrap(info["CFBundleURLTypes"] as? [[String: Any]])
+        let schemes = urlTypes.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
+        XCTAssertTrue(schemes.contains("glassgate"))
+    }
+
+    func testTelemetryLocalOptOutPersistence() {
+        let telemetry = GlassgateTelemetry.shared
+        let original = telemetry.localOptOut
+        defer { telemetry.localOptOut = original }
+
+        telemetry.localOptOut = true
+        XCTAssertTrue(telemetry.localOptOut)
+        telemetry.localOptOut = false
+        XCTAssertFalse(telemetry.localOptOut)
+    }
 }

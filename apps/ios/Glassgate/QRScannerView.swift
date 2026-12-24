@@ -4,19 +4,28 @@ import SwiftUI
 struct QRScannerView: View {
     let onScanned: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var cameraReady = false
 
     var body: some View {
         NavigationStack {
             ZStack {
-                QRCameraRepresentable { code in
-                    onScanned(code)
-                    dismiss()
-                }
+                QRCameraRepresentable(
+                    onCode: { code in
+                        onScanned(code)
+                        dismiss()
+                    },
+                    onCameraReady: {
+                        cameraReady = true
+                    }
+                )
                 .ignoresSafeArea()
 
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(.white.opacity(0.9), lineWidth: 2)
-                    .frame(width: 240, height: 240)
+                if cameraReady {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(.white.opacity(0.9), lineWidth: 2)
+                        .frame(width: 240, height: 240)
+                        .allowsHitTesting(false)
+                }
             }
             .navigationTitle("Scan Pairing QR")
             .navigationBarTitleDisplayMode(.inline)
@@ -31,10 +40,12 @@ struct QRScannerView: View {
 
 private struct QRCameraRepresentable: UIViewControllerRepresentable {
     let onCode: @MainActor (String) -> Void
+    let onCameraReady: @MainActor () -> Void
 
     func makeUIViewController(context: Context) -> ScannerVC {
         let vc = ScannerVC()
         vc.onCode = onCode
+        vc.onCameraReady = onCameraReady
         return vc
     }
 
@@ -42,6 +53,7 @@ private struct QRCameraRepresentable: UIViewControllerRepresentable {
 
     final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
         var onCode: (@MainActor (String) -> Void)?
+        var onCameraReady: (@MainActor () -> Void)?
         private let session = AVCaptureSession()
         private let sessionQueue = DispatchQueue(label: "com.glassgate.companion.qrscanner")
         private var previewLayer: AVCaptureVideoPreviewLayer?
@@ -51,6 +63,34 @@ private struct QRCameraRepresentable: UIViewControllerRepresentable {
             super.viewDidLoad()
             view.backgroundColor = .black
 
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                configureCaptureSession()
+            case .notDetermined:
+                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if granted {
+                            self.configureCaptureSession()
+                        } else {
+                            self.showUnavailableMessage(
+                                "Camera access is off.\nEnable Camera in iOS Settings or paste the pairing link manually instead.",
+                                showSettingsButton: true
+                            )
+                        }
+                    }
+                }
+            case .denied, .restricted:
+                showUnavailableMessage(
+                    "Camera access is off.\nEnable Camera in iOS Settings or paste the pairing link manually instead.",
+                    showSettingsButton: true
+                )
+            @unknown default:
+                showUnavailableMessage()
+            }
+        }
+
+        private func configureCaptureSession() {
             guard let device = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: device),
                   session.canAddInput(input) else {
@@ -73,6 +113,7 @@ private struct QRCameraRepresentable: UIViewControllerRepresentable {
             preview.videoGravity = .resizeAspectFill
             view.layer.addSublayer(preview)
             previewLayer = preview
+            onCameraReady?()
 
             let capSession = session
             sessionQueue.async {
@@ -95,20 +136,41 @@ private struct QRCameraRepresentable: UIViewControllerRepresentable {
             }
         }
 
-        private func showUnavailableMessage() {
+        private func showUnavailableMessage(
+            _ message: String = "Camera unavailable.\nPaste the pairing link manually instead.",
+            showSettingsButton: Bool = false
+        ) {
+            let stack = UIStackView()
+            stack.axis = .vertical
+            stack.alignment = .center
+            stack.spacing = 14
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
             let label = UILabel()
-            label.text = "Camera unavailable.\nPaste the pairing link manually instead."
+            label.text = message
             label.numberOfLines = 0
             label.textAlignment = .center
             label.textColor = .secondaryLabel
             label.font = .preferredFont(forTextStyle: .subheadline)
-            label.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(label)
+            stack.addArrangedSubview(label)
+
+            if showSettingsButton {
+                var cfg = UIButton.Configuration.tinted()
+                cfg.title = "Open iOS Settings"
+                let button = UIButton(configuration: cfg, primaryAction: UIAction { _ in
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                })
+                stack.addArrangedSubview(button)
+            }
+
+            view.addSubview(stack)
             NSLayoutConstraint.activate([
-                label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-                label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
-                label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24)
+                stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                stack.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
+                stack.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24)
             ])
         }
 

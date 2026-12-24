@@ -235,9 +235,13 @@ jobs:
               CODE_SIGN_IDENTITY="Apple Distribution" \
               PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}"
 
-            # Fail closed if APNs push entitlement was dropped during archiving
+            # Fail closed if APNs push entitlement or Privacy Manifest was dropped during archiving
             if ! codesign -d --entitlements :- "$ARCHIVE_PATH/Products/Applications/Glassgate.app" 2>/dev/null | grep -q "aps-environment"; then
               echo "Error: Archived Glassgate.app is missing the aps-environment entitlement; aborting upload." >&2
+              exit 1
+            fi
+            if [[ ! -f "$ARCHIVE_PATH/Products/Applications/Glassgate.app/PrivacyInfo.xcprivacy" ]]; then
+              echo "Error: Archived Glassgate.app is missing PrivacyInfo.xcprivacy; aborting upload." >&2
               exit 1
             fi
 
@@ -286,9 +290,13 @@ jobs:
               -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
               -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
 
-            # Fail closed if APNs push entitlement was dropped during archiving
+            # Fail closed if APNs push entitlement or Privacy Manifest was dropped during archiving
             if ! codesign -d --entitlements :- "$ARCHIVE_PATH/Products/Applications/Glassgate.app" 2>/dev/null | grep -q "aps-environment"; then
               echo "Error: Archived Glassgate.app is missing the aps-environment entitlement; aborting upload." >&2
+              exit 1
+            fi
+            if [[ ! -f "$ARCHIVE_PATH/Products/Applications/Glassgate.app/PrivacyInfo.xcprivacy" ]]; then
+              echo "Error: Archived Glassgate.app is missing PrivacyInfo.xcprivacy; aborting upload." >&2
               exit 1
             fi
 
